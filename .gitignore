@@ -1,0 +1,7 @@
+.build/
+.DS_Store
+Omnibox.app/
+node_modules/
+dist/
+
+Vendor/
