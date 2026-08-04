@@ -1,0 +1,92 @@
+import SwiftUI
+import OmniboxKit
+
+@main
+struct OmniboxApp: App {
+    @State private var model = AppModel()
+
+    init() {
+        // Two instances share one sync cursor and steal to-device events from
+        // each other — keys vanish into whichever stale copy polls first.
+        let mine = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(
+            withBundleIdentifier: Bundle.main.bundleIdentifier ?? "com.omnibox.app"
+        ).filter { $0.processIdentifier != mine }
+        if !others.isEmpty {
+            others.first?.activate()
+            exit(0)
+        }
+    }
+
+    var body: some Scene {
+        Window("Omnibox", id: "main") {
+            RootView(model: model)
+                .frame(minWidth: 860, minHeight: 520)
+                .task { model.bootstrap() }
+        }
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+
+            CommandGroup(replacing: .appSettings) {
+                Button("Accounts…") { model.showingAccounts = true }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+
+            CommandMenu("Message") {
+                Button("Mark as Read / Unread") { model.toggleRead() }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
+                Button("Archive") { model.toggleArchived() }
+                    .keyboardShortcut(.delete, modifiers: .command)
+                Button("Mute") { model.toggleMuted() }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+            }
+
+            CommandGroup(after: .sidebar) {
+                Divider()
+                Button("All") { model.filter = .all }
+                    .keyboardShortcut("1", modifiers: .command)
+                Button("Unread") { model.filter = .unread }
+                    .keyboardShortcut("2", modifiers: .command)
+                Button("Archived") { model.filter = .archived }
+                    .keyboardShortcut("3", modifiers: .command)
+            }
+        }
+    }
+}
+
+struct RootView: View {
+    @Bindable var model: AppModel
+    @State private var ticker = Date()
+
+    var body: some View {
+        NavigationSplitView {
+            SidebarView(model: model)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 280)
+        } content: {
+            ConversationListView(model: model)
+                .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 470)
+        } detail: {
+            ThreadView(model: model)
+        }
+        .background(Theme.page)
+        .onChange(of: model.engine?.revision ?? 0) { _, _ in
+            model.syncIfNeeded()
+            model.updateBadge()
+        }
+        .sheet(isPresented: $model.showingAccounts) {
+            AccountsView(model: model)
+        }
+        // Relative timestamps ("12m ago") need a nudge to stay honest.
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now in
+            ticker = now
+        }
+        .alert("Something went wrong",
+               isPresented: Binding(get: { model.errorMessage != nil },
+                                    set: { if !$0 { model.errorMessage = nil } })) {
+            Button("OK", role: .cancel) { model.errorMessage = nil }
+        } message: {
+            Text(model.errorMessage ?? "")
+        }
+    }
+}

@@ -1,0 +1,265 @@
+import Foundation
+import Observation
+import SwiftUI
+import UserNotifications
+import OmniboxKit
+
+/// The view model for the whole window: owns the engine, re-queries the store
+/// whenever anything changes, and holds the current selection.
+@MainActor
+@Observable
+final class AppModel {
+    private(set) var engine: SyncEngine?
+    private(set) var startupError: String?
+    private(set) var configuration = Configuration(accounts: [])
+    var showingAccounts = false
+
+    var filter: FeedFilter = .all {
+        didSet { reload() }
+    }
+    var accountFilter: String? {
+        didSet { reload() }
+    }
+    var searchText: String = "" {
+        didSet { reloadSearchSoon() }
+    }
+
+    private(set) var items: [FeedItem] = []
+    private(set) var searchHits: [SearchHit] = []
+    private(set) var counts = InboxCounts()
+
+    var selectedConversationID: String? {
+        didSet { loadSelection() }
+    }
+    private(set) var selectedConversation: Conversation?
+    private(set) var selectedMessages: [Message] = []
+
+    var errorMessage: String?
+    var isSending = false
+
+    private var searchTask: Task<Void, Never>?
+    private var lastRevision = -1
+    private var notifiedConversations = Set<String>()
+
+    var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespaces).isEmpty }
+    var statuses: [AccountStatus] { engine?.statuses ?? [] }
+
+    var configURL: URL {
+        let base = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory())
+        return base.appendingPathComponent("Omnibox/config.json")
+    }
+
+    func bootstrap() {
+        guard engine == nil else { return }
+        do {
+            let directory = configURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let store = try MessageStore(path: directory.appendingPathComponent("omnibox.sqlite").path)
+            let engine = SyncEngine(store: store)
+
+            var configuration = try Configuration.load(from: configURL)
+            // Move any hand-written passwords out of the file and into the keychain.
+            if configuration.migrateSecretsToKeychain() {
+                try? configuration.write(to: configURL)
+            }
+            self.configuration = configuration
+
+            var problems: [String] = []
+            for account in configuration.accounts {
+                do { try engine.register(account) } catch { problems.append("\(error)") }
+            }
+            if !problems.isEmpty { startupError = problems.joined(separator: "\n") }
+
+            self.engine = engine
+            reload()
+            Task { await engine.startAll() }
+            requestNotificationPermission()
+        } catch {
+            startupError = "Could not open the message store: \(error)"
+        }
+    }
+
+    /// Called from the view whenever the engine's revision changes.
+    func syncIfNeeded() {
+        guard let engine, engine.revision != lastRevision else { return }
+        lastRevision = engine.revision
+        reload()
+        loadSelection()
+        notifyIfNeeded()
+    }
+
+    func reload() {
+        guard let engine else { return }
+        do {
+            items = try engine.store.feed(
+                FeedQuery(filter: filter, accountID: accountFilter, limit: 300)
+            )
+            counts = try engine.store.counts()
+            if isSearching {
+                searchHits = try engine.store.search(searchText)
+            } else {
+                searchHits = []
+            }
+        } catch {
+            errorMessage = "Could not read the inbox: \(error)"
+        }
+    }
+
+    private func reloadSearchSoon() {
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            self?.reload()
+        }
+    }
+
+    private func loadSelection() {
+        guard let engine, let id = selectedConversationID else {
+            selectedConversation = nil
+            selectedMessages = []
+            return
+        }
+        guard let found = try? engine.store.conversation(id: id) else {
+            selectedConversation = nil
+            selectedMessages = []
+            return
+        }
+        selectedConversation = found.conversation
+        selectedMessages = found.messages
+    }
+
+    // MARK: - Accounts
+
+    var configuredAccounts: [AccountConfig] { configuration.accounts }
+    var accountCount: Int { configuration.accounts.count }
+
+    /// Adds a verified account: persist it, then bring it up without a relaunch.
+    func addAccount(_ config: AccountConfig) {
+        configuration.accounts.removeAll { $0.id == config.id }
+        configuration.accounts.append(config)
+        try? configuration.write(to: configURL)
+
+        guard let engine else { return }
+        Task {
+            do {
+                try await engine.addAndStart(config)
+                reload()
+            } catch {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            }
+        }
+    }
+
+    /// Import Matrix room keys, so history already encrypted becomes readable.
+    func importRoomKeys(
+        accountID: String, fileContents: String, passphrase: String
+    ) async throws -> (Int, Int) {
+        guard let engine else { throw ConnectorError("the sync engine is not running") }
+        return try await engine.importRoomKeys(
+            accountID: accountID, fileContents: fileContents, passphrase: passphrase
+        )
+    }
+
+    /// Restore Matrix keys from the account's recovery code.
+    func restoreFromRecovery(accountID: String, recoveryInput: String) async throws -> (Int, Int) {
+        guard let engine else { throw ConnectorError("the sync engine is not running") }
+        return try await engine.restoreFromRecovery(accountID: accountID, recoveryInput: recoveryInput)
+    }
+
+    func removeAccount(_ config: AccountConfig) {
+        configuration.accounts.removeAll { $0.id == config.id }
+        try? configuration.write(to: configURL)
+
+        if accountFilter == config.id { accountFilter = nil }
+        guard let engine else { return }
+        Task {
+            await engine.removeAccount(id: config.id)
+            if let selected = selectedConversation, selected.accountID == config.id {
+                selectedConversationID = nil
+            }
+            reload()
+        }
+    }
+
+    // MARK: - Actions
+
+    func select(_ conversationID: String) {
+        selectedConversationID = conversationID
+        guard let engine, let conversation = selectedConversation, conversation.unreadCount > 0 else { return }
+        Task {
+            await engine.markRead(conversationID: conversationID, read: true)
+        }
+    }
+
+    func toggleRead() {
+        guard let engine, let conversation = selectedConversation else { return }
+        let read = conversation.unreadCount > 0
+        Task { await engine.markRead(conversationID: conversation.id, read: read) }
+    }
+
+    func toggleArchived() {
+        guard let engine, let conversation = selectedConversation else { return }
+        engine.setArchived(conversationID: conversation.id, archived: !conversation.archived)
+        if !conversation.archived && filter != .archived {
+            selectedConversationID = nil
+        }
+    }
+
+    func toggleMuted() {
+        guard let engine, let conversation = selectedConversation else { return }
+        engine.setMuted(conversationID: conversation.id, muted: !conversation.muted)
+    }
+
+    func send(_ body: String) {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let engine, let conversation = selectedConversation, !trimmed.isEmpty else { return }
+        isSending = true
+        Task {
+            do {
+                try await engine.send(conversationID: conversation.id, body: trimmed)
+            } catch {
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            }
+            isSending = false
+        }
+    }
+
+    // MARK: - Notifications
+
+    private func requestNotificationPermission() {
+        // Only meaningful in a signed .app bundle; harmless otherwise.
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func notifyIfNeeded() {
+        guard let engine, let conversationID = engine.lastDeliveredConversationID,
+              !notifiedConversations.contains(conversationID),
+              let found = try? engine.store.conversation(id: conversationID),
+              let last = found.messages.last,
+              !last.outbound, !last.read, !found.conversation.muted else { return }
+
+        // Backfilled history is not news; only recent traffic earns a banner.
+        guard Date().timeIntervalSince(last.sentAt) < 300 else { return }
+        guard !NSApplication.shared.isActive else { return }
+        notifiedConversations.insert(conversationID)
+
+        NSApp.dockTile.badgeLabel = counts.unread > 0 ? "\(counts.unread)" : nil
+
+        let content = UNMutableNotificationContent()
+        content.title = last.senderName
+        content.subtitle = found.conversation.title
+        content.body = String(last.body.prefix(180))
+        let request = UNNotificationRequest(
+            identifier: last.id, content: content, trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    func updateBadge() {
+        NSApp.dockTile.badgeLabel = counts.unread > 0 ? "\(counts.unread)" : nil
+    }
+}
