@@ -385,6 +385,30 @@ public final class MessageStore: @unchecked Sendable {
         )
     }
 
+    /// Conversations whose title may not reflect the room's real name: empty,
+    /// still the raw room id, a bare bridge-ghost localpart, or an auto-built
+    /// member list (which must yield to an explicit m.room.name when one
+    /// exists). Returns (externalID, currentTitle) so the caller can tell an
+    /// authoritative rename from a no-op.
+    public func conversationsNeedingTitle(
+        accountID: String, limit: Int = 40
+    ) throws -> [(externalID: String, title: String)] {
+        lock.lock(); defer { lock.unlock() }
+        let rows = try db.query(
+            """
+            SELECT external_id, title FROM conversations
+            WHERE account_id = ? AND kind = 'matrix'
+              AND (title = '' OR title = external_id OR title LIKE '!%:%'
+                   OR title LIKE 'discordgo\\_%' ESCAPE '\\'
+                   OR title LIKE 'instagramgo\\_%' ESCAPE '\\'
+                   OR title LIKE '% and %')
+            LIMIT ?
+            """,
+            [.text(accountID), .int(Int64(limit))]
+        )
+        return rows.map { ($0.string("external_id"), $0.string("title")) }
+    }
+
     // MARK: - Deferred decryption
 
     public func rememberUndecrypted(

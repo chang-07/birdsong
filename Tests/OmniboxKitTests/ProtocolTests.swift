@@ -88,19 +88,24 @@ struct SMTPTests {
 @Suite("Configuration")
 struct ConfigurationTests {
 
-    @Test("A missing config file is written out with the demo accounts")
-    func demoConfigRoundTrips() throws {
+    @Test("A missing config file is written out empty, and round-trips")
+    func configRoundTrips() throws {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("omnibox-test-\(UUID().uuidString)/config.json")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 
         let loaded = try Configuration.load(from: url)
-        #expect(loaded.accounts.count == 2)
+        #expect(loaded.accounts.isEmpty, "a fresh install starts with no accounts")
         #expect(FileManager.default.fileExists(atPath: url.path))
 
-        let reloaded = try Configuration.load(from: url)
-        #expect(reloaded.accounts.map(\.id) == loaded.accounts.map(\.id))
-        #expect(reloaded.accounts.map(\.accountKind) == [.email, .matrix])
+        // A real account persists and reloads.
+        var config = loaded
+        config.accounts.append(AccountConfig(
+            id: "gmail", kind: .imap, label: "Gmail", address: "me@gmail.com",
+            imap: AccountConfig.ServerConfig(host: "imap.gmail.com", user: "me@gmail.com")
+        ))
+        try config.write(to: url)
+        #expect(try Configuration.load(from: url).accounts.map(\.id) == ["gmail"])
     }
 
     @Test("An IMAP account with no server settings is rejected with a readable message")

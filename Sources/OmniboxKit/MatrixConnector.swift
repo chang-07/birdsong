@@ -32,6 +32,9 @@ public actor MatrixConnector: Connector {
     private var resolvedProfiles: [String: String] = [:]
     private var profilesFetched: Set<String> = []
     private var unresolvedSenders: Set<String> = []
+    /// When each room's name was last looked up, so a room that genuinely has
+    /// no name is not re-fetched every sync.
+    private var roomNameAttempted: [String: Date] = [:]
     /// When each session was last looked for in backup — retried after a
     /// backoff, because other devices upload keys continuously.
     private var backupFetchAttempted: [String: Date] = [:]
@@ -86,6 +89,10 @@ public actor MatrixConnector: Connector {
                 context?.status(.connecting)
                 if accessToken == nil || deviceID == nil { try await login() }
                 try startCrypto()
+                if let token = accessToken {
+                    let host = homeserver.host ?? ""
+                    Task { @MainActor in MediaDirectory.shared.setToken(token, forHost: host) }
+                }
                 context?.status(.live)
 
                 while !stopped && !Task.isCancelled {
@@ -314,6 +321,48 @@ public actor MatrixConnector: Connector {
         }
         await process(sync: json)
         await resolveSenderNames()
+        await resolveRoomNames()
+    }
+
+    /// Backfill names for rooms whose title never resolved — synced before
+    /// their m.room.name state arrived, which incremental syncs never re-send.
+    /// Fetches the name state, falling back to the joined-member list.
+    private func resolveRoomNames() async {
+        guard let store = context?.store,
+              let rooms = try? store.conversationsNeedingTitle(accountID: accountID) else { return }
+
+        var attempted = 0
+        for (roomID, currentTitle) in rooms {
+            if attempted >= 12 { break }
+            if let last = roomNameAttempted[roomID], Date().timeIntervalSince(last) < 600 { continue }
+            roomNameAttempted[roomID] = Date()
+            attempted += 1
+
+            // An explicit room name is authoritative — apply it whenever it
+            // differs, which is what corrects a room stuck on a member list.
+            if let nameState = try? await request(
+                method: "GET",
+                path: "/_matrix/client/v3/rooms/\(Self.escape(roomID))/state/m.room.name"
+            ), let name = nameState["name"] as? String, !name.isEmpty {
+                if name != currentTitle {
+                    self.rooms[roomID, default: RoomState()].name = name
+                    try? store.renameConversation(accountID: accountID, externalID: roomID, title: name)
+                }
+                continue
+            }
+
+            // No explicit name. Only build a member title when the current one
+            // is genuinely unresolved — never overwrite an existing member list
+            // with a freshly computed one, which would just churn.
+            let unresolved = currentTitle.isEmpty || currentTitle == roomID
+                || currentTitle.hasPrefix("!")
+            guard unresolved else { continue }
+            _ = await fetchJoinedMembers(roomID)
+            let state = self.rooms[roomID] ?? RoomState()
+            if let title = title(for: roomID, state: state), title != roomID, !title.isEmpty {
+                try? store.renameConversation(accountID: accountID, externalID: roomID, title: title)
+            }
+        }
     }
 
     /// Fetch profile display names for senders we could not name from room
@@ -597,15 +646,29 @@ public actor MatrixConnector: Connector {
         }
 
         var attachments: [Attachment] = []
-        if let msgtype, msgtype != "m.text", msgtype != "m.notice", msgtype != "m.emote",
-           let mxc = content["url"] as? String {
+        if let msgtype, msgtype != "m.text", msgtype != "m.notice", msgtype != "m.emote" {
             let info = content["info"] as? [String: Any] ?? [:]
-            attachments.append(Attachment(
-                filename: body,
-                mimeType: info["mimetype"] as? String ?? "application/octet-stream",
-                size: info["size"] as? Int ?? 0,
-                url: Self.downloadURL(for: mxc, homeserver: homeserver)?.absoluteString
-            ))
+            let mime = info["mimetype"] as? String ?? "application/octet-stream"
+            let size = info["size"] as? Int ?? 0
+
+            // Encrypted rooms wrap media in a `file` object carrying the mxc and
+            // the AES key/IV; plaintext rooms put the mxc directly in `url`.
+            if let file = content["file"] as? [String: Any],
+               let mxc = file["url"] as? String,
+               let jwk = file["key"] as? [String: Any],
+               let k = jwk["k"] as? String,
+               let iv = file["iv"] as? String {
+                attachments.append(Attachment(
+                    filename: body, mimeType: mime, size: size,
+                    url: Self.downloadURL(for: mxc, homeserver: homeserver)?.absoluteString,
+                    key: k, iv: iv
+                ))
+            } else if let mxc = content["url"] as? String {
+                attachments.append(Attachment(
+                    filename: body, mimeType: mime, size: size,
+                    url: Self.downloadURL(for: mxc, homeserver: homeserver)?.absoluteString
+                ))
+            }
         }
 
         let knownName = state.members[sender] ?? resolvedProfiles[sender]

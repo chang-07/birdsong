@@ -127,10 +127,14 @@ public struct Configuration: Codable, Sendable {
         self.accounts = accounts
     }
 
+    /// An empty configuration — the default for a fresh install, which then
+    /// shows the "add an account" empty state.
+    public static let empty = Configuration(accounts: [])
+
     public static func load(from url: URL) throws -> Configuration {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            try Configuration.demo.write(to: url)
-            return .demo
+            try Configuration.empty.write(to: url)
+            return .empty
         }
         return try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))
     }
