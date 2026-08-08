@@ -22,6 +22,12 @@ struct ThreadView: View {
             }
         }
         .background(Theme.page)
+        .overlay {
+            if let item = ImageInspector.shared.item {
+                ImageViewerOverlay(item: item) { ImageInspector.shared.dismiss() }
+                    .transition(.opacity)
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -344,18 +350,27 @@ private struct ChatBubble: View {
     let message: Message
     let outbound: Bool
 
+    /// Media messages carry the filename as their body; showing it above the
+    /// image is just noise.
+    private var showsBody: Bool {
+        !message.body.isEmpty
+            && !message.attachments.contains { $0.filename == message.body }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if message.body.isEmojiOnly {
-                Text(message.body)
-                    .font(.system(size: 36))
-            } else {
-                Text(message.body)
-                    .font(.system(size: 14.5))
-                    .lineSpacing(3)
-                    .foregroundStyle(outbound ? .white : Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            if showsBody {
+                if message.body.isEmojiOnly {
+                    Text(message.body)
+                        .font(.system(size: 36))
+                } else {
+                    Text(message.body)
+                        .font(.system(size: 14.5))
+                        .lineSpacing(3)
+                        .foregroundStyle(outbound ? .white : Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if !message.attachments.isEmpty {
@@ -456,20 +471,73 @@ private struct AttachmentChips: View {
     let tinted: Bool
 
     var body: some View {
-        HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(attachments, id: \.filename) { attachment in
-                Label(attachment.filename, systemImage: "paperclip")
-                    .font(.system(size: 10.5))
-                    .lineLimit(1)
-                    .foregroundStyle(tinted ? Color.white.opacity(0.9) : Theme.textSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(tinted ? Color.white.opacity(0.18) : Theme.hover)
+                if attachment.isImage {
+                    InlineImage(attachment: attachment)
+                } else {
+                    Label(attachment.filename, systemImage: "paperclip")
+                        .font(.system(size: 10.5))
+                        .lineLimit(1)
+                        .foregroundStyle(tinted ? Color.white.opacity(0.9) : Theme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(tinted ? Color.white.opacity(0.18) : Theme.hover)
+                        )
+                }
+            }
+        }
+    }
+}
+
+/// An image attachment rendered inline. Fetches and, for encrypted rooms,
+/// decrypts through MediaDirectory, showing a placeholder until it lands.
+private struct InlineImage: View {
+    let attachment: Attachment
+    private var directory: MediaDirectory { .shared }
+    @State private var hovering = false
+
+    var body: some View {
+        Group {
+            if let image = directory.image(for: attachment) {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 460, maxHeight: 380, alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Theme.divider.opacity(hovering ? 0.9 : 0.35), lineWidth: 0.5)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .onTapGesture { ImageInspector.shared.present(image, attachment: attachment) }
+                    .onHover { inside in
+                        hovering = inside
+                        if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+                    }
+                    .contextMenu {
+                        Button("Copy Image") { copyImage(image) }
+                        Button("Open in Preview") { openInPreview(attachment) }
+                        Divider()
+                        Button("Save to Downloads…") { saveImage(attachment) }
+                        Button("Reveal in Finder") { revealInFinder(attachment) }
+                    }
+                    .help("Click to view full size")
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Theme.hover)
+                    .frame(width: 220, height: 150)
+                    .overlay(
+                        Image(systemName: "photo")
+                            .font(.system(size: 22))
+                            .foregroundStyle(Theme.textTertiary)
                     )
             }
         }
+        .task(id: attachment.url) { directory.ensureLoaded(attachment) }
     }
 }
 

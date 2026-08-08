@@ -684,3 +684,46 @@ struct AvatarURLTests {
         #expect(MatrixConnector.thumbnailURL(for: "https://nope", homeserver: homeserver) == nil)
     }
 }
+
+@Suite("Media attachments")
+struct MediaTests {
+
+    @Test("Encrypted media round-trips through AES-CTR decryption")
+    func decryptsEncryptedMedia() throws {
+        // Encrypt a known payload the way a Matrix client would, then decrypt
+        // through the same path the media loader uses.
+        let plaintext = Data("PNGDATA".utf8) + Data((0..<64).map { UInt8($0) })
+        let key = Data((0..<32).map { UInt8($0 ^ 0x3C) })
+        let iv = Data((0..<16).map { UInt8($0) })          // 8-byte counter zeroed, as Matrix does
+        let ciphertext = try SecretStorage.aesCTR(data: plaintext, key: key, iv: iv)
+
+        let k = SecretStorage.encodeBase64(key)
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        let ivB64 = SecretStorage.encodeBase64(iv)
+
+        let decrypted = MediaDirectory.decryptIfNeeded(ciphertext, key: k, iv: ivB64)
+        #expect(decrypted == plaintext)
+    }
+
+    @Test("Plaintext media is left untouched")
+    func leavesPlaintextAlone() {
+        let data = Data("hello".utf8)
+        #expect(MediaDirectory.decryptIfNeeded(data, key: nil, iv: nil) == nil)
+    }
+
+    @Test("An image attachment is recognised")
+    func recognisesImages() {
+        let img = Attachment(filename: "a.png", mimeType: "image/png", size: 10, url: "https://x")
+        let file = Attachment(filename: "a.pdf", mimeType: "application/pdf", size: 10)
+        #expect(img.isImage)
+        #expect(!file.isImage)
+    }
+
+    @Test("Encrypted media capture carries the key and iv")
+    func capturesEncryptionKeys() {
+        let a = Attachment(filename: "x.png", mimeType: "image/png", size: 1,
+                           url: "https://x", key: "AAAA", iv: "BBBB")
+        #expect(a.isEncrypted)
+        #expect(!Attachment(filename: "y.png", mimeType: "image/png", size: 1, url: "https://y").isEncrypted)
+    }
+}

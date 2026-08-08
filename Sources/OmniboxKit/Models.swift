@@ -47,12 +47,24 @@ public struct Attachment: Hashable, Codable, Sendable {
     /// Where the file can be fetched, when the protocol exposes one.
     /// Optional so rows written before this existed still decode.
     public var url: String?
+    /// For end-to-end encrypted media: the base64url AES-256-CTR key and the
+    /// base64 IV from the event's `file` object. Nil for plaintext media.
+    public var key: String?
+    public var iv: String?
 
-    public init(filename: String, mimeType: String, size: Int, url: String? = nil) {
+    public var isImage: Bool { mimeType.hasPrefix("image/") }
+    public var isEncrypted: Bool { key != nil && iv != nil }
+
+    public init(
+        filename: String, mimeType: String, size: Int,
+        url: String? = nil, key: String? = nil, iv: String? = nil
+    ) {
         self.filename = filename
         self.mimeType = mimeType
         self.size = size
         self.url = url
+        self.key = key
+        self.iv = iv
     }
 }
 
