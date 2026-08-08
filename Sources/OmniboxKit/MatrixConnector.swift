@@ -153,6 +153,21 @@ public actor MatrixConnector: Connector {
             return
         }
 
+        // One-time: clear Olm sessions established through the earlier broken
+        // to-device path (which delivered nothing, leaving every session
+        // one-sided). They re-establish correctly on demand now that shares
+        // are delivered — this is what heals conversations already wedged,
+        // rather than waiting for a megolm key rotation.
+        if context?.cursor("olmreset1") == nil {
+            let dbPath = cryptoStore.appendingPathComponent("matrix-sdk-crypto.sqlite3").path
+            if FileManager.default.fileExists(atPath: dbPath),
+               let db = try? Database(path: dbPath) {
+                let cleared = (try? db.run("DELETE FROM session")) ?? 0
+                CryptoLog.write("cleared \(cleared) stale Olm sessions for re-establishment")
+            }
+            context?.setCursor("olmreset1", "1")
+        }
+
         let homeserver = self.homeserver
         let token = accessToken
         let session = self.session

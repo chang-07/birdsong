@@ -200,7 +200,13 @@ public actor MatrixCrypto {
             switch request {
             case .toDevice(let requestId, let eventType, let body):
                 let path = "/_matrix/client/v3/sendToDevice/\(Self.escape(eventType))/\(Self.escape(requestId))"
-                let response = try await perform("PUT", path, body)
+                // The FFI serialises only the per-user/device messages map;
+                // PUT /sendToDevice requires it wrapped as {"messages": …}.
+                // Unwrapped, the server accepts the request but delivers
+                // nothing — so every room-key share and key request this device
+                // sent silently reached no one, and bridges (which have no
+                // access to our key backup) could never read our messages.
+                let response = try await perform("PUT", path, "{\"messages\":\(body)}")
                 try machine.markRequestAsSent(
                     requestId: requestId, requestType: .toDevice, responseBody: response
                 )
