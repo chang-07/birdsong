@@ -135,6 +135,7 @@ public struct BeeperUser: Decodable, Sendable {
     public let username: String?
     public let fullName: String?
     public let isSelf: Bool?
+    public let imgURL: String?
 }
 
 public struct BeeperAccount: Decodable, Sendable {
@@ -155,6 +156,8 @@ public struct BeeperChat: Decodable, Sendable {
     public let unreadCount: Int?
     public let isArchived: Bool?
     public let isMuted: Bool?
+    public let imgURL: String?
+    public let participants: BeeperList<BeeperUser>?
 }
 
 public struct BeeperAttachment: Decodable, Sendable {
@@ -176,6 +179,7 @@ public struct BeeperMessage: Decodable, Sendable {
     public let isSender: Bool?
     public let isUnread: Bool?
     public let attachments: [BeeperAttachment]?
+    public let linkedMessageID: String?
 }
 
 public struct BeeperSendResult: Decodable, Sendable {

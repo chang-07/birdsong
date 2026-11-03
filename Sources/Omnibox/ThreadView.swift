@@ -15,7 +15,7 @@ struct ThreadView: View {
                     transcript(conversation)
                     composer
                 }
-                .navigationTitle(conversation.title)
+                .navigationTitle(source(conversation).title)
                 .onChange(of: conversation.id) { _, _ in draft = "" }
             } else {
                 emptyState
@@ -48,20 +48,25 @@ struct ThreadView: View {
 
     // MARK: - Header
 
+    private func source(_ conversation: Conversation) -> SourceInfo {
+        let account = model.statuses.first { $0.account.id == conversation.accountID }?.account
+        return SourceInfo.of(title: conversation.title, kind: conversation.kind,
+                             accountLabel: account?.label ?? "", accountColor: account?.colorHex ?? "#2383E2")
+    }
+
     private func header(_ conversation: Conversation) -> some View {
-        HStack(spacing: 10) {
-            AvatarView(name: conversation.title, handle: conversation.externalID, size: 34)
+        let info = source(conversation)
+        return HStack(spacing: 10) {
+            SourceAvatar(name: info.title, handle: conversation.externalID, info: info, size: 34)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(conversation.title)
+                Text(info.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
 
                 HStack(spacing: 6) {
-                    if let status = model.statuses.first(where: { $0.account.id == conversation.accountID }) {
-                        AccountTag(label: status.account.label, colorHex: status.account.colorHex)
-                    }
+                    SourceTag(info: info)
                     Text(subtitle(for: conversation))
                         .font(.omniMeta)
                         .foregroundStyle(Theme.textTertiary)
@@ -352,19 +357,28 @@ private struct ChatBubble: View {
 
     /// Media messages carry the filename as their body; showing it above the
     /// image is just noise.
+    private var parts: (quote: String?, text: String) {
+        MessageText.splitReply(MessageText.plain(message.body))
+    }
+
+    private var text: String { parts.text }
+
     private var showsBody: Bool {
-        !message.body.isEmpty
-            && !message.attachments.contains { $0.filename == message.body }
+        !text.isEmpty
+            && !message.attachments.contains { $0.filename == text }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
+            if let quote = parts.quote {
+                ReplyQuote(text: quote, outbound: outbound)
+            }
             if showsBody {
-                if message.body.isEmojiOnly {
-                    Text(message.body)
+                if text.isEmojiOnly && parts.quote == nil {
+                    Text(text)
                         .font(.system(size: 36))
                 } else {
-                    Text(message.body)
+                    Text(text)
                         .font(.system(size: 14.5))
                         .lineSpacing(3)
                         .foregroundStyle(outbound ? .white : Theme.textPrimary)
@@ -377,10 +391,10 @@ private struct ChatBubble: View {
                 AttachmentChips(attachments: message.attachments, tinted: outbound)
             }
         }
-        .padding(.horizontal, message.body.isEmojiOnly ? 2 : 11)
-        .padding(.vertical, message.body.isEmojiOnly ? 0 : 7)
+        .padding(.horizontal, bare ? 2 : 11)
+        .padding(.vertical, bare ? 0 : 7)
         .background {
-            if !message.body.isEmojiOnly {
+            if !bare {
                 if outbound {
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(Theme.accentGradient)
@@ -396,6 +410,8 @@ private struct ChatBubble: View {
         }
         .frame(maxWidth: 640, alignment: outbound ? .trailing : .leading)
     }
+
+    private var bare: Bool { text.isEmojiOnly && parts.quote == nil }
 }
 
 // MARK: - Email rendering

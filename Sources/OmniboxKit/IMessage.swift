@@ -31,6 +31,7 @@ public final class IMessageReader: @unchecked Sendable {
     private let path: String
     private let lock = NSLock()
     private var contacts: [String: String]?
+    private var photos: [String: Data] = [:]
 
     public init(path: String = IMessageReader.defaultPath) {
         self.path = path
@@ -155,6 +156,12 @@ public final class IMessageReader: @unchecked Sendable {
         }
     }
 
+    public func photo(for handle: String) -> Data? {
+        _ = contactNames()
+        lock.lock(); defer { lock.unlock() }
+        return photos[Self.normalize(handle)]
+    }
+
     public func chat(guid: String) throws -> IMessageChat? {
         try chats(limit: 2000).first { $0.guid == guid }
     }
@@ -204,8 +211,8 @@ public final class IMessageReader: @unchecked Sendable {
                   let db else { sqlite3_close_v2(db); continue }
             defer { sqlite3_close_v2(db) }
             let queries = [
-                "SELECT IFNULL(r.ZFIRSTNAME,''), IFNULL(r.ZLASTNAME,''), IFNULL(r.ZORGANIZATION,''), p.ZFULLNUMBER FROM ZABCDPHONENUMBER p JOIN ZABCDRECORD r ON r.Z_PK = p.ZOWNER",
-                "SELECT IFNULL(r.ZFIRSTNAME,''), IFNULL(r.ZLASTNAME,''), IFNULL(r.ZORGANIZATION,''), e.ZADDRESS FROM ZABCDEMAILADDRESS e JOIN ZABCDRECORD r ON r.Z_PK = e.ZOWNER",
+                "SELECT IFNULL(r.ZFIRSTNAME,''), IFNULL(r.ZLASTNAME,''), IFNULL(r.ZORGANIZATION,''), p.ZFULLNUMBER, r.ZTHUMBNAILIMAGEDATA FROM ZABCDPHONENUMBER p JOIN ZABCDRECORD r ON r.Z_PK = p.ZOWNER",
+                "SELECT IFNULL(r.ZFIRSTNAME,''), IFNULL(r.ZLASTNAME,''), IFNULL(r.ZORGANIZATION,''), e.ZADDRESS, r.ZTHUMBNAILIMAGEDATA FROM ZABCDEMAILADDRESS e JOIN ZABCDRECORD r ON r.Z_PK = e.ZOWNER",
             ]
             for q in queries {
                 try? rows(db, q) { s in
@@ -213,6 +220,10 @@ public final class IMessageReader: @unchecked Sendable {
                     let name = full.isEmpty ? Self.text(s, 2) : full
                     let key = Self.normalize(Self.text(s, 3))
                     if !name.isEmpty, !key.isEmpty, map[key] == nil { map[key] = name }
+                    if !key.isEmpty, photos[key] == nil, var img = Self.blob(s, 4), img.count > 64 {
+                        if img.first == 0x01 { img.removeFirst() }
+                        photos[key] = img
+                    }
                 }
             }
         }
@@ -289,7 +300,10 @@ public actor IMessageConnector: Connector {
     }
 
     private func sync(perChat: Int) throws {
+        var avatars: [(String, Data)] = []
         for chat in try reader.chats(limit: backfillChats) {
+            for h in chat.participants { if let d = reader.photo(for: h) { avatars.append((h, d)) } }
+            if chat.participants.count == 1, let d = reader.photo(for: chat.participants[0]) { avatars.append((chat.guid, d)) }
             let after = lastRowID[chat.guid] ?? 0
             let items = try reader.messages(chatGUID: chat.guid, limit: perChat, afterRowID: after)
             for m in items {
@@ -301,6 +315,10 @@ public actor IMessageConnector: Connector {
                 ))
             }
             if let last = items.last { lastRowID[chat.guid] = max(after, last.rowID) }
+        }
+        let batch = avatars
+        Task { @MainActor in
+            for (h, d) in batch { AvatarDirectory.shared.register(handle: h, imageData: d) }
         }
     }
 

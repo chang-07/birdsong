@@ -47,6 +47,11 @@ public final class AvatarDirectory {
         ensureLoaded(handle)
     }
 
+    public func register(handle: String, imageData: Data) {
+        guard images[handle] == nil, let image = NSImage(data: imageData) else { return }
+        images[handle] = image
+    }
+
     public func image(for handle: String) -> NSImage? {
         images[handle]
     }
@@ -57,6 +62,10 @@ public final class AvatarDirectory {
               !inFlight.contains(handle) else { return }
 
         // Disk first: cheap, and survives relaunches.
+        if source.url.isFileURL {
+            if let image = NSImage(contentsOf: source.url) { images[handle] = image }
+            return
+        }
         let file = cacheDirectory.appendingPathComponent(Self.cacheKey(source.url))
         if let data = try? Data(contentsOf: file), let image = NSImage(data: data) {
             images[handle] = image

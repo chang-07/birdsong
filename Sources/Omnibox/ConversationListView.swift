@@ -143,15 +143,14 @@ private struct ConversationRow: View {
     private var unread: Bool { item.conversation.unreadCount > 0 }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 7) {
-            Circle()
-                .fill(unread ? Theme.accent : .clear)
-                .frame(width: 6, height: 6)
-                .padding(.top, 5)
+        let info = SourceInfo.of(item)
+        HStack(alignment: .top, spacing: 10) {
+            SourceAvatar(name: info.title, handle: item.conversation.externalID, info: info, size: 36)
+                .padding(.top, 1)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.conversation.title)
+                    Text(info.title)
                         .font(unread ? .omniTitle : .omniBody)
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
@@ -159,19 +158,31 @@ private struct ConversationRow: View {
                     Text(item.conversation.lastActivity.inboxLabel)
                         .font(.omniMeta)
                         .monospacedDigit()
-                        .foregroundStyle(Theme.textTertiary)
+                        .foregroundStyle(unread ? Theme.accent : Theme.textTertiary)
                 }
 
-                Text(item.previewSender.isEmpty ? item.preview : "\(item.previewSender): \(item.preview)")
-                    .font(.omniMeta)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 6) {
+                    Text(preview)
+                        .font(.omniMeta)
+                        .foregroundStyle(unread ? Theme.textPrimary.opacity(0.8) : Theme.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    if unread {
+                        Text(item.conversation.unreadCount > 99 ? "99+" : "\(item.conversation.unreadCount)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Theme.accent))
+                    }
+                }
 
                 HStack(spacing: 5) {
-                    AccountTag(label: item.accountLabel, colorHex: item.accountColorHex)
-                    if item.conversation.unreadCount > 1 {
-                        Text("\(item.conversation.unreadCount) unread")
+                    SourceTag(info: info)
+                    if item.conversation.kind != .email, info.name != item.accountLabel, item.accountLabel != "Beeper", item.accountLabel != "iMessage" {
+                        Text(item.accountLabel)
                             .font(.system(size: 10.5))
                             .foregroundStyle(Theme.textTertiary)
                     }
@@ -185,6 +196,11 @@ private struct ConversationRow: View {
             }
         }
     }
+
+    private var preview: String {
+        let text = MessageText.splitReply(MessageText.plain(item.preview)).text
+        return item.previewSender.isEmpty ? text : "\(item.previewSender): \(text)"
+    }
 }
 
 private struct SearchRow: View {
@@ -193,7 +209,7 @@ private struct SearchRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(hit.conversationTitle)
+                Text(hit.conversationTitle.components(separatedBy: " · ").last ?? hit.conversationTitle)
                     .font(.omniTitle)
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
@@ -204,7 +220,7 @@ private struct SearchRow: View {
                     .foregroundStyle(Theme.textTertiary)
             }
 
-            Text(hit.message.body)
+            Text(MessageText.plain(hit.message.body))
                 .font(.omniMeta)
                 .foregroundStyle(Theme.textSecondary)
                 .lineLimit(2)

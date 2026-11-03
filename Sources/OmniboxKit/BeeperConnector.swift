@@ -53,8 +53,9 @@ public actor BeeperConnector: Connector {
     private func backfill() async throws {
         let chats = try await client.chats(limit: backfillChats)
         for chat in chats.items {
+            await registerAvatars(chat)
             let page = try await client.messages(chatID: chat.id)
-            for msg in page.items { deliver(msg, in: chat) }
+            for msg in page.items { deliver(msg, in: chat, page: page.items, repair: true) }
         }
     }
 
@@ -65,13 +66,41 @@ public actor BeeperConnector: Connector {
         for chat in chats.items {
             // Only spend a message fetch on chats that report unread traffic.
             guard (chat.unreadCount ?? 0) > 0 else { continue }
+            await registerAvatars(chat)
             guard let page = try? await client.messages(chatID: chat.id) else { continue }
-            for msg in page.items { deliver(msg, in: chat) }
+            for msg in page.items { deliver(msg, in: chat, page: page.items) }
         }
     }
 
-    private func deliver(_ msg: BeeperMessage, in chat: BeeperChat) {
-        guard let body = msg.text, !body.isEmpty else { return }
+    static func avatarURL(_ raw: String?) -> URL? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if raw.hasPrefix("/") { return URL(fileURLWithPath: raw) }
+        return URL(string: raw)
+    }
+
+    private func registerAvatars(_ chat: BeeperChat) async {
+        let people = chat.participants?.items ?? []
+        var pairs: [(String, URL)] = people.compactMap { u in
+            guard let id = u.id, let url = Self.avatarURL(u.imgURL) else { return nil }
+            return (id, url)
+        }
+        let chatImage = Self.avatarURL(chat.imgURL)
+            ?? (chat.type == "single" ? people.first { $0.isSelf != true }.flatMap { Self.avatarURL($0.imgURL) } : nil)
+        if let chatImage { pairs.append((chat.id, chatImage)) }
+        guard !pairs.isEmpty else { return }
+        await MainActor.run {
+            for (handle, url) in pairs { AvatarDirectory.shared.register(handle: handle, url: url, bearer: nil) }
+        }
+    }
+
+    private func deliver(_ msg: BeeperMessage, in chat: BeeperChat, page: [BeeperMessage] = [], repair: Bool = false) {
+        guard let raw = msg.text, !raw.isEmpty else { return }
+        var body = MessageText.plain(raw)
+        if let linked = msg.linkedMessageID, let original = page.first(where: { $0.id == linked }), let quoted = original.text {
+            let who = (original.isSender ?? false) ? "You" : (original.senderName ?? "?")
+            body = MessageText.withReply(body, quoting: who, quoted)
+        }
+        if repair, body != raw { context?.amend(externalID: msg.id, body: body) }
         let network = (chat.network ?? account.label).capitalized
         let title = chat.title.map { "\(network) · \($0)" } ?? network
         context?.deliver(IncomingMessage(
