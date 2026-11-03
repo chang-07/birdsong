@@ -77,11 +77,8 @@ Re-run the checks:
   approval UI (`OutboxView`, Cmd-Shift-E) compiles, but you run the GUI
   yourself on m5, or we expose Beeper to m2. The **CLI is the working Beeper
   surface today.**
-- **iMessage send not live-tested by the agent.** The first send triggers
-  macOS's "allow control of Messages" prompt on your screen, so it was left
-  for you: draft a text to yourself and approve it. Messages must be running
-  (the sender refuses rather than launching it). The app process also needs
-  Full Disk Access to read `chat.db`.
+- iMessage send verified live (self-chat, 2026-11-03). Messages must be running;
+  the app process needs Full Disk Access to read `chat.db`.
 - **Register the MCP server** (installed at `~/.local/bin/omnibox`):
   `claude mcp add omnibox -s user -- ~/.local/bin/omnibox mcp`. Remove the raw
   `beeper` MCP entry if you want the agent to have no ungated send path.
