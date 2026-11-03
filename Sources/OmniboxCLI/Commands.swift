@@ -52,19 +52,9 @@ struct Commands {
 
     func store() throws -> MessageStore { try MessageStore(path: Paths.store) }
 
-    func outboxService(_ store: MessageStore, _ client: BeeperClient) -> OutboxService {
-        let blocked = self.blocked
-        return OutboxService(store: store) { item in
-            if item.envelope != nil { try await MailDispatch.send(item, configURL: Paths.config); return }
-            if item.network == "iMessage" {
-                try await IMessageSender.send(text: item.body, toChatGUID: item.conversationExternalID)
-                return
-            }
-            let live = try await client.chat(id: item.conversationExternalID)
-            if let net = live.network?.lowercased(), blocked.contains(net) {
-                throw CLIError("sending on \(net) is blocked by policy")
-            }
-            _ = try await client.send(chatID: item.conversationExternalID, text: item.body)
+    func outboxService(_ store: MessageStore, _ client: BeeperClient?) -> OutboxService {
+        OutboxService(store: store) { item in
+            try await OutboxDispatcher.dispatch(item, beeper: client, configURL: Paths.config)
         }
     }
 
@@ -201,13 +191,13 @@ struct Commands {
 
     func approve(id: String) async throws -> String {
         let s = try store()
-        let done = try await outboxService(s, try client()).approve(id: id)
+        let done = try await outboxService(s, try? client()).approve(id: id)
         return "sent \(done.id) → \(done.network ?? "?")"
     }
 
     func reject(id: String) async throws -> String {
         let s = try store()
-        try await outboxService(s, try client()).reject(id: id)
+        try await outboxService(s, nil).reject(id: id)
         return "rejected \(id)"
     }
 

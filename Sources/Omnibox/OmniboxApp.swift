@@ -48,6 +48,8 @@ struct OmniboxApp: App {
 
             CommandGroup(after: .sidebar) {
                 Divider()
+                Button("Assistant") { model.mode = .assistant }
+                    .keyboardShortcut("0", modifiers: .command)
                 Button("All") { model.filter = .all }
                     .keyboardShortcut("1", modifiers: .command)
                 Button("Unread") { model.filter = .unread }
@@ -64,14 +66,25 @@ struct RootView: View {
     @State private var ticker = Date()
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView(model: model)
-                .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 280)
-        } content: {
-            ConversationListView(model: model)
-                .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 470)
-        } detail: {
-            ThreadView(model: model)
+        Group {
+            if model.mode == .assistant {
+                NavigationSplitView {
+                    SidebarView(model: model)
+                        .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 280)
+                } detail: {
+                    AssistantView(model: model, assistant: model.assistant)
+                }
+            } else {
+                NavigationSplitView {
+                    SidebarView(model: model)
+                        .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 280)
+                } content: {
+                    ConversationListView(model: model)
+                        .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 470)
+                } detail: {
+                    ThreadView(model: model)
+                }
+            }
         }
         .background(Theme.page)
         .onChange(of: model.engine?.revision ?? 0) { _, _ in

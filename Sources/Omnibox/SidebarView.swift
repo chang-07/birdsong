@@ -7,6 +7,8 @@ struct SidebarView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
+                assistantRow
+                    .padding(.top, 6)
                 SectionLabel("Inbox")
                 filterRow(.all, title: "All", icon: "tray", badge: model.counts.total)
                 filterRow(.unread, title: "Unread", icon: "circle.righthalf.filled", badge: model.counts.unread)
@@ -38,10 +40,39 @@ struct SidebarView: View {
         }
     }
 
+    private var assistantRow: some View {
+        let selected = model.mode == .assistant
+        return NotionRow(selected: selected) {
+            model.mode = .assistant
+        } content: {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(selected ? Theme.accent : Theme.textTertiary)
+                    .frame(width: 15)
+                Text("Assistant")
+                    .font(.omniSidebar)
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                Spacer(minLength: 4)
+                if model.pendingOutboxCount > 0 {
+                    Text("\(model.pendingOutboxCount)")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color(hexString: "#E16259")))
+                        .help("Drafts waiting for approval")
+                }
+            }
+        }
+    }
+
     private func filterRow(_ filter: FeedFilter, title: String, icon: String, badge: Int) -> some View {
-        let selected = model.filter == filter
+        let selected = model.mode == .inbox && model.filter == filter
         return NotionRow(selected: selected) {
             model.filter = filter
+            model.mode = .inbox
         } content: {
             HStack(spacing: 8) {
                 Image(systemName: icon)
@@ -68,7 +99,7 @@ struct SidebarView: View {
     private func accountRow(
         id: String?, label: String, colorHex: String?, state: ConnectorState?, detail: String? = nil
     ) -> some View {
-        let selected = model.accountFilter == id
+        let selected = model.mode == .inbox && model.accountFilter == id
         return NotionRow(selected: selected) {
             // Clicking the active account clears the filter, so the row doubles
             // as its own off switch.

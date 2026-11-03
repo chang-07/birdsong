@@ -14,11 +14,15 @@ final class AppModel {
     private(set) var configuration = Configuration(accounts: [])
     var showingAccounts = false
 
+    enum Mode { case assistant, inbox }
+    var mode: Mode = .assistant
+    let assistant = AssistantModel()
+
     var filter: FeedFilter = .all {
-        didSet { reload() }
+        didSet { mode = .inbox; reload() }
     }
     var accountFilter: String? {
-        didSet { reload() }
+        didSet { mode = .inbox; reload() }
     }
     var searchText: String = "" {
         didSet { reloadSearchSoon() }
@@ -187,6 +191,7 @@ final class AppModel {
     // MARK: - Actions
 
     func select(_ conversationID: String) {
+        mode = .inbox
         selectedConversationID = conversationID
         guard let engine, let conversation = selectedConversation, conversation.unreadCount > 0 else { return }
         Task {

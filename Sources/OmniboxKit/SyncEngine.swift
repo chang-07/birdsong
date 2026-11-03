@@ -27,14 +27,8 @@ public final class SyncEngine {
     /// the engine dispatch through the matching connector. Discord is blocked
     /// by default (its bridge is a user account and automated sends risk a ban).
     @ObservationIgnored
-    public private(set) lazy var outbox: OutboxService = OutboxService(store: store) { [weak self] item in
-        if item.envelope != nil { try await MailDispatch.send(item); return }
-        if item.network == "iMessage" {
-            try await IMessageSender.send(text: item.body, toChatGUID: item.conversationExternalID)
-            return
-        }
-        guard let self else { throw ConnectorError("engine is gone") }
-        try await self.send(conversationID: item.conversationID, body: item.body)
+    public private(set) lazy var outbox: OutboxService = OutboxService(store: store) { item in
+        try await OutboxDispatcher.dispatch(item, beeper: BeeperClient.fromKeychain())
     }
 
     public init(store: MessageStore) {
