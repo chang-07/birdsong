@@ -55,7 +55,7 @@ echo "Generating Swift bindings…"
 GENERATED="$VENDOR/generated"
 rm -rf "$GENERATED" && mkdir -p "$GENERATED"
 cargo run --release -p matrix-sdk-crypto-ffi --target "$TARGET" \
-    --bin matrix_sdk_crypto_ffi -- \
+    --bin matrix-sdk-crypto-ffi -- \
     generate --library "$BUILT/libmatrix_sdk_crypto_ffi.dylib" \
     --language swift --out-dir "$GENERATED"
 

@@ -27,7 +27,7 @@ struct OutboxTests {
                                        conversationExternalID: "!room", network: "instagram", body: "hi")
         #expect(item.status == .pending)
         #expect(rec.sends.isEmpty)
-        #expect(try svc.pending().count == 1)
+        #expect(try await svc.pending().count == 1)
     }
 
     @Test("Approval dispatches and marks sent")
@@ -41,7 +41,7 @@ struct OutboxTests {
         #expect(sent.status == .sent)
         #expect(rec.sends.count == 1)
         #expect(rec.sends.first?.2 == "hi")
-        #expect(try svc.pending().isEmpty)
+        #expect(try await svc.pending().isEmpty)
     }
 
     @Test("Rejection never dispatches")
@@ -51,7 +51,7 @@ struct OutboxTests {
         let svc = OutboxService(store: store, dispatch: rec.dispatch)
         let item = try await svc.draft(accountID: "beeper", conversationID: "c1",
                                        conversationExternalID: "!room", network: "instagram", body: "hi")
-        try svc.reject(id: item.id)
+        try await svc.reject(id: item.id)
         #expect(rec.sends.isEmpty)
         #expect(try store.outboxItem(id: item.id)?.status == .rejected)
     }
