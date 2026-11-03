@@ -6,16 +6,30 @@ public struct SMTPError: LocalizedError {
     public var errorDescription: String? { message }
 }
 
-/// A small implicit-TLS SMTP client (port 465 style). STARTTLS is deliberately
-/// not supported: Network.framework cannot upgrade a live connection in place,
-/// and every major provider offers implicit TLS on 465.
+/// SMTP over implicit TLS (465), or STARTTLS on 587 for providers such as
+/// Microsoft 365 that offer nothing else.
 public actor SMTPClient {
-    private let connection: LineConnection
+    private let connection: any SMTPTransport
     private let host: String
+    private let startTLS: Bool
 
     public init(host: String, port: UInt16 = 465) {
         self.host = host
-        connection = LineConnection(host: host, port: port, useTLS: true)
+        startTLS = port == 587
+        connection = startTLS
+            ? StartTLSConnection(host: host, port: port)
+            : LineConnection(host: host, port: port, useTLS: true)
+    }
+
+    private func greet() async throws {
+        try await connection.connect()
+        _ = try await expect(code: 220)
+        try await command("EHLO omnibox.local", expecting: 250)
+        if startTLS, let tls = connection as? StartTLSConnection {
+            try await command("STARTTLS", expecting: 220)
+            await tls.startTLS()
+            try await command("EHLO omnibox.local", expecting: 250)
+        }
     }
 
     private func authenticate(user: String, password: String) async throws {
@@ -30,17 +44,13 @@ public actor SMTPClient {
 
     /// Connect, greet, and authenticate with a password.
     public func open(user: String, password: String) async throws {
-        try await connection.connect()
-        _ = try await expect(code: 220)
-        try await command("EHLO omnibox.local", expecting: 250)
+        try await greet()
         try await authenticate(user: user, password: password)
     }
 
     /// Connect, greet, and authenticate with an OAuth access token.
     public func open(user: String, accessToken: String) async throws {
-        try await connection.connect()
-        _ = try await expect(code: 220)
-        try await command("EHLO omnibox.local", expecting: 250)
+        try await greet()
 
         let credential = XOAuth2.initialResponse(user: user, accessToken: accessToken)
         try await connection.write("AUTH XOAUTH2 \(credential)\r\n")
@@ -67,6 +77,11 @@ public actor SMTPClient {
         try await connection.write(Self.dotStuff(message))
         try await connection.write("\r\n.\r\n")
         _ = try await expect(code: 250)
+        try? await command("QUIT", expecting: 221)
+        await connection.close()
+    }
+
+    public func quit() async {
         try? await command("QUIT", expecting: 221)
         await connection.close()
     }

@@ -19,6 +19,14 @@ import Foundation
                 let r = try await c.select(mailbox: acct.mailbox ?? "INBOX")
                 await c.logout()
                 print("✅ \(acct.address): refresh → XOAUTH2 → SELECT ok (\(r.text.prefix(40)))")
+                if let smtp = acct.smtp {
+                    let s = SMTPClient(host: smtp.host, port: UInt16(smtp.port ?? 465))
+                    let sa = try await CredentialResolver(config: acct).smtpAuth()
+                    guard case .accessToken(let st) = sa.secret else { continue }
+                    try await s.open(user: sa.username, accessToken: st)
+                    await s.quit()
+                    print("✅ \(acct.address): SMTP \(smtp.host):\(smtp.port ?? 465) XOAUTH2 ok (nothing sent)")
+                }
             } catch { print("❌ \(acct.address): \(error)"); failures += 1 }
         }
         print(failures == 0 ? "✅ MAIL CHECK PASSED" : "❌ \(failures) failed")

@@ -10,5 +10,6 @@ swiftc -O -swift-version 6 -parse-as-library \
   Sources/OmniboxKit/MessageStore.swift Sources/OmniboxKit/Outbox.swift Sources/OmniboxKit/Keychain.swift \
   Sources/OmniboxKit/OAuth.swift Sources/OmniboxKit/Configuration.swift Sources/OmniboxKit/CredentialResolver.swift \
   Sources/OmniboxKit/IMAPClient.swift Sources/OmniboxKit/LineConnection.swift Sources/OmniboxKit/MIME.swift \
+  Sources/OmniboxKit/SMTPClient.swift Sources/OmniboxKit/StartTLSConnection.swift \
   scripts/mail-check/main.swift -o "$OUT"
 "$OUT"
