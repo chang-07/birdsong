@@ -31,7 +31,7 @@ public struct BeeperClient: Sendable {
         return BeeperClient(config: .init(token: token))
     }
 
-    static func keychainToken(service: String = "beeper-desktop-api", account: String = "beeper") -> String? {
+    public static func keychainToken(service: String = "beeper-desktop-api", account: String = "beeper") -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

@@ -29,6 +29,9 @@ let package = Package(
             linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                                            "-Xlinker", "__info_plist", "-Xlinker", "Resources/Info.plist"])]
         ),
+        // Headless CLI: the agent's read/draft interface and the human's
+        // approval surface, sharing the app's store.
+        .executableTarget(name: "OmniboxCLI", dependencies: ["OmniboxKit"]),
         .testTarget(name: "OmniboxKitTests", dependencies: ["OmniboxKit", "MatrixSDKCrypto"]),
     ]
 )
