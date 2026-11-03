@@ -152,4 +152,5 @@ public struct Row: Sendable {
 
 extension Date {
     var millis: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
+    init(millis: Int) { self = Date(timeIntervalSince1970: Double(millis) / 1000) }
 }

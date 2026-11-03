@@ -4,8 +4,15 @@ import CryptoKit
 /// Durable home for every message from every account, and the single place the
 /// unified inbox is computed.
 public final class MessageStore: @unchecked Sendable {
-    private let db: Database
-    private let lock = NSLock()
+    let db: Database
+    let lock = NSLock()
+
+    /// Run `body` holding the store lock. Internal so outbox/audit methods in
+    /// other files share the same serialization as the core queries.
+    func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock(); defer { lock.unlock() }
+        return try body()
+    }
 
     public init(path: String) throws {
         db = try Database(path: path)
@@ -99,6 +106,35 @@ public final class MessageStore: @unchecked Sendable {
       key        TEXT NOT NULL,
       value      TEXT NOT NULL,
       PRIMARY KEY (account_id, key)
+    );
+
+    -- Agent send gate. Every message the agent wants to send lands here as
+    -- 'pending' and is only dispatched after a human approves it; the app
+    -- never lets the agent reach a connector's send directly.
+    CREATE TABLE IF NOT EXISTS outbox (
+      id                       TEXT PRIMARY KEY,
+      account_id               TEXT NOT NULL,
+      conversation_id          TEXT NOT NULL,
+      conversation_external_id TEXT NOT NULL,
+      conversation_title       TEXT NOT NULL DEFAULT '',
+      network                  TEXT,
+      body                     TEXT NOT NULL,
+      status                   TEXT NOT NULL DEFAULT 'pending',
+      created_by               TEXT NOT NULL DEFAULT 'agent',
+      created_at               INTEGER NOT NULL,
+      approved_at              INTEGER,
+      sent_at                  INTEGER,
+      error                    TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, created_at DESC);
+
+    -- Append-only record of what the agent read and sent.
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id     INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts     INTEGER NOT NULL,
+      actor  TEXT NOT NULL,
+      action TEXT NOT NULL,
+      detail TEXT
     );
     """
 
