@@ -29,6 +29,10 @@ public final class SyncEngine {
     @ObservationIgnored
     public private(set) lazy var outbox: OutboxService = OutboxService(store: store) { [weak self] item in
         if item.envelope != nil { try await MailDispatch.send(item); return }
+        if item.network == "iMessage" {
+            try await IMessageSender.send(text: item.body, toChatGUID: item.conversationExternalID)
+            return
+        }
         guard let self else { throw ConnectorError("engine is gone") }
         try await self.send(conversationID: item.conversationID, body: item.body)
     }

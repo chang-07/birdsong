@@ -36,6 +36,18 @@ Live e2e done: a real message drafted → approved → sent to the "Note to self
 chat → confirmed on read-back. Discord refused. No message sent to any real
 contact.
 
+**Email sends through the gate.** `mail-draft`/`mail-reply` (and MCP
+`draft_email`/`draft_email_reply`) queue a pending email with recipients,
+subject and reply threading; approval sends via SMTP. STARTTLS on 587 added for
+Microsoft 365, so UWO sends too. Live-tested: self-addressed emails from UWO
+and Fastmail plus a threaded reply all delivered.
+
+**iMessage/SMS.** Read-only reader over `~/Library/Messages/chat.db` (decodes
+the binary `attributedBody` that newer macOS uses, names from Contacts).
+Chats merge into `chats`/`list_chats`; ids like `any;-;+1…` route to iMessage.
+Drafts go through the same gate; approval sends with AppleScript to Messages.
+`IMessageConnector` feeds the app.
+
 ## How to use it today (headless, on m5)
 
 ```bash
@@ -65,12 +77,14 @@ Re-run the checks:
   approval UI (`OutboxView`, Cmd-Shift-E) compiles, but you run the GUI
   yourself on m5, or we expose Beeper to m2. The **CLI is the working Beeper
   surface today.**
+- **iMessage send not live-tested by the agent.** The first send triggers
+  macOS's "allow control of Messages" prompt on your screen, so it was left
+  for you: draft a text to yourself and approve it. Messages must be running
+  (the sender refuses rather than launching it). The app process also needs
+  Full Disk Access to read `chat.db`.
 - **Register the MCP server** (installed at `~/.local/bin/omnibox`):
   `claude mcp add omnibox -s user -- ~/.local/bin/omnibox mcp`. Remove the raw
   `beeper` MCP entry if you want the agent to have no ungated send path.
-- UWO send needs STARTTLS in `SMTPClient`.
-- Mail drafts through the approval gate aren't wired yet (chat drafts are).
-- iMessage connector not started.
 - Matrix crypto build was broken on this machine; fixed both bugs
   (`arm64`→`aarch64`, binding-generator bin name) so the full package links.
 
