@@ -227,6 +227,31 @@ final class AppModel {
         }
     }
 
+    // MARK: - Agent send gate (outbox)
+
+    private(set) var outboxItems: [OutboxItem] = []
+    var showingOutbox = false
+    var pendingOutboxCount: Int { outboxItems.lazy.filter { $0.status == .pending }.count }
+
+    func loadOutbox() {
+        guard let engine else { return }
+        Task { outboxItems = (try? await engine.outbox.all()) ?? [] }
+    }
+
+    func approveOutbox(_ id: String) {
+        guard let engine else { return }
+        Task {
+            do { _ = try await engine.outbox.approve(id: id) }
+            catch { errorMessage = (error as? LocalizedError)?.errorDescription ?? "\(error)" }
+            loadOutbox(); reload()
+        }
+    }
+
+    func rejectOutbox(_ id: String) {
+        guard let engine else { return }
+        Task { try? await engine.outbox.reject(id: id); loadOutbox() }
+    }
+
     // MARK: - Notifications
 
     private func requestNotificationPermission() {

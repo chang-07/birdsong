@@ -23,6 +23,15 @@ public final class SyncEngine {
     public let store: MessageStore
     private var connectors: [String: any Connector] = [:]
 
+    /// The agent send gate. Drafts queue here; a human approves; only then does
+    /// the engine dispatch through the matching connector. Discord is blocked
+    /// by default (its bridge is a user account and automated sends risk a ban).
+    @ObservationIgnored
+    public private(set) lazy var outbox: OutboxService = OutboxService(store: store) { [weak self] item in
+        guard let self else { throw ConnectorError("engine is gone") }
+        try await self.send(conversationID: item.conversationID, body: item.body)
+    }
+
     public init(store: MessageStore) {
         self.store = store
     }

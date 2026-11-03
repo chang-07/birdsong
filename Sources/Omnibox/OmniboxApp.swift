@@ -31,6 +31,10 @@ struct OmniboxApp: App {
             CommandGroup(replacing: .appSettings) {
                 Button("Accounts…") { model.showingAccounts = true }
                     .keyboardShortcut(",", modifiers: .command)
+                Button(model.pendingOutboxCount > 0 ? "Approvals (\(model.pendingOutboxCount))…" : "Approvals…") {
+                    model.loadOutbox(); model.showingOutbox = true
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
             }
 
             CommandMenu("Message") {
@@ -73,9 +77,13 @@ struct RootView: View {
         .onChange(of: model.engine?.revision ?? 0) { _, _ in
             model.syncIfNeeded()
             model.updateBadge()
+            model.loadOutbox()
         }
         .sheet(isPresented: $model.showingAccounts) {
             AccountsView(model: model)
+        }
+        .sheet(isPresented: $model.showingOutbox) {
+            OutboxView(model: model)
         }
         // Relative timestamps ("12m ago") need a nudge to stay honest.
         .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now in
