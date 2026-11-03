@@ -92,6 +92,10 @@ public struct BeeperClient: Sendable {
         return try Self.decoder.decode(BeeperList<BeeperChat>.self, from: try await request("GET", "/v1/chats", query: q))
     }
 
+    public func chat(id: String) async throws -> BeeperChat {
+        try Self.decoder.decode(BeeperChat.self, from: try await request("GET", "/v1/chats/\(id)"))
+    }
+
     public func messages(chatID: String, cursor: String? = nil, direction: String? = nil) async throws -> BeeperList<BeeperMessage> {
         var q: [URLQueryItem] = []
         if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }

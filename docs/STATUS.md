@@ -18,11 +18,19 @@ tables. A draft lands `pending` and only sends after approval — enforced in
 code, not a prompt. **Discord is blocked** by policy (its bridge is a user
 account; automated sends risk a ban). Unit tests 6/6 green.
 
-**Mail — Gmail (schangchang.li@, shengchang7.li@).** OAuth via the refresh
-tokens imported from Thunderbird + Thunderbird's Google client. `CredentialResolver`
-refreshes them from the file-store secret; `IMAPClient` authenticates XOAUTH2.
-Verified: refresh → connect → XOAUTH2 → `SELECT INBOX` success, and the app's
-`config.json → resolver → access token` path for both accounts.
+**Mail — all four accounts.** Gmail x2 (schangchang.li@, shengchang7.li@),
+UWO/Microsoft 365 (sli3244@uwo.ca), Fastmail (hi@chang.work). OAuth refresh
+tokens imported from Thunderbird; `AccountConfig.oauthProvider`
+(`google`/`microsoft`/`fastmail`) selects the token endpoint. Microsoft rotates
+refresh tokens on every use; the resolver persists the new one. Verified for
+all four: refresh → XOAUTH2 → `SELECT INBOX`. UWO is read-only for now:
+Microsoft SMTP needs STARTTLS on 587 and `SMTPClient` only does implicit TLS.
+
+**`omnibox mcp` — agent interface with the gate built in.** Stdio MCP server
+with tools `list_accounts`, `list_chats`, `read_chat`, `list_mail`, `read_mail`,
+`draft_message`, `list_outbox`. There is no approve tool. Drafts look up the
+chat's real network from Beeper, and approval re-checks it before sending, so a
+Discord chat is refused even if the caller lies about the network.
 
 Live e2e done: a real message drafted → approved → sent to the "Note to self"
 chat → confirmed on read-back. Discord refused. No message sent to any real
@@ -37,7 +45,9 @@ BIN=.build/debug/OmniboxCLI
 $BIN accounts
 $BIN chats --limit 40
 $BIN read "<chatID>" --limit 20
-$BIN draft "<chatID>" "your message" --network Instagram --title "…"   # queues pending
+$BIN mail [--account fastmail] [--limit 15]
+$BIN mail-read <account> <uid>
+$BIN draft "<chatID>" "your message"   # queues pending; network looked up live
 $BIN outbox --pending
 $BIN approve "<id>"      # sends; Discord is refused
 $BIN reject  "<id>"
@@ -55,13 +65,11 @@ Re-run the checks:
   approval UI (`OutboxView`, Cmd-Shift-E) compiles, but you run the GUI
   yourself on m5, or we expose Beeper to m2. The **CLI is the working Beeper
   surface today.**
-- **Mail: Fastmail (hi@chang.work) and UWO (sli3244@uwo.ca) are not wired.**
-  `CredentialResolver` hardcodes Google's token endpoint; Microsoft/Fastmail
-  need per-provider endpoints threaded through config. Their refresh tokens are
-  extracted but not provisioned.
-- **External agent via raw Beeper MCP bypasses the gate.** To keep approval
-  enforced, the agent must draft through `OmniboxCLI`/the app, not send through
-  the Beeper MCP directly. (A dedicated `omnibox-mcp` would close this.)
+- **Register the MCP server** (installed at `~/.local/bin/omnibox`):
+  `claude mcp add omnibox -s user -- ~/.local/bin/omnibox mcp`. Remove the raw
+  `beeper` MCP entry if you want the agent to have no ungated send path.
+- UWO send needs STARTTLS in `SMTPClient`.
+- Mail drafts through the approval gate aren't wired yet (chat drafts are).
 - iMessage connector not started.
 - Matrix crypto build was broken on this machine; fixed both bugs
   (`arm64`→`aarch64`, binding-generator bin name) so the full package links.

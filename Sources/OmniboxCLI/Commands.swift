@@ -1,0 +1,197 @@
+import Foundation
+import OmniboxKit
+
+struct CLIError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+enum Paths {
+    static var support: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory())
+        let dir = base.appendingPathComponent("Omnibox")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    static var store: String { support.appendingPathComponent("omnibox.sqlite").path }
+    static var config: URL { support.appendingPathComponent("config.json") }
+}
+
+func securityCLIToken() -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    p.arguments = ["find-generic-password", "-s", "beeper-desktop-api", "-a", "beeper", "-w"]
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return nil }
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+    let s = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return s.isEmpty ? nil : s
+}
+
+struct Commands {
+    let blocked: Set<String> = ["discord"]
+
+    func client() throws -> BeeperClient {
+        let env = ProcessInfo.processInfo.environment["BEEPER_TOKEN"]
+        guard let token = (env?.isEmpty == false ? env : nil) ?? securityCLIToken() else {
+            throw CLIError("no Beeper token (set BEEPER_TOKEN or add it to the keychain)")
+        }
+        return BeeperClient(config: .init(token: token))
+    }
+
+    func store() throws -> MessageStore { try MessageStore(path: Paths.store) }
+
+    func outboxService(_ store: MessageStore, _ client: BeeperClient) -> OutboxService {
+        let blocked = self.blocked
+        return OutboxService(store: store) { item in
+            let live = try await client.chat(id: item.conversationExternalID)
+            if let net = live.network?.lowercased(), blocked.contains(net) {
+                throw CLIError("sending on \(net) is blocked by policy")
+            }
+            _ = try await client.send(chatID: item.conversationExternalID, text: item.body)
+        }
+    }
+
+    func accounts() async throws -> String {
+        var lines = try await client().accounts().map {
+            "\($0.network ?? "?")\t\($0.user?.fullName ?? $0.user?.username ?? "")\t[\($0.status ?? "")]"
+        }
+        if let cfg = try? Configuration.load(from: Paths.config) {
+            for a in cfg.accounts where a.kind == .imap { lines.append("Mail\t\(a.address)\t[\(a.id)]") }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func chats(limit: Int, unreadOnly: Bool = false) async throws -> String {
+        let page = try await client().chats(limit: limit)
+        let rows = page.items.filter { !unreadOnly || ($0.unreadCount ?? 0) > 0 }.map { c in
+            let unread = (c.unreadCount ?? 0) > 0 ? "● " : "  "
+            return "\(unread)[\(c.network ?? "?")] \(c.title ?? "(untitled)")\t\(c.id)"
+        }
+        return rows.isEmpty ? "(none)" : rows.joined(separator: "\n")
+    }
+
+    func read(chatID: String, limit: Int) async throws -> String {
+        let c = try client()
+        let page = try await c.messages(chatID: chatID)
+        let sorted = page.items.sorted { ($0.timestamp ?? "") < ($1.timestamp ?? "") }
+        return sorted.suffix(limit).map { m in
+            let who = (m.isSender ?? false) ? "me" : (m.senderName ?? "?")
+            let files = (m.attachments ?? []).map { " [\($0.type ?? "file"): \($0.fileName ?? $0.srcURL ?? "")]" }.joined()
+            return "\(m.timestamp ?? "")  \(who): \(m.text ?? "")\(files)"
+        }.joined(separator: "\n")
+    }
+
+    func draft(chatID: String, body: String, createdBy: String) async throws -> String {
+        let chat = try await client().chat(id: chatID)
+        let net = chat.network ?? "?"
+        let item = try await OutboxService(store: try store()) { _ in }
+            .draft(accountID: "beeper", conversationID: chatID, conversationExternalID: chatID,
+                   conversationTitle: chat.title ?? chatID, network: net, body: body, createdBy: createdBy)
+        let note = blocked.contains(net.lowercased()) ? " — note: \(net) sends are blocked, approval will refuse it" : ""
+        return "queued \(item.id) [pending] to \(net) · \(chat.title ?? chatID)\(note). Chang must approve it (omnibox approve \(item.id) or the app's Approvals view)."
+    }
+
+    func outbox(pendingOnly: Bool) throws -> String {
+        let s = try store()
+        let items = pendingOnly ? try s.outbox(status: .pending) : try s.outbox()
+        if items.isEmpty { return "(empty)" }
+        return items.map { i in
+            var line = "\(i.id)  [\(i.status.rawValue)]  \(i.network ?? "?") · \(i.conversationTitle)\n    \(i.body)"
+            if let e = i.error { line += "\n    error: \(e)" }
+            return line
+        }.joined(separator: "\n")
+    }
+
+    func approve(id: String) async throws -> String {
+        let s = try store()
+        let done = try await outboxService(s, try client()).approve(id: id)
+        return "sent \(done.id) → \(done.network ?? "?")"
+    }
+
+    func reject(id: String) async throws -> String {
+        let s = try store()
+        try await outboxService(s, try client()).reject(id: id)
+        return "rejected \(id)"
+    }
+
+    func mailAccounts(matching filter: String?) throws -> [AccountConfig] {
+        let cfg = try Configuration.load(from: Paths.config)
+        let all = cfg.accounts.filter { $0.kind == .imap }
+        guard let f = filter?.lowercased(), !f.isEmpty else { return all }
+        let hit = all.filter { $0.id.lowercased().contains(f) || $0.address.lowercased().contains(f) || $0.label.lowercased().contains(f) }
+        if hit.isEmpty { throw CLIError("no mail account matches \(f)") }
+        return hit
+    }
+
+    private func open(_ acct: AccountConfig) async throws -> IMAPClient {
+        guard let imap = acct.imap else { throw CLIError("\(acct.address) has no IMAP settings") }
+        let auth = try await CredentialResolver(config: acct).imapAuth()
+        let c = IMAPClient(host: imap.host, port: UInt16(imap.port ?? 993))
+        try await c.connect()
+        switch auth.secret {
+        case .accessToken(let t): try await c.authenticateOAuth(user: auth.username, accessToken: t)
+        case .password(let p): try await c.login(user: auth.username, password: p)
+        }
+        _ = try await c.select(mailbox: acct.mailbox ?? "INBOX")
+        return c
+    }
+
+    func mail(account: String?, limit: Int) async throws -> String {
+        var out: [String] = []
+        for acct in try mailAccounts(matching: account) {
+            do {
+                let c = try await open(acct)
+                let total = await c.exists
+                guard total > 0 else { out.append("## \(acct.address)\n(empty)"); await c.logout(); continue }
+                let first = max(1, total - limit + 1)
+                let msgs = try await c.fetch(range: "\(first):\(total)", byUID: false)
+                await c.logout()
+                out.append("## \(acct.address)  [\(acct.id)]")
+                for m in msgs.sorted(by: { $0.uid > $1.uid }) {
+                    let e = MIMEParser.parse(m.source)
+                    let unread = m.flags.contains("\\Seen") ? "  " : "● "
+                    let date = e.date.map { ISO8601DateFormatter().string(from: $0) } ?? ""
+                    out.append("\(unread)uid \(m.uid)  \(date)  \(e.from?.displayName ?? "?") — \(e.subject ?? "(no subject)")")
+                }
+            } catch {
+                out.append("## \(acct.address)\nerror: \(error.localizedDescription)")
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    func readMail(account: String, uid: Int, maxChars: Int = 8000) async throws -> String {
+        guard let acct = try mailAccounts(matching: account).first else { throw CLIError("no account") }
+        let c = try await open(acct)
+        let msgs = try await c.fetch(range: String(uid), byUID: true)
+        await c.logout()
+        guard let m = msgs.first else { throw CLIError("uid \(uid) not found in \(acct.address)") }
+        let e = MIMEParser.parse(m.source)
+        var lines = [
+            "From: \(e.from.map { "\($0.displayName) <\($0.address)>" } ?? "?")",
+            "To: \(e.addresses("to").map(\.address).joined(separator: ", "))",
+            "Subject: \(e.subject ?? "")",
+            "Date: \(e.header("date") ?? "")",
+        ]
+        if !e.attachments.isEmpty {
+            lines.append("Attachments: " + e.attachments.map { "\($0.filename) (\($0.mimeType), \($0.size) B)" }.joined(separator: "; "))
+        }
+        lines.append("")
+        var raw = e.text
+        for (k, v) in ["&zwnj;": "", "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#39;": "'", "\u{200C}": "", "\u{00A0}": " "] {
+            raw = raw.replacingOccurrences(of: k, with: v)
+        }
+        let text = raw.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .split(whereSeparator: \.isEmpty).map { $0.joined(separator: "\n") }.joined(separator: "\n\n")
+        lines.append(String(text.prefix(maxChars)))
+        return lines.joined(separator: "\n")
+    }
+}
