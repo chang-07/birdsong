@@ -28,6 +28,7 @@ public final class SyncEngine {
     /// by default (its bridge is a user account and automated sends risk a ban).
     @ObservationIgnored
     public private(set) lazy var outbox: OutboxService = OutboxService(store: store) { [weak self] item in
+        if item.envelope != nil { try await MailDispatch.send(item); return }
         guard let self else { throw ConnectorError("engine is gone") }
         try await self.send(conversationID: item.conversationID, body: item.body)
     }

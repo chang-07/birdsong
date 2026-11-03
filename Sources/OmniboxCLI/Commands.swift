@@ -50,6 +50,7 @@ struct Commands {
     func outboxService(_ store: MessageStore, _ client: BeeperClient) -> OutboxService {
         let blocked = self.blocked
         return OutboxService(store: store) { item in
+            if item.envelope != nil { try await MailDispatch.send(item, configURL: Paths.config); return }
             let live = try await client.chat(id: item.conversationExternalID)
             if let net = live.network?.lowercased(), blocked.contains(net) {
                 throw CLIError("sending on \(net) is blocked by policy")
@@ -98,12 +99,60 @@ struct Commands {
         return "queued \(item.id) [pending] to \(net) · \(chat.title ?? chatID)\(note). Chang must approve it (omnibox approve \(item.id) or the app's Approvals view)."
     }
 
+    func draftEmail(account: String, to: [String], cc: [String], subject: String, body: String, createdBy: String) async throws -> String {
+        guard let acct = try mailAccounts(matching: account).first else { throw CLIError("no account") }
+        guard acct.smtp != nil else { throw CLIError("\(acct.address) cannot send (no SMTP settings)") }
+        guard !to.isEmpty else { throw CLIError("email needs at least one recipient") }
+        let env = MailEnvelope(to: to, cc: cc, subject: subject)
+        return try await queueEmail(acct, env, body: body, createdBy: createdBy)
+    }
+
+    func draftReply(account: String, uid: Int, body: String, replyAll: Bool, createdBy: String) async throws -> String {
+        guard let acct = try mailAccounts(matching: account).first else { throw CLIError("no account") }
+        guard acct.smtp != nil else { throw CLIError("\(acct.address) cannot send (no SMTP settings)") }
+        let c = try await open(acct)
+        let msgs = try await c.fetch(range: String(uid), byUID: true)
+        await c.logout()
+        guard let m = msgs.first else { throw CLIError("uid \(uid) not found in \(acct.address)") }
+        let e = MIMEParser.parse(m.source)
+        let me = acct.address.lowercased()
+        let replyTo = e.addresses("reply-to").isEmpty ? [e.from].compactMap { $0 } : e.addresses("reply-to")
+        var to = replyTo.map(\.address).filter { $0.lowercased() != me }
+        if to.isEmpty { to = e.addresses("to").map(\.address).filter { $0.lowercased() != me } }
+        if to.isEmpty { to = e.addresses("to").map(\.address) }
+        guard !to.isEmpty else { throw CLIError("could not work out who to reply to") }
+        var cc: [String] = []
+        if replyAll {
+            cc = (e.addresses("to") + e.addresses("cc")).map(\.address)
+                .filter { a in a.lowercased() != me && !to.contains { $0.lowercased() == a.lowercased() } }
+        }
+        let subj = e.subject ?? ""
+        let env = MailEnvelope(
+            to: to, cc: cc,
+            subject: subj.lowercased().hasPrefix("re:") ? subj : "Re: \(subj)",
+            inReplyTo: e.messageID, references: (e.references + [e.messageID].compactMap { $0 }).suffix(10)
+        )
+        return try await queueEmail(acct, env, body: body, createdBy: createdBy)
+    }
+
+    private func queueEmail(_ acct: AccountConfig, _ env: MailEnvelope, body: String, createdBy: String) async throws -> String {
+        let title = "\(env.subject) → \(env.to.joined(separator: ", "))"
+        let item = try await OutboxService(store: try store()) { _ in }
+            .draft(accountID: acct.id, conversationID: env.inReplyTo ?? "new-\(UUID().uuidString)",
+                   conversationExternalID: env.inReplyTo ?? "", conversationTitle: title,
+                   network: "Mail", body: body, createdBy: createdBy, envelope: env)
+        let cc = env.cc.isEmpty ? "" : " cc \(env.cc.joined(separator: ", "))"
+        return "queued \(item.id) [pending] email from \(acct.address) to \(env.to.joined(separator: ", "))\(cc), subject \"\(env.subject)\". Chang must approve it (omnibox approve \(item.id) or the app's Approvals view)."
+    }
+
     func outbox(pendingOnly: Bool) throws -> String {
         let s = try store()
         let items = pendingOnly ? try s.outbox(status: .pending) : try s.outbox()
         if items.isEmpty { return "(empty)" }
         return items.map { i in
-            var line = "\(i.id)  [\(i.status.rawValue)]  \(i.network ?? "?") · \(i.conversationTitle)\n    \(i.body)"
+            var line = "\(i.id)  [\(i.status.rawValue)]  \(i.network ?? "?") · \(i.conversationTitle)"
+            if let env = i.envelope, !env.cc.isEmpty { line += "  cc \(env.cc.joined(separator: ", "))" }
+            line += "\n    " + i.body.replacingOccurrences(of: "\n", with: "\n    ")
             if let e = i.error { line += "\n    error: \(e)" }
             return line
         }.joined(separator: "\n")

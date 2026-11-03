@@ -23,6 +23,13 @@ struct MCPServer {
              properties: ["account": ["type": "string"], "uid": ["type": "integer"]], required: ["account", "uid"]),
         Tool(name: "draft_message", description: "Queue a chat message for Chang's approval. Nothing is sent until Chang approves it; you cannot approve. Discord sends are always refused.",
              properties: ["chat_id": ["type": "string"], "body": ["type": "string"]], required: ["chat_id", "body"]),
+        Tool(name: "draft_email", description: "Queue a new email for Chang's approval. account = id or address substring from list_accounts (gmail, uwo, fastmail…). Nothing is sent until Chang approves.",
+             properties: ["account": ["type": "string"], "to": ["type": "array", "items": ["type": "string"]],
+                          "cc": ["type": "array", "items": ["type": "string"]], "subject": ["type": "string"], "body": ["type": "string"]],
+             required: ["account", "to", "subject", "body"]),
+        Tool(name: "draft_email_reply", description: "Queue a threaded reply to an email (account + uid from list_mail) for Chang's approval. reply_all adds the other recipients as cc.",
+             properties: ["account": ["type": "string"], "uid": ["type": "integer"], "body": ["type": "string"], "reply_all": ["type": "boolean"]],
+             required: ["account", "uid", "body"]),
         Tool(name: "list_outbox", description: "Show queued drafts and their status (pending/sent/rejected/failed).",
              properties: ["pending_only": ["type": "boolean"]], required: []),
     ]
@@ -42,7 +49,7 @@ struct MCPServer {
                     "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
                     "capabilities": ["tools": [String: Any]()],
                     "serverInfo": ["name": "omnibox", "version": "0.1"],
-                    "instructions": "Read Chang's chats and mail. To send, use draft_message: it only queues; Chang approves every send.",
+                    "instructions": "Read Chang's chats and mail. To send, use draft_message, draft_email or draft_email_reply: they only queue; Chang approves every send.",
                 ])
             case "ping":
                 reply(id, [String: Any]())
@@ -78,6 +85,13 @@ struct MCPServer {
         case "list_mail": return try await cmd.mail(account: a["account"] as? String, limit: int("limit", 15))
         case "read_mail": return try await cmd.readMail(account: try str("account"), uid: int("uid", 0))
         case "draft_message": return try await cmd.draft(chatID: try str("chat_id"), body: try str("body"), createdBy: "agent-mcp")
+        case "draft_email":
+            return try await cmd.draftEmail(account: try str("account"), to: a["to"] as? [String] ?? [],
+                                            cc: a["cc"] as? [String] ?? [], subject: try str("subject"),
+                                            body: try str("body"), createdBy: "agent-mcp")
+        case "draft_email_reply":
+            return try await cmd.draftReply(account: try str("account"), uid: int("uid", 0), body: try str("body"),
+                                            replyAll: a["reply_all"] as? Bool ?? false, createdBy: "agent-mcp")
         case "list_outbox": return try cmd.outbox(pendingOnly: a["pending_only"] as? Bool ?? false)
         default: throw CLIError("unknown tool \(name)")
         }

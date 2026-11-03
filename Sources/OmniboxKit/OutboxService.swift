@@ -52,12 +52,12 @@ public actor OutboxService {
     public func draft(
         accountID: String, conversationID: String, conversationExternalID: String,
         conversationTitle: String = "", network: String? = nil,
-        body: String, createdBy: String = "agent"
+        body: String, createdBy: String = "agent", envelope: MailEnvelope? = nil
     ) async throws -> OutboxItem {
         let item = try store.enqueueDraft(
             accountID: accountID, conversationID: conversationID,
             conversationExternalID: conversationExternalID, conversationTitle: conversationTitle,
-            network: network, body: body, createdBy: createdBy
+            network: network, body: body, createdBy: createdBy, envelope: envelope
         )
         if policy.autoApprove { return try await approve(id: item.id, approver: "test-auto") }
         return item

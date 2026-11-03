@@ -129,6 +129,7 @@ public enum MessageBuilder {
         fromName: String,
         fromAddress: String,
         to recipients: [String],
+        cc: [String] = [],
         subject: String,
         body: String,
         inReplyTo: String?,
@@ -150,6 +151,9 @@ public enum MessageBuilder {
             "Content-Type: text/plain; charset=utf-8",
             "Content-Transfer-Encoding: 8bit",
         ]
+        if !cc.isEmpty {
+            headers.insert("Cc: \(cc.joined(separator: ", "))", at: 2)
+        }
         if let inReplyTo {
             headers.append("In-Reply-To: \(inReplyTo)")
         }

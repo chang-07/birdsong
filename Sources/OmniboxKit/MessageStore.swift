@@ -17,6 +17,7 @@ public final class MessageStore: @unchecked Sendable {
     public init(path: String) throws {
         db = try Database(path: path)
         try db.execute(Self.schema)
+        try? db.execute("ALTER TABLE outbox ADD COLUMN envelope TEXT")
     }
 
     public static func inMemory() throws -> MessageStore {

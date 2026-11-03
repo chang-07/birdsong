@@ -8,6 +8,22 @@ public enum OutboxStatus: String, Sendable, Codable {
     case failed     // dispatch threw
 }
 
+public struct MailEnvelope: Codable, Sendable, Hashable {
+    public var to: [String]
+    public var cc: [String]
+    public var subject: String
+    public var inReplyTo: String?
+    public var references: [String]
+
+    public init(to: [String], cc: [String] = [], subject: String, inReplyTo: String? = nil, references: [String] = []) {
+        self.to = to
+        self.cc = cc
+        self.subject = subject
+        self.inReplyTo = inReplyTo
+        self.references = references
+    }
+}
+
 public struct OutboxItem: Identifiable, Sendable, Hashable {
     public let id: String
     public let accountID: String
@@ -22,6 +38,7 @@ public struct OutboxItem: Identifiable, Sendable, Hashable {
     public let approvedAt: Date?
     public let sentAt: Date?
     public let error: String?
+    public let envelope: MailEnvelope?
 }
 
 public extension MessageStore {
@@ -30,18 +47,20 @@ public extension MessageStore {
     func enqueueDraft(
         accountID: String, conversationID: String, conversationExternalID: String,
         conversationTitle: String = "", network: String? = nil,
-        body: String, createdBy: String = "agent", id: String = UUID().uuidString
+        body: String, createdBy: String = "agent", envelope: MailEnvelope? = nil,
+        id: String = UUID().uuidString
     ) throws -> OutboxItem {
+        let env = try envelope.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
         try withLock {
             try db.run(
                 """
                 INSERT INTO outbox (id, account_id, conversation_id, conversation_external_id,
-                  conversation_title, network, body, status, created_by, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                  conversation_title, network, body, status, created_by, created_at, envelope)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
                 [.text(id), .text(accountID), .text(conversationID), .text(conversationExternalID),
                  .text(conversationTitle), network.map { .text($0) } ?? .null, .text(body),
-                 .text(createdBy), .int(Date().millis)]
+                 .text(createdBy), .int(Date().millis), env.map { .text($0) } ?? .null]
             )
         }
         audit(actor: createdBy, action: "draft", detail: "\(network ?? "?"):\(conversationTitle)")
@@ -103,7 +122,10 @@ public extension MessageStore {
             createdAt: Date(millis: r.int("created_at")),
             approvedAt: r.int("approved_at") == 0 ? nil : Date(millis: r.int("approved_at")),
             sentAt: r.int("sent_at") == 0 ? nil : Date(millis: r.int("sent_at")),
-            error: r.optionalString("error")
+            error: r.optionalString("error"),
+            envelope: r.optionalString("envelope").flatMap {
+                try? JSONDecoder().decode(MailEnvelope.self, from: Data($0.utf8))
+            }
         )
     }
 }
