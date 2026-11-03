@@ -34,8 +34,13 @@ func securityCLIToken() -> String? {
     return s.isEmpty ? nil : s
 }
 
+func isIMessageChat(_ id: String) -> Bool {
+    id.contains(";-;") || id.contains(";+;")
+}
+
 struct Commands {
     let blocked: Set<String> = ["discord"]
+    let imessage = IMessageReader()
 
     func client() throws -> BeeperClient {
         let env = ProcessInfo.processInfo.environment["BEEPER_TOKEN"]
@@ -51,6 +56,10 @@ struct Commands {
         let blocked = self.blocked
         return OutboxService(store: store) { item in
             if item.envelope != nil { try await MailDispatch.send(item, configURL: Paths.config); return }
+            if item.network == "iMessage" {
+                try await IMessageSender.send(text: item.body, toChatGUID: item.conversationExternalID)
+                return
+            }
             let live = try await client.chat(id: item.conversationExternalID)
             if let net = live.network?.lowercased(), blocked.contains(net) {
                 throw CLIError("sending on \(net) is blocked by policy")
@@ -69,16 +78,41 @@ struct Commands {
         return lines.joined(separator: "\n")
     }
 
-    func chats(limit: Int, unreadOnly: Bool = false) async throws -> String {
-        let page = try await client().chats(limit: limit)
-        let rows = page.items.filter { !unreadOnly || ($0.unreadCount ?? 0) > 0 }.map { c in
-            let unread = (c.unreadCount ?? 0) > 0 ? "● " : "  "
-            return "\(unread)[\(c.network ?? "?")] \(c.title ?? "(untitled)")\t\(c.id)"
+    func chats(limit: Int, unreadOnly: Bool = false, source: String? = nil) async throws -> String {
+        var rows: [(Date, String)] = []
+        var errors: [String] = []
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if source != "imessage" {
+            do {
+                for c in try await client().chats(limit: limit).items where !unreadOnly || (c.unreadCount ?? 0) > 0 {
+                    let unread = (c.unreadCount ?? 0) > 0 ? "● " : "  "
+                    let when = c.lastActivity.flatMap { iso.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) } ?? .distantPast
+                    rows.append((when, "\(unread)[\(c.network ?? "?")] \(c.title ?? "(untitled)")\t\(c.id)"))
+                }
+            } catch { errors.append("beeper: \(error.localizedDescription)") }
         }
-        return rows.isEmpty ? "(none)" : rows.joined(separator: "\n")
+        if source != "beeper" {
+            do {
+                for c in try imessage.chats(limit: limit) where !unreadOnly || c.unread > 0 {
+                    let unread = c.unread > 0 ? "● " : "  "
+                    let svc = c.service.isEmpty ? "iMessage" : c.service
+                    rows.append((c.lastActivity, "\(unread)[\(svc)] \(c.title)\t\(c.guid)"))
+                }
+            } catch { errors.append("imessage: \(error.localizedDescription)") }
+        }
+        let out = rows.sorted { $0.0 > $1.0 }.prefix(limit).map(\.1) + errors
+        return out.isEmpty ? "(none)" : out.joined(separator: "\n")
     }
 
     func read(chatID: String, limit: Int) async throws -> String {
+        if isIMessageChat(chatID) {
+            let iso = ISO8601DateFormatter()
+            return try imessage.messages(chatGUID: chatID, limit: limit).map { m in
+                let files = m.attachments.map { " [\($0.mimeType.isEmpty ? "file" : $0.mimeType): \($0.filename)]" }.joined()
+                return "\(iso.string(from: m.date))  \(m.senderName): \(m.text)\(files)"
+            }.joined(separator: "\n")
+        }
         let c = try client()
         let page = try await c.messages(chatID: chatID)
         let sorted = page.items.sorted { ($0.timestamp ?? "") < ($1.timestamp ?? "") }
@@ -90,6 +124,13 @@ struct Commands {
     }
 
     func draft(chatID: String, body: String, createdBy: String) async throws -> String {
+        if isIMessageChat(chatID) {
+            guard let chat = try imessage.chat(guid: chatID) else { throw CLIError("no iMessage chat \(chatID)") }
+            let item = try await OutboxService(store: try store()) { _ in }
+                .draft(accountID: "imessage", conversationID: chatID, conversationExternalID: chatID,
+                       conversationTitle: chat.title, network: "iMessage", body: body, createdBy: createdBy)
+            return "queued \(item.id) [pending] to iMessage · \(chat.title). Chang must approve it (omnibox approve \(item.id) or the app's Approvals view)."
+        }
         let chat = try await client().chat(id: chatID)
         let net = chat.network ?? "?"
         let item = try await OutboxService(store: try store()) { _ in }

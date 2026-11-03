@@ -13,8 +13,8 @@ struct MCPServer {
     let tools: [Tool] = [
         Tool(name: "list_accounts", description: "List connected messaging networks (via Beeper) and mail accounts.",
              properties: [:], required: []),
-        Tool(name: "list_chats", description: "List recent chats across Discord, Instagram, WhatsApp, Facebook, LinkedIn, Beeper. ● marks unread. Returns chat ids for read_chat/draft_message.",
-             properties: ["limit": ["type": "integer"], "unread_only": ["type": "boolean"]], required: []),
+        Tool(name: "list_chats", description: "List recent chats across iMessage/SMS, Discord, Instagram, WhatsApp, Facebook, LinkedIn, Beeper, newest first. ● marks unread. source = beeper|imessage to filter. Returns chat ids for read_chat/draft_message.",
+             properties: ["limit": ["type": "integer"], "unread_only": ["type": "boolean"], "source": ["type": "string"]], required: []),
         Tool(name: "read_chat", description: "Read the most recent messages in a chat, oldest first.",
              properties: ["chat_id": ["type": "string"], "limit": ["type": "integer"]], required: ["chat_id"]),
         Tool(name: "list_mail", description: "List the newest messages in each mail inbox (Gmail, Fastmail, UWO). Optionally filter by account id/address substring.",
@@ -80,7 +80,7 @@ struct MCPServer {
         }
         switch name {
         case "list_accounts": return try await cmd.accounts()
-        case "list_chats": return try await cmd.chats(limit: int("limit", 40), unreadOnly: a["unread_only"] as? Bool ?? false)
+        case "list_chats": return try await cmd.chats(limit: int("limit", 40), unreadOnly: a["unread_only"] as? Bool ?? false, source: a["source"] as? String)
         case "read_chat": return try await cmd.read(chatID: try str("chat_id"), limit: int("limit", 30))
         case "list_mail": return try await cmd.mail(account: a["account"] as? String, limit: int("limit", 15))
         case "read_mail": return try await cmd.readMail(account: try str("account"), uid: int("uid", 0))

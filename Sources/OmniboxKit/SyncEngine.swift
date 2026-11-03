@@ -88,6 +88,8 @@ public final class SyncEngine {
                 throw ConnectorError("Beeper account \"\(config.label)\" has no token in the keychain (service beeper-desktop-api)")
             }
             return BeeperConnector(account: config.account, client: client)
+        case .imessage:
+            return IMessageConnector(account: config.account)
         }
     }
 

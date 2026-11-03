@@ -20,7 +20,7 @@ func parse(_ args: [String]) -> (pos: [String], flags: [String: String]) {
 let usage = """
 usage: omnibox <command>
   accounts
-  chats [--limit N] [--unread]
+  chats [--limit N] [--unread] [--source beeper|imessage]
   read <chatID> [--limit N]
   mail [--account SUBSTR] [--limit N]
   mail-read <account> <uid>
@@ -42,7 +42,7 @@ do {
     switch command {
     case "mcp": await MCPServer().run()
     case "accounts": print(try await cmd.accounts())
-    case "chats": print(try await cmd.chats(limit: Int(flags["limit"] ?? "") ?? 40, unreadOnly: flags["unread"] != nil))
+    case "chats": print(try await cmd.chats(limit: Int(flags["limit"] ?? "") ?? 40, unreadOnly: flags["unread"] != nil, source: flags["source"]))
     case "read":
         guard let id = pos.first else { throw CLIError("read needs a <chatID>") }
         print(try await cmd.read(chatID: id, limit: Int(flags["limit"] ?? "") ?? 20))
