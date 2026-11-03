@@ -73,6 +73,11 @@ public final class SyncEngine {
                 throw ConnectorError("account \"\(config.label)\" is missing a valid homeserver URL")
             }
             return MatrixConnector(account: config.account, homeserver: url, accountID: config.id)
+        case .beeper:
+            guard let client = BeeperClient.fromKeychain() else {
+                throw ConnectorError("Beeper account \"\(config.label)\" has no token in the keychain (service beeper-desktop-api)")
+            }
+            return BeeperConnector(account: config.account, client: client)
         }
     }
 

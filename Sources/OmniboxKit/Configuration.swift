@@ -16,6 +16,9 @@ public struct AccountConfig: Codable, Sendable, Identifiable {
         case imap
         case matrix
         case demo
+        /// Beeper Desktop local API: one account that fans out to every
+        /// network Beeper bridges (Discord, Instagram, WhatsApp, ...).
+        case beeper
     }
 
     public var id: String
@@ -91,7 +94,7 @@ public struct AccountConfig: Codable, Sendable, Identifiable {
     public var accountKind: AccountKind {
         switch kind {
         case .imap: return .email
-        case .matrix: return .matrix
+        case .matrix, .beeper: return .matrix
         case .demo: return presentsAs ?? .email
         }
     }
