@@ -20,7 +20,9 @@ VENDOR="$ROOT/Vendor"
 CHECKOUT="$VENDOR/matrix-rust-sdk"
 # Pin so a rebuild cannot silently pick up a different crypto implementation.
 REVISION="${MATRIX_SDK_REV:-main}"
-TARGET="$(uname -m)-apple-darwin"
+# Rust's Apple-Silicon triple is aarch64, not arm64 (what `uname -m` prints).
+ARCH="$(uname -m)"; [ "$ARCH" = "arm64" ] && ARCH="aarch64"
+TARGET="$ARCH-apple-darwin"
 
 if ! command -v cargo >/dev/null; then
     echo "error: cargo not found. Install Rust from https://rustup.rs and retry." >&2
