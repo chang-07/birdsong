@@ -12,9 +12,9 @@ struct OutboxTests {
     private final class Recorder: @unchecked Sendable {
         var sends: [(String, String, String)] = []
         var fail = false
-        func dispatch(_ a: String, _ c: String, _ b: String) async throws {
+        func dispatch(_ item: OutboxItem) async throws {
             if fail { throw ConnectorError("boom") }
-            sends.append((a, c, b))
+            sends.append((item.accountID, item.conversationExternalID, item.body))
         }
     }
 

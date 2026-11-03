@@ -32,14 +32,14 @@ public actor OutboxService {
 
     let store: MessageStore
     public var policy: Policy
-    /// Dispatch a body to a conversation on an account. Supplied by the caller
-    /// (the SyncEngine wires it to the matching connector; tests wire a stub).
-    let dispatch: @Sendable (_ accountID: String, _ conversationExternalID: String, _ body: String) async throws -> Void
+    /// Dispatch an approved item. Supplied by the caller (the SyncEngine wires
+    /// it to the matching connector; tests wire a stub).
+    let dispatch: @Sendable (_ item: OutboxItem) async throws -> Void
 
     public init(
         store: MessageStore,
         policy: Policy = .init(),
-        dispatch: @escaping @Sendable (String, String, String) async throws -> Void
+        dispatch: @escaping @Sendable (OutboxItem) async throws -> Void
     ) {
         self.store = store
         self.policy = policy
@@ -75,7 +75,7 @@ public actor OutboxService {
         }
         try store.setOutboxStatus(id: id, .approved)
         do {
-            try await dispatch(item.accountID, item.conversationExternalID, item.body)
+            try await dispatch(item)
             try store.setOutboxStatus(id: id, .sent)
             store.audit(actor: approver, action: "send", detail: "\(item.network ?? "?"):\(item.conversationTitle)")
         } catch {

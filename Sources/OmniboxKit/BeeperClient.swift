@@ -50,9 +50,18 @@ public struct BeeperClient: Sendable {
     // MARK: - Requests
 
     private func request(_ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil) async throws -> Data {
-        var comps = URLComponents(url: config.baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false)!
-        if !query.isEmpty { comps.queryItems = query }
-        var req = URLRequest(url: comps.url!)
+        // `path` already holds the raw room id (e.g. !abc:beeper.com). Do not
+        // route it through appendingPathComponent, which percent-encodes the
+        // ':' and makes Beeper 404. Build the string directly; attach query via
+        // URLComponents so only the query is encoded.
+        var urlString = config.baseURL.absoluteString + path
+        if !query.isEmpty {
+            var qc = URLComponents()
+            qc.queryItems = query
+            urlString += "?" + (qc.percentEncodedQuery ?? "")
+        }
+        guard let url = URL(string: urlString) else { throw ConnectorError("bad URL: \(urlString)") }
+        var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer \(config.token)", forHTTPHeaderField: "Authorization")
         if let body {
@@ -87,7 +96,7 @@ public struct BeeperClient: Sendable {
         var q: [URLQueryItem] = []
         if let cursor { q.append(URLQueryItem(name: "cursor", value: cursor)) }
         if let direction { q.append(URLQueryItem(name: "direction", value: direction)) }
-        let path = "/v1/chats/\(chatID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatID)/messages"
+        let path = "/v1/chats/\(chatID)/messages"
         return try Self.decoder.decode(BeeperList<BeeperMessage>.self, from: try await request("GET", path, query: q))
     }
 
@@ -98,12 +107,12 @@ public struct BeeperClient: Sendable {
         var body: [String: Any] = ["text": text]
         if let replyToMessageID { body["replyToMessageID"] = replyToMessageID }
         let data = try JSONSerialization.data(withJSONObject: body)
-        let path = "/v1/chats/\(chatID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatID)/messages"
+        let path = "/v1/chats/\(chatID)/messages"
         return try Self.decoder.decode(BeeperSendResult.self, from: try await request("POST", path, body: data))
     }
 
     public func markRead(chatID: String) async throws {
-        let path = "/v1/chats/\(chatID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? chatID)/read"
+        let path = "/v1/chats/\(chatID)/read"
         _ = try await request("POST", path)
     }
 }
