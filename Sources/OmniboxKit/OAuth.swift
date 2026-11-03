@@ -11,6 +11,28 @@ public struct OAuthProvider: Sendable {
     public let authorizationEndpoint: URL
     public let tokenEndpoint: URL
     public let scope: String
+    public var sendsScopeOnRefresh = false
+
+    public static func named(_ name: String?) -> OAuthProvider {
+        switch name?.lowercased() {
+        case "microsoft", "outlook", "office365": return .microsoft
+        case "fastmail": return .fastmail
+        default: return .google
+        }
+    }
+
+    public static let microsoft = OAuthProvider(
+        authorizationEndpoint: URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize")!,
+        tokenEndpoint: URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/token")!,
+        scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
+        sendsScopeOnRefresh: true
+    )
+
+    public static let fastmail = OAuthProvider(
+        authorizationEndpoint: URL(string: "https://api.fastmail.com/oauth/authorize")!,
+        tokenEndpoint: URL(string: "https://api.fastmail.com/oauth/refresh")!,
+        scope: "https://www.fastmail.com/dev/protocol-imap https://www.fastmail.com/dev/protocol-smtp"
+    )
 
     public static let google = OAuthProvider(
         authorizationEndpoint: URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!,
@@ -169,6 +191,7 @@ public actor OAuthClient {
             "grant_type": "refresh_token",
         ]
         if let clientSecret { fields["client_secret"] = clientSecret }
+        if provider.sendsScopeOnRefresh { fields["scope"] = provider.scope }
 
         var tokens = try await post(fields)
         // A refresh response usually omits the refresh token; keep the old one.

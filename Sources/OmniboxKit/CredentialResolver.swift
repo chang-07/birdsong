@@ -78,7 +78,8 @@ public actor CredentialResolver {
         }
 
         let clientSecret = Keychain.get(Keychain.key(accountID: config.id, purpose: .oauthClientSecret))
-        let client = OAuthClient(clientID: clientID, clientSecret: clientSecret)
+        let client = OAuthClient(
+            provider: .named(config.oauthProvider), clientID: clientID, clientSecret: clientSecret)
         let tokens = try await client.refresh(refreshToken: refreshToken)
         cachedTokens = tokens
 

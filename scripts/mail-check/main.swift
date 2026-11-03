@@ -1,6 +1,6 @@
 import Foundation
 
-@main struct ResolverProbe {
+@main struct MailCheck {
     static func main() async {
         setbuf(stdout, nil)
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -10,12 +10,18 @@ import Foundation
         for acct in cfg.accounts where acct.kind == .imap {
             do {
                 let auth = try await CredentialResolver(config: acct).imapAuth()
-                if case .accessToken(let t) = auth.secret {
-                    print("✅ \(acct.address): resolver refreshed an access token (\(t.count) chars)")
-                } else { print("❌ \(acct.address): expected an access token"); failures += 1 }
+                guard case .accessToken(let token) = auth.secret, let imap = acct.imap else {
+                    print("❌ \(acct.address): no access token"); failures += 1; continue
+                }
+                let c = IMAPClient(host: imap.host, port: UInt16(imap.port ?? 993))
+                try await c.connect()
+                try await c.authenticateOAuth(user: auth.username, accessToken: token)
+                let r = try await c.select(mailbox: acct.mailbox ?? "INBOX")
+                await c.logout()
+                print("✅ \(acct.address): refresh → XOAUTH2 → SELECT ok (\(r.text.prefix(40)))")
             } catch { print("❌ \(acct.address): \(error)"); failures += 1 }
         }
-        print(failures == 0 ? "✅ RESOLVER PROBE PASSED" : "❌ \(failures) failed")
+        print(failures == 0 ? "✅ MAIL CHECK PASSED" : "❌ \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
 }

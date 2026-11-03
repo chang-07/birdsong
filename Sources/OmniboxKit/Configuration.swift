@@ -39,6 +39,7 @@ public struct AccountConfig: Codable, Sendable, Identifiable {
     public var backfill: Int? = nil
     /// Only the client id; the matching secret lives in the keychain.
     public var oauthClientID: String? = nil
+    public var oauthProvider: String? = nil
 
     // Matrix
     public var homeserver: String? = nil
