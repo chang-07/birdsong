@@ -54,6 +54,14 @@ public struct ConnectorContext: Sendable {
         }
     }
 
+    public func react(externalID: String, reactions: [String]) {
+        if let conversationID = try? store.setReactions(
+            accountID: accountID, externalID: externalID, reactions: reactions
+        ) {
+            onDelivered(conversationID)
+        }
+    }
+
     /// Remove a message that was redacted upstream.
     public func redact(externalID: String) {
         if let conversationID = try? store.removeMessage(

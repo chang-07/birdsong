@@ -110,6 +110,51 @@ public final class IMessageReader: @unchecked Sendable {
         }
     }
 
+    public struct Tapback: Sendable {
+        public let rowID: Int
+        public let target: String
+        public let type: Int
+        public let emoji: String
+        public let actor: String
+    }
+
+    public static func tapbackEmoji(type: Int, custom: String) -> String? {
+        switch type % 1000 {
+        case 0: return "❤️"
+        case 1: return "👍"
+        case 2: return "👎"
+        case 3: return "😂"
+        case 4: return "‼️"
+        case 5: return "❓"
+        case 6: return custom.isEmpty ? nil : custom
+        default: return nil
+        }
+    }
+
+    public func tapbacks(chatGUID: String, afterRowID: Int) throws -> [Tapback] {
+        try withDB { db in
+            var out: [Tapback] = []
+            let sql = """
+            SELECT m.ROWID, IFNULL(m.associated_message_guid,''), m.associated_message_type,
+                   IFNULL(m.associated_message_emoji,''), m.is_from_me, IFNULL(h.id,'')
+            FROM chat c
+            JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+            JOIN message m ON m.ROWID = cmj.message_id
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE c.guid = ? AND m.ROWID > ? AND m.associated_message_type BETWEEN 2000 AND 3999
+            ORDER BY m.ROWID ASC
+            """
+            try rows(db, sql, [chatGUID, afterRowID]) { s in
+                let raw = Self.text(s, 1)
+                let target = raw.split(separator: "/").last.map(String.init) ?? raw
+                out.append(Tapback(rowID: Int(sqlite3_column_int64(s, 0)), target: target,
+                                   type: Int(sqlite3_column_int(s, 2)), emoji: Self.text(s, 3),
+                                   actor: sqlite3_column_int(s, 4) != 0 ? "me" : Self.text(s, 5)))
+            }
+            return out
+        }
+    }
+
     public func messages(chatGUID: String, limit: Int = 30, afterRowID: Int = 0) throws -> [IMessageItem] {
         let names = contactNames()
         return try withDB { db in
@@ -266,6 +311,8 @@ public actor IMessageConnector: Connector {
     private var context: ConnectorContext?
     private var task: Task<Void, Never>?
     private var lastRowID: [String: Int] = [:]
+    private var lastTapback: [String: Int] = [:]
+    private var reactionState: [String: [String: [String: String]]] = [:]
 
     public init(account: Account, reader: IMessageReader = IMessageReader(),
                 pollInterval: TimeInterval = 5, backfillChats: Int = 60) {
@@ -315,10 +362,33 @@ public actor IMessageConnector: Connector {
                 ))
             }
             if let last = items.last { lastRowID[chat.guid] = max(after, last.rowID) }
+            applyTapbacks(chatGUID: chat.guid)
         }
         let batch = avatars
         Task { @MainActor in
             for (h, d) in batch { AvatarDirectory.shared.register(handle: h, imageData: d) }
+        }
+    }
+
+    private func applyTapbacks(chatGUID: String) {
+        guard let events = try? reader.tapbacks(chatGUID: chatGUID, afterRowID: lastTapback[chatGUID] ?? 0),
+              !events.isEmpty else { return }
+        var state = reactionState[chatGUID] ?? [:]
+        var touched = Set<String>()
+        for e in events {
+            let slot = "\(e.actor)#\(e.type % 1000)"
+            if e.type < 3000, let emoji = IMessageReader.tapbackEmoji(type: e.type, custom: e.emoji) {
+                state[e.target, default: [:]][slot] = emoji
+            } else {
+                state[e.target]?[slot] = nil
+            }
+            touched.insert(e.target)
+        }
+        reactionState[chatGUID] = state
+        lastTapback[chatGUID] = events.last?.rowID
+        for target in touched {
+            let emojis = (state[target] ?? [:]).sorted { $0.key < $1.key }.map(\.value)
+            context?.react(externalID: target, reactions: emojis)
         }
     }
 

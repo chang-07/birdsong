@@ -180,6 +180,13 @@ public struct BeeperMessage: Decodable, Sendable {
     public let isUnread: Bool?
     public let attachments: [BeeperAttachment]?
     public let linkedMessageID: String?
+    public let reactions: [BeeperReaction]?
+}
+
+public struct BeeperReaction: Decodable, Sendable {
+    public let participantID: String?
+    public let reactionKey: String?
+    public let emoji: Bool?
 }
 
 public struct BeeperSendResult: Decodable, Sendable {

@@ -97,7 +97,8 @@ public actor BeeperConnector: Connector {
     }
 
     private func deliver(_ msg: BeeperMessage, in chat: BeeperChat, page: [BeeperMessage] = [], repair: Bool = false) {
-        guard let raw = msg.text, !raw.isEmpty else { return }
+        let raw = msg.text ?? ""
+        guard !raw.isEmpty || !(msg.attachments ?? []).isEmpty else { return }
         var body = MessageText.plain(raw)
         if let linked = msg.linkedMessageID, let original = page.first(where: { $0.id == linked }), let quoted = original.text {
             let who = (original.isSender ?? false) ? "You" : (original.senderName ?? "?")
@@ -126,6 +127,11 @@ public actor BeeperConnector: Connector {
                 )
             }
         ))
+        let reactions = (msg.reactions ?? []).compactMap { r -> String? in
+            guard let key = r.reactionKey, !key.isEmpty else { return nil }
+            return r.emoji == false ? ":\(key):" : key
+        }
+        context?.react(externalID: msg.id, reactions: reactions)
     }
 
     public func send(to conversation: Conversation, body: String) async throws {

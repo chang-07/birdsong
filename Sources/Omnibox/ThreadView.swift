@@ -382,7 +382,46 @@ private struct ChatLine: View {
             if !message.attachments.isEmpty {
                 AttachmentChips(attachments: message.attachments, tinted: false)
             }
+            if !message.reactions.isEmpty {
+                ReactionRow(reactions: message.reactions)
+            }
         }
+    }
+}
+
+private struct ReactionRow: View {
+    let reactions: [String]
+
+    private var groups: [(emoji: String, count: Int)] {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for r in reactions {
+            let e = MessageText.emojify(r)
+            if counts[e] == nil { order.append(e) }
+            counts[e, default: 0] += 1
+        }
+        return order.map { ($0, counts[$0] ?? 0) }
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(groups, id: \.emoji) { g in
+                HStack(spacing: 4) {
+                    Text(g.emoji).font(.system(size: 14))
+                    if g.count > 1 {
+                        Text("\(g.count)")
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(Theme.textSecondary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Theme.muted))
+                .overlay(Capsule().strokeBorder(Theme.divider))
+            }
+        }
+        .padding(.top, 2)
     }
 }
 

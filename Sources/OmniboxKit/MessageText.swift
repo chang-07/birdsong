@@ -3,7 +3,39 @@ import Foundation
 public enum MessageText {
     public static let replyMarker = "\u{21AA} "
 
+    public static let shortcodes: [String: String] = [
+        "sob": "😭", "joy": "😂", "skull": "💀", "fire": "🔥", "heart": "❤️", "red_heart": "❤️",
+        "thumbsup": "👍", "+1": "👍", "thumbsdown": "👎", "-1": "👎", "pray": "🙏", "clap": "👏",
+        "smile": "😄", "smiley": "😃", "grin": "😁", "laughing": "😆", "rofl": "🤣", "wink": "😉",
+        "blush": "😊", "heart_eyes": "😍", "kissing_heart": "😘", "thinking": "🤔", "eyes": "👀",
+        "100": "💯", "tada": "🎉", "rocket": "🚀", "sparkles": "✨", "star": "⭐", "ok_hand": "👌",
+        "wave": "👋", "muscle": "💪", "raised_hands": "🙌", "facepalm": "🤦", "shrug": "🤷",
+        "cry": "😢", "sweat_smile": "😅", "upside_down": "🙃", "neutral_face": "😐", "pensive": "😔",
+        "rage": "😡", "angry": "😠", "scream": "😱", "flushed": "😳", "sunglasses": "😎", "nerd": "🤓",
+        "smirk": "😏", "unamused": "😒", "relieved": "😌", "sleeping": "😴", "yum": "😋", "salute": "🫡",
+        "white_check_mark": "✅", "x": "❌", "warning": "⚠️", "question": "❓", "exclamation": "❗",
+        "point_up": "☝️", "point_right": "👉", "point_left": "👈", "handshake": "🤝", "moneybag": "💰",
+        "goat": "🐐", "cap": "🧢", "nail_care": "💅", "melting_face": "🫠", "pleading_face": "🥺",
+        "hugging": "🤗", "partying_face": "🥳", "zany_face": "🤪", "yawning_face": "🥱", "heart_hands": "🫶",
+    ]
+
+    public static func emojify(_ text: String) -> String {
+        guard text.contains(":") else { return text }
+        var out = text
+        let pattern = #":([a-z0-9_+\-]{1,32}):"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = text as NSString
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let name = ns.substring(with: match.range(at: 1))
+            if let emoji = shortcodes[name], let range = Range(match.range, in: out) {
+                out.replaceSubrange(range, with: emoji)
+            }
+        }
+        return out
+    }
+
     public static func plain(_ text: String) -> String {
+        let text = emojify(text)
         guard text.contains("<") || text.contains("&") else { return text }
         var s = text
         s = s.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])

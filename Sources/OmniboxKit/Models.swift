@@ -82,6 +82,7 @@ public struct Message: Identifiable, Hashable, Sendable {
     public let read: Bool
     public let attachments: [Attachment]
     public var html: String? = nil
+    public var reactions: [String] = []
 }
 
 /// What a connector hands to the store. Ids and threading are resolved for it.

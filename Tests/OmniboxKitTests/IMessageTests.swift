@@ -36,3 +36,4 @@ final class IMessageTests: XCTestCase {
         XCTAssertEqual(Calendar(identifier: .gregorian).component(.year, from: d), 2026)
     }
 }
+

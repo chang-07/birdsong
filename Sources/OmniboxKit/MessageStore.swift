@@ -19,6 +19,7 @@ public final class MessageStore: @unchecked Sendable {
         try db.execute(Self.schema)
         try? db.execute("ALTER TABLE outbox ADD COLUMN envelope TEXT")
         try? db.execute("ALTER TABLE messages ADD COLUMN html TEXT")
+        try? db.execute("ALTER TABLE messages ADD COLUMN reactions TEXT")
     }
 
     public static func inMemory() throws -> MessageStore {
@@ -406,6 +407,22 @@ public final class MessageStore: @unchecked Sendable {
         return row.string("conversation_id")
     }
 
+    public func setReactions(accountID: String, externalID: String, reactions: [String]) throws -> String? {
+        lock.lock(); defer { lock.unlock() }
+        let rows = try db.query(
+            "SELECT conversation_id, reactions FROM messages WHERE account_id = ? AND external_id = ?",
+            [.text(accountID), .text(externalID)]
+        )
+        guard let row = rows.first else { return nil }
+        let encoded = reactions.isEmpty ? nil : String(decoding: try JSONEncoder().encode(reactions), as: UTF8.self)
+        guard row.optionalString("reactions") != encoded else { return nil }
+        try db.run(
+            "UPDATE messages SET reactions = ? WHERE account_id = ? AND external_id = ?",
+            [encoded.map { SQLValue.text($0) } ?? .null, .text(accountID), .text(externalID)]
+        )
+        return row.string("conversation_id")
+    }
+
     /// Delete a message outright, for a redaction.
     @discardableResult
     public func removeMessage(accountID: String, externalID: String) throws -> String? {
@@ -567,7 +584,9 @@ public final class MessageStore: @unchecked Sendable {
             outbound: row.bool("outbound"),
             read: row.bool("read"),
             attachments: attachments,
-            html: row.optionalString("html")
+            html: row.optionalString("html"),
+            reactions: row.optionalString("reactions").flatMap { $0.data(using: .utf8) }
+                .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
         )
     }
 
