@@ -32,7 +32,7 @@ struct ThreadView: View {
     private var emptyState: some View {
         VStack(spacing: 6) {
             Image(systemName: "tray.2")
-                .font(.system(size: 26, weight: .light))
+                .font(.system(size: 30, weight: .light))
                 .foregroundStyle(Theme.textTertiary)
                 .padding(.bottom, 4)
             Text("Every inbox, one timeline")
@@ -59,13 +59,13 @@ struct ThreadView: View {
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 HStack(spacing: 8) {
-                    AvatarView(name: info.title, handle: conversation.externalID, size: 20)
+                    AvatarView(name: info.title, handle: conversation.externalID, size: 23)
                     Text(info.title)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                     Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.system(size: 12))
+                        .font(.system(size: 14))
                         .foregroundStyle(Theme.textTertiary)
                         .lineLimit(1)
                 }
@@ -116,7 +116,7 @@ struct ThreadView: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if conversation.kind == .email {
                         Text(source(conversation).title)
-                            .font(.system(size: 24, weight: .bold))
+                            .font(.system(size: 27.5, weight: .bold))
                             .foregroundStyle(Theme.textPrimary)
                             .textSelection(.enabled)
                             .padding(.top, 18)
@@ -135,22 +135,28 @@ struct ThreadView: View {
                 }
                 .padding(.horizontal, conversation.kind == .email ? 28 : 12)
                 .padding(.vertical, 8)
-                .frame(maxWidth: conversation.kind == .email ? 860 : 820, alignment: .leading)
+                .frame(maxWidth: conversation.kind == .email ? 960 : 920, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: conversation.kind == .email ? .center : .leading)
             }
+            .id(conversation.id)
             .scrollContentBackground(.hidden)
             .defaultScrollAnchor(.bottom)
+            .onAppear { settle(proxy) }
             // scrollTo must never run inside the update transaction that
             // changed the content — AppKit treats it as layout recursion and
             // traps. Everything defers to after the pass completes.
             .onChange(of: model.selectedMessages.count) { _, _ in
                 Task { @MainActor in scrollToEnd(proxy, animated: true) }
             }
-            .onChange(of: conversation.id) { _, _ in
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(80))
-                    scrollToEnd(proxy, animated: false)
-                }
+            .onChange(of: conversation.id) { _, _ in settle(proxy) }
+        }
+    }
+
+    private func settle(_ proxy: ScrollViewProxy) {
+        Task { @MainActor in
+            for delay in [30, 120, 300] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                scrollToEnd(proxy, animated: false)
             }
         }
     }
@@ -227,7 +233,7 @@ struct ThreadView: View {
             VStack(alignment: .leading, spacing: Space.md) {
                 TextField(replyPrompt, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(.system(size: 15))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(3...10)
                     .padding(.horizontal, Space.md)
@@ -239,7 +245,7 @@ struct ThreadView: View {
                     .onSubmit(sendDraft)
                 HStack {
                     Text("⌘↩ to send")
-                        .font(.system(size: 12))
+                        .font(.system(size: 14))
                         .foregroundStyle(Theme.textTertiary)
                     Spacer()
                     Button(action: sendDraft) {
@@ -285,7 +291,7 @@ private struct DayDivider: View {
     var body: some View {
         HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize()
             Rectangle().fill(Theme.divider).frame(height: 1)
@@ -313,15 +319,15 @@ private struct ChatGroup: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            AvatarView(name: group.outbound ? "You" : group.senderName, handle: group.senderHandle, size: 26)
+            AvatarView(name: group.outbound ? "You" : group.senderName, handle: group.senderHandle, size: 30)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text(group.outbound ? "You" : group.senderName)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 15.5, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Text(group.startedAt.clockLabel)
-                        .font(.system(size: 11))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(Theme.textTertiary)
                 }
                 ForEach(group.messages) { message in
@@ -371,7 +377,7 @@ private struct ChatLine: View {
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 720, alignment: .leading)
+                    .frame(maxWidth: 820, alignment: .leading)
             }
             if !message.attachments.isEmpty {
                 AttachmentChips(attachments: message.attachments, tinted: false)
@@ -402,11 +408,11 @@ private struct EmailMessage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                AvatarView(name: message.senderName, handle: message.senderHandle, size: 30)
+                AvatarView(name: message.senderName, handle: message.senderHandle, size: 34.5)
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(message.outbound ? "You" : message.senderName)
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.system(size: 15.5, weight: .semibold))
                             .foregroundStyle(Theme.textPrimary)
                         Text(message.senderHandle)
                             .font(.omniMeta)
@@ -420,7 +426,7 @@ private struct EmailMessage: View {
                 }
                 Spacer()
                 Text(message.sentAt.clockLabel)
-                    .font(.system(size: 11))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textTertiary)
             }
 
@@ -433,12 +439,12 @@ private struct EmailMessage: View {
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
             } else {
                 Text(MIMEParser.cleanPlain(message.body))
-                    .font(.system(size: 14))
+                    .font(.system(size: 16))
                     .lineSpacing(3.5)
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 720, alignment: .leading)
+                    .frame(maxWidth: 820, alignment: .leading)
             }
 
             if !message.attachments.isEmpty {
@@ -463,7 +469,7 @@ private struct AttachmentChips: View {
                     InlineImage(attachment: attachment)
                 } else {
                     Label(attachment.filename, systemImage: "paperclip")
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 12))
                         .lineLimit(1)
                         .foregroundStyle(tinted ? Color.white.opacity(0.9) : Theme.textSecondary)
                         .padding(.horizontal, 7)
@@ -518,7 +524,7 @@ private struct InlineImage: View {
                     .frame(width: 220, height: 150)
                     .overlay(
                         Image(systemName: "photo")
-                            .font(.system(size: 22))
+                            .font(.system(size: 25.5))
                             .foregroundStyle(Theme.textTertiary)
                     )
             }

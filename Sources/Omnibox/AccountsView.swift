@@ -14,7 +14,7 @@ struct AccountsView: View {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Accounts")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 18.5, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Text("Passwords and tokens are kept in your login keychain.")
                         .font(.omniMeta)
@@ -99,7 +99,7 @@ struct AccountsView: View {
                         .foregroundStyle(Theme.textPrimary)
                     if config.kind == .demo {
                         Text("demo")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Theme.textTertiary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -109,7 +109,7 @@ struct AccountsView: View {
                     }
                     if config.authMethod == .oauth {
                         Text("OAuth")
-                            .font(.system(size: 9.5, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Theme.accent)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
@@ -128,7 +128,7 @@ struct AccountsView: View {
                     if let status {
                         StateDot(state: status.state)
                         Text(statusText(status))
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(
                                 status.state == .error ? Color(hexString: "#E16259") : Theme.textTertiary
                             )
@@ -136,7 +136,7 @@ struct AccountsView: View {
                     }
                     if !config.canSend && config.kind == .imap {
                         Text("· receive only")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 12))
                             .foregroundStyle(Theme.textTertiary)
                     }
                 }
@@ -151,7 +151,7 @@ struct AccountsView: View {
                     importingKeysFor = config
                 } label: {
                     Image(systemName: "key")
-                        .font(.system(size: 11))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(Theme.textTertiary)
                 }
                 .buttonStyle(.plain)
@@ -162,7 +162,7 @@ struct AccountsView: View {
                 pendingRemoval = config
             } label: {
                 Image(systemName: "trash")
-                    .font(.system(size: 11))
+                    .font(.system(size: 12.5))
                     .foregroundStyle(Theme.textTertiary)
             }
             .buttonStyle(.plain)

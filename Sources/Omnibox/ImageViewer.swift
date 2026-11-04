@@ -74,7 +74,7 @@ struct ImageViewerOverlay: View {
         VStack {
             HStack(spacing: 6) {
                 Text(displayName)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
                     .lineLimit(1)
                     .padding(.leading, 4)
@@ -98,7 +98,7 @@ struct ImageViewerOverlay: View {
         Button(action: action) {
             Label(label, systemImage: symbol)
                 .labelStyle(.iconOnly)
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.white)
                 .frame(width: 30, height: 26)
                 .background(RoundedRectangle(cornerRadius: 6).fill(.white.opacity(0.12)))

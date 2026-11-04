@@ -324,5 +324,11 @@ public actor IMessageConnector: Connector {
 
     public func send(to conversation: Conversation, body: String) async throws {
         try await IMessageSender.send(text: body, toChatGUID: conversation.externalID)
+        Task {
+            for delay in [0.3, 1.0, 2.5] {
+                try? await Task.sleep(for: .seconds(delay))
+                try? self.sync(perChat: 20)
+            }
+        }
     }
 }

@@ -2,11 +2,11 @@ import SwiftUI
 
 enum Space {
     static let xs: CGFloat = 4
-    static let sm: CGFloat = 8
-    static let md: CGFloat = 12
-    static let lg: CGFloat = 16
-    static let xl: CGFloat = 24
-    static let xxl: CGFloat = 32
+    static let sm: CGFloat = 10
+    static let md: CGFloat = 14
+    static let lg: CGFloat = 18
+    static let xl: CGFloat = 28
+    static let xxl: CGFloat = 36
 }
 
 struct ShadButtonStyle: ButtonStyle {
@@ -29,7 +29,7 @@ struct ShadButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.system(size: 13, weight: .medium))
+                .font(.system(size: 15, weight: .medium))
                 .lineLimit(1)
                 .foregroundStyle(foreground)
                 .padding(.horizontal, horizontal)
@@ -47,24 +47,24 @@ struct ShadButtonStyle: ButtonStyle {
 
         private var height: CGFloat {
             switch size {
-            case .sm, .icon: return 32
-            case .md: return 36
-            case .iconSm: return 28
+            case .sm, .icon: return 37
+            case .md: return 41.5
+            case .iconSm: return 32
             }
         }
 
         private var width: CGFloat? {
             switch size {
-            case .icon: return 32
-            case .iconSm: return 28
+            case .icon: return 37
+            case .iconSm: return 32
             default: return nil
             }
         }
 
         private var horizontal: CGFloat {
             switch size {
-            case .sm: return 12
-            case .md: return 16
+            case .sm: return 14
+            case .md: return 18.5
             default: return 0
             }
         }
@@ -119,7 +119,7 @@ struct ShadBadge: View {
         HStack(spacing: 5) {
             if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
             Text(text)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 13, weight: .medium))
                 .lineLimit(1)
         }
         .foregroundStyle(variant == .primary ? Theme.primaryForeground : Theme.textPrimary)
@@ -141,9 +141,9 @@ struct ShadInputStyle: ViewModifier {
     func body(content: Content) -> some View {
         content
             .textFieldStyle(.plain)
-            .font(.system(size: 13))
+            .font(.system(size: 15))
             .padding(.horizontal, Space.md)
-            .frame(minHeight: 36)
+            .frame(minHeight: 41.5)
             .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
             .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(focused ? Theme.textTertiary : Theme.inputBorder, lineWidth: 1))

@@ -59,10 +59,10 @@ struct SourceTag: View {
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: info.symbol)
-                .font(.system(size: 8.5, weight: .bold))
+                .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(Color(hexString: info.colorHex))
             Text(info.name)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
                 .lineLimit(1)
         }
@@ -109,7 +109,7 @@ struct ReplyQuote: View {
                 .fill(outbound ? Color.white.opacity(0.7) : Theme.textTertiary.opacity(0.5))
                 .frame(width: 2)
             Text(text)
-                .font(.system(size: 12.5))
+                .font(.system(size: 14.5))
                 .foregroundStyle(outbound ? Color.white.opacity(0.85) : Theme.textSecondary)
                 .lineLimit(2)
         }

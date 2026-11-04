@@ -75,17 +75,17 @@ struct RootView: View {
             if model.mode == .assistant {
                 NavigationSplitView {
                     SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 280)
+                        .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
                 } detail: {
                     AssistantView(model: model, assistant: model.assistant)
                 }
             } else {
                 NavigationSplitView {
                     SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 280)
+                        .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
                 } content: {
                     ConversationListView(model: model)
-                        .navigationSplitViewColumnWidth(min: 300, ideal: 350, max: 470)
+                        .navigationSplitViewColumnWidth(min: 340, ideal: 400, max: 540)
                 } detail: {
                     ThreadView(model: model)
                 }

@@ -59,13 +59,13 @@ private struct SnapshotRoot: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            SidebarView(model: model).frame(width: 240)
+            SidebarView(model: model).frame(width: 250)
             Rectangle().fill(Theme.divider).frame(width: 1)
             switch screen {
             case .assistantEmpty, .assistant:
                 AssistantView(model: model, assistant: model.assistant)
             case .chat, .mail:
-                ConversationListView(model: model).frame(width: 340)
+                ConversationListView(model: model).frame(width: 400)
                 Rectangle().fill(Theme.divider).frame(width: 1)
                 ThreadView(model: model)
             }

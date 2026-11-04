@@ -38,7 +38,7 @@ struct OutboxView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Approvals").font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.textPrimary)
+                Text("Approvals").font(.system(size: 18.5, weight: .semibold)).foregroundStyle(Theme.textPrimary)
                 Text("Messages the agent wants to send. Nothing sends without your OK.")
                     .font(.omniMeta).foregroundStyle(Theme.textTertiary)
             }
@@ -58,7 +58,7 @@ struct OutboxView: View {
 
     private func section(_ title: String) -> some View {
         Text(title.uppercased())
-            .font(.system(size: 11, weight: .semibold)).tracking(0.6)
+            .font(.system(size: 12.5, weight: .semibold)).tracking(0.6)
             .foregroundStyle(Theme.textTertiary)
     }
 
@@ -75,7 +75,7 @@ struct OutboxView: View {
                 Spacer()
                 statusBadge(item.status)
             }
-            Text(item.body).font(.system(size: 13)).foregroundStyle(Theme.textPrimary)
+            Text(item.body).font(.system(size: 15)).foregroundStyle(Theme.textPrimary)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if let err = item.error {
                 Text(err).font(.omniMeta).foregroundStyle(.red)
@@ -108,8 +108,8 @@ struct OutboxView: View {
 
     private var empty: some View {
         VStack(spacing: 6) {
-            Image(systemName: "tray").font(.system(size: 28)).foregroundStyle(Theme.textTertiary)
-            Text("Nothing waiting").font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
+            Image(systemName: "tray").font(.system(size: 32)).foregroundStyle(Theme.textTertiary)
+            Text("Nothing waiting").font(.system(size: 15)).foregroundStyle(Theme.textSecondary)
         }
         .frame(maxWidth: .infinity).padding(.vertical, 40)
     }

@@ -62,7 +62,7 @@ enum Theme {
     /// Notion keeps its radii small; anything rounder stops reading as a document.
     static let radius: CGFloat = 6
     static let rowRadius: CGFloat = 5
-    static let rowHeight: CGFloat = 28
+    static let rowHeight: CGFloat = 32
 
     // MARK: - Building blocks
 
@@ -93,12 +93,12 @@ enum Theme {
 extension Font {
     /// Notion runs a touch larger than the macOS default; SF at these sizes
     /// keeps the platform feel while matching Notion's rhythm.
-    static let omniBody = Font.system(size: 13)
-    static let omniTitle = Font.system(size: 13, weight: .medium)
-    static let omniHeading = Font.system(size: 13, weight: .semibold)
-    static let omniMeta = Font.system(size: 12)
-    static let omniLabel = Font.system(size: 11.5, weight: .medium)
-    static let omniSidebar = Font.system(size: 13)
+    static let omniBody = Font.system(size: 15)
+    static let omniTitle = Font.system(size: 15, weight: .medium)
+    static let omniHeading = Font.system(size: 15, weight: .semibold)
+    static let omniMeta = Font.system(size: 14)
+    static let omniLabel = Font.system(size: 13, weight: .medium)
+    static let omniSidebar = Font.system(size: 15)
 }
 
 extension Color {
@@ -170,7 +170,7 @@ struct AccountTag: View {
                 .fill(Color(hexString: colorHex))
                 .frame(width: 5, height: 5)
             Text(label)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
         }
         .padding(.horizontal, 6)

@@ -12,6 +12,7 @@ public actor BeeperConnector: Connector {
     private let backfillChats: Int
     private var context: ConnectorContext?
     private var task: Task<Void, Never>?
+    private var lastActivity: [String: String] = [:]
 
     public init(
         account: Account,
@@ -53,6 +54,7 @@ public actor BeeperConnector: Connector {
     private func backfill() async throws {
         let chats = try await client.chats(limit: backfillChats)
         for chat in chats.items {
+            lastActivity[chat.id] = chat.lastActivity
             await registerAvatars(chat)
             let page = try await client.messages(chatID: chat.id)
             for msg in page.items { deliver(msg, in: chat, page: page.items, repair: true) }
@@ -64,8 +66,9 @@ public actor BeeperConnector: Connector {
     private func pollOnce() async {
         guard let chats = try? await client.chats(limit: backfillChats) else { return }
         for chat in chats.items {
-            // Only spend a message fetch on chats that report unread traffic.
-            guard (chat.unreadCount ?? 0) > 0 else { continue }
+            let changed = lastActivity[chat.id] != chat.lastActivity
+            lastActivity[chat.id] = chat.lastActivity
+            guard changed || (chat.unreadCount ?? 0) > 0 else { continue }
             await registerAvatars(chat)
             guard let page = try? await client.messages(chatID: chat.id) else { continue }
             for msg in page.items { deliver(msg, in: chat, page: page.items) }
@@ -127,6 +130,18 @@ public actor BeeperConnector: Connector {
 
     public func send(to conversation: Conversation, body: String) async throws {
         _ = try await client.send(chatID: conversation.externalID, text: body)
+        Task { await self.refresh(chatID: conversation.externalID, expecting: body) }
+    }
+
+    private func refresh(chatID: String, expecting body: String) async {
+        for delay in [0.4, 1.0, 2.0, 4.0] {
+            try? await Task.sleep(for: .seconds(delay))
+            guard let chat = try? await client.chat(id: chatID),
+                  let page = try? await client.messages(chatID: chatID) else { continue }
+            for msg in page.items { deliver(msg, in: chat, page: page.items) }
+            lastActivity[chatID] = chat.lastActivity
+            if page.items.contains(where: { $0.isSender == true && ($0.text ?? "").contains(body.prefix(40)) }) { return }
+        }
     }
 
     public func markRead(_ conversation: Conversation) async {
