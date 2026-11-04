@@ -9,33 +9,35 @@ import AppKit
 /// on the send button and unread markers, nowhere else.
 enum Theme {
 
-    // MARK: - Surfaces
+    // MARK: - Surfaces (shadcn neutral)
 
-    static let page = dynamic(hex(0xFCFCFD), hex(0x101113))
-    static let sidebar = dynamic(hex(0xF4F5F7), hex(0x0B0C0E))
-    static let list = dynamic(hex(0xFAFAFB), hex(0x0E0F11))
-    static let field = dynamic(hex(0xFFFFFF), hex(0x16171A))
-    static let raised = dynamic(hex(0xFFFFFF), hex(0x18191C))
+    static let page = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))
+    static let sidebar = dynamic(hex(0xFAFAFA), hex(0x121212))
+    static let list = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))
+    static let field = dynamic(hex(0xFFFFFF), rgba(0xFFFFFF, 0.045))
+    static let raised = dynamic(hex(0xFFFFFF), hex(0x171717))
+    static let muted = dynamic(hex(0xF5F5F5), hex(0x262626))
 
     // MARK: - Text
 
-    static let textPrimary = dynamic(hex(0x1B1C1F), hex(0xEDEEF0))
-    static let textSecondary = dynamic(hex(0x5F636B), hex(0x9A9EA6))
-    static let textTertiary = dynamic(hex(0x8A8E96), hex(0x6B6F77))
+    static let textPrimary = dynamic(hex(0x0A0A0A), hex(0xFAFAFA))
+    static let textSecondary = dynamic(hex(0x737373), hex(0xA1A1A1))
+    static let textTertiary = dynamic(hex(0xA3A3A3), hex(0x737373))
 
     // MARK: - Lines and fills
 
-    static let divider = dynamic(hex(0xE6E7EA), hex(0x222327))
-    static let hover = dynamic(rgba(0x1B1C1F, 0.04), white(0.04))
-    static let selected = dynamic(rgba(0x1B1C1F, 0.07), white(0.075))
-    static let bubbleIncoming = dynamic(hex(0xF1F2F4), hex(0x1C1D21))
+    static let divider = dynamic(hex(0xE5E5E5), rgba(0xFFFFFF, 0.10))
+    static let inputBorder = dynamic(hex(0xE5E5E5), rgba(0xFFFFFF, 0.15))
+    static let hover = dynamic(hex(0xF5F5F5), hex(0x1F1F1F))
+    static let selected = dynamic(hex(0xF0F0F0), hex(0x262626))
+    static let bubbleIncoming = dynamic(hex(0xF5F5F5), hex(0x262626))
 
-    static let accent = dynamic(hex(0x5E6AD2), hex(0x7B85E0))
+    static let primary = dynamic(hex(0x171717), hex(0xE5E5E5))
+    static let primaryForeground = dynamic(hex(0xFAFAFA), hex(0x171717))
+    static let accent = dynamic(hex(0x2563EB), hex(0x60A5FA))
+    static let destructive = dynamic(hex(0xDC2626), hex(0xF87171))
 
-    static let accentGradient = LinearGradient(
-        colors: [Color(hexString: "#5E6AD2"), Color(hexString: "#5E6AD2")],
-        startPoint: .topLeading, endPoint: .bottomTrailing
-    )
+    static let accentGradient = LinearGradient(colors: [primary, primary], startPoint: .top, endPoint: .bottom)
 
     /// A stable per-person hue, used for avatars and sender names alike.
     static func senderHue(for handle: String) -> Double {

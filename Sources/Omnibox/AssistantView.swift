@@ -19,7 +19,7 @@ struct AssistantView: View {
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
-                ScrollView {
+                OmniScroll {
                     VStack(alignment: .leading, spacing: 22) {
                         if assistant.turns.isEmpty { welcome }
                         ForEach(assistant.turns) { turn in
@@ -90,7 +90,7 @@ struct AssistantView: View {
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: Space.sm), GridItem(.flexible(), spacing: Space.sm)], spacing: Space.sm) {
                 ForEach(suggestions, id: \.self) { s in
                     SuggestionButton(text: s) { assistant.send(s) }
                 }
@@ -114,34 +114,24 @@ struct AssistantView: View {
                     .foregroundStyle(Theme.textTertiary)
                 Spacer()
                 if assistant.isRunning {
-                    Button { assistant.stop() } label: {
-                        Image(systemName: "stop.fill").font(.system(size: 10))
-                            .foregroundStyle(Theme.textPrimary)
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.selected))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Stop")
+                    Button { assistant.stop() } label: { Image(systemName: "stop.fill").font(.system(size: 10)) }
+                        .buttonStyle(.shad(.secondary, size: .iconSm))
+                        .help("Stop")
                 } else {
-                    Button(action: submit) {
-                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(canSubmit ? Theme.accent : Theme.textTertiary.opacity(0.5)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmit)
-                    .help("Send")
+                    Button(action: submit) { Image(systemName: "arrow.up").font(.system(size: 12, weight: .semibold)) }
+                        .buttonStyle(.shad(.primary, size: .iconSm))
+                        .disabled(!canSubmit)
+                        .help("Send")
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
+        .padding(.horizontal, Space.md)
+        .padding(.top, Space.md)
         .padding(.bottom, 10)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.divider))
-        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .strokeBorder(focused ? Theme.textTertiary : Theme.inputBorder))
+        .shadow(color: .black.opacity(0.04), radius: 1, y: 1)
         .frame(maxWidth: 680)
         .padding(.horizontal, 24)
         .padding(.bottom, 18)
@@ -161,22 +151,12 @@ struct AssistantView: View {
 private struct SuggestionButton: View {
     let text: String
     let action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
-            Text(text)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.textPrimary)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(hovering ? Theme.hover : Theme.raised))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
+            Text(text).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .buttonStyle(.shad(.outline, size: .md))
     }
 }
 
@@ -273,52 +253,48 @@ private struct DraftCard: View {
         let info = SourceInfo.of(title: "\(item.network ?? "") · \(item.conversationTitle)",
                                  kind: item.envelope != nil ? .email : .matrix,
                                  accountLabel: item.envelope != nil ? item.accountID : (item.network ?? ""),
-                                 accountColor: "#8A8E96")
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(Color(hexString: info.colorHex))
-                    .frame(width: 8, height: 8)
-                Text(info.title.isEmpty ? item.conversationTitle : info.title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                Text(info.name)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.textTertiary)
-                    .lineLimit(1)
-                Spacer()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            Divider().overlay(Theme.divider)
-            VStack(alignment: .leading, spacing: 6) {
-                if let env = item.envelope {
-                    Text(env.subject).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Theme.textPrimary)
-                    if !env.cc.isEmpty {
-                        Text("cc \(env.cc.joined(separator: ", "))").font(.system(size: 12)).foregroundStyle(Theme.textTertiary)
+                                 accountColor: "#A3A3A3")
+        ShadCard(padding: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(spacing: Space.sm) {
+                        Text(info.title.isEmpty ? item.conversationTitle : info.title)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .lineLimit(1)
+                        Spacer()
+                        ShadBadge(text: info.name, variant: .secondary, dot: Color(hexString: info.colorHex))
+                    }
+                    if let env = item.envelope {
+                        Text(env.cc.isEmpty ? env.subject : "\(env.subject) · cc \(env.cc.joined(separator: ", "))")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
                     }
                 }
+                .padding(Space.lg)
+                ShadSeparator()
                 Text(item.body)
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(Space.lg)
+                ShadSeparator()
+                HStack(spacing: Space.sm) {
+                    Text("Nothing sends until you approve")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textSecondary)
+                    Spacer()
+                    Button("Reject") { model.rejectOutbox(item.id) }
+                        .buttonStyle(.shad(.outline, size: .sm))
+                    Button("Approve & send") { model.approveOutbox(item.id) }
+                        .buttonStyle(.shad(.primary, size: .sm))
+                }
+                .padding(.horizontal, Space.lg)
+                .padding(.vertical, Space.md)
             }
-            .padding(12)
-            HStack(spacing: 8) {
-                Spacer()
-                Button("Reject") { model.rejectOutbox(item.id) }
-                    .controlSize(.small)
-                Button("Approve & Send") { model.approveOutbox(item.id) }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .tint(Theme.accent)
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
         }
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
     }
 }

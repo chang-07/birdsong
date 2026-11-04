@@ -22,7 +22,12 @@ struct OmniboxApp: App {
         Window("Omnibox", id: "main") {
             RootView(model: model)
                 .frame(minWidth: 860, minHeight: 520)
-                .task { model.bootstrap() }
+                .task {
+                    model.bootstrap()
+                    if let dir = ProcessInfo.processInfo.environment["OMNIBOX_SNAPSHOT_DIR"] {
+                        await Snapshotter.run(model: model, directory: URL(fileURLWithPath: dir))
+                    }
+                }
         }
         .windowToolbarStyle(.unified(showsTitle: false))
         .commands {

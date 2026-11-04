@@ -141,7 +141,7 @@ struct SourceSummary: Identifiable, Hashable {
         }
         return names.map { name in
             SourceSummary(name: name, colorHex: SourceInfo.color(forNetwork: name), unread: unread[name] ?? 0,
-                          detail: name == "Mail" ? "\(mailAccounts.count) accounts" : nil)
+                          detail: name == "Mail" ? (mailAccounts.count == 1 ? "1 account" : "\(mailAccounts.count) accounts") : nil)
         }
     }
 }

@@ -62,14 +62,16 @@ final class AppModel {
     func bootstrap() {
         guard engine == nil else { return }
         do {
-            let directory = configURL.deletingLastPathComponent()
+            let snapshotDir = ProcessInfo.processInfo.environment["OMNIBOX_SNAPSHOT_DIR"]
+            let directory = snapshotDir.map { URL(fileURLWithPath: $0).appendingPathComponent("data") }
+                ?? configURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let store = try MessageStore(path: directory.appendingPathComponent("omnibox.sqlite").path)
             let engine = SyncEngine(store: store)
 
-            var configuration = try Configuration.load(from: configURL)
+            var configuration = snapshotDir == nil ? try Configuration.load(from: configURL) : .demo
             // Move any hand-written passwords out of the file and into the keychain.
-            if configuration.migrateSecretsToKeychain() {
+            if snapshotDir == nil, configuration.migrateSecretsToKeychain() {
                 try? configuration.write(to: configURL)
             }
             self.configuration = configuration

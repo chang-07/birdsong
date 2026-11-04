@@ -112,7 +112,7 @@ struct ThreadView: View {
 
     private func transcript(_ conversation: Conversation) -> some View {
         ScrollViewReader { proxy in
-            ScrollView {
+            OmniScroll {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if conversation.kind == .email {
                         Text(source(conversation).title)
@@ -223,51 +223,38 @@ struct ThreadView: View {
 
     private var composer: some View {
         VStack(spacing: 0) {
-            Divider().overlay(Theme.divider)
-
-            HStack(alignment: .bottom, spacing: 9) {
+            ShadSeparator()
+            VStack(alignment: .leading, spacing: Space.md) {
                 TextField(replyPrompt, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 14))
+                    .font(.system(size: 13))
                     .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1...8)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(Theme.divider.opacity(1.5), lineWidth: 1)
-                    )
+                    .lineLimit(3...10)
+                    .padding(.horizontal, Space.md)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(composerFocused ? Theme.textTertiary : Theme.inputBorder))
                     .focused($composerFocused)
                     .onSubmit(sendDraft)
-
-                Button(action: sendDraft) {
-                    if model.isSending {
-                        ProgressView().controlSize(.small)
-                            .frame(width: 30, height: 30)
-                    } else {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 30, height: 30)
-                            .background(
-                                Circle()
-                                    .fill(Theme.accentGradient)
-                                    .opacity(canSend ? 1 : 0.35)
-                            )
+                HStack {
+                    Text("⌘↩ to send")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textTertiary)
+                    Spacer()
+                    Button(action: sendDraft) {
+                        if model.isSending {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("Send")
+                        }
                     }
+                    .buttonStyle(.shad(.primary, size: .sm))
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canSend)
                 }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canSend)
             }
-            .frame(maxWidth: 800, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 10)
-            .padding(.bottom, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(Space.lg)
         }
     }
 

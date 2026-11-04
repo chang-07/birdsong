@@ -40,6 +40,12 @@ final class AssistantModel {
         return [bundled, "\(home)/.local/bin/omnibox"].first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
+    func seedPreview() {
+        var reply = AssistantTurn(role: .assistant, text: "Three things want a reply, the rest can wait.\n\n1. **Dana Whitfield** asked for the Monday sync notes.\n2. **Omar** wants to know if Thursday still works.\n3. The design review thread has an open question for you.\n\nI drafted a reply to Omar.")
+        reply.tools = ["list_chats", "list_mail", "read_chat", "draft_message"]
+        turns = [AssistantTurn(role: .user, text: "What's unread that actually needs a reply?"), reply]
+    }
+
     func reset() {
         process?.terminate()
         turns = []

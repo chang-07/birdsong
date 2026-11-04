@@ -9,11 +9,11 @@ struct ConversationListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(heading)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
+                .padding(.horizontal, Space.lg)
+                .padding(.top, Space.lg)
             searchField
 
             if model.isSearching {
@@ -38,17 +38,15 @@ struct ConversationListView: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: Space.sm) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5))
-                .foregroundStyle(Theme.textTertiary)
-
-            TextField("Search everything", text: $model.searchText)
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.textSecondary)
+            TextField("Search", text: $model.searchText)
                 .textFieldStyle(.plain)
-                .font(.omniBody)
+                .font(.system(size: 13))
                 .foregroundStyle(Theme.textPrimary)
                 .focused($searchFocused)
-
             if !model.searchText.isEmpty {
                 Button {
                     model.searchText = ""
@@ -60,19 +58,14 @@ struct ConversationListView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                .fill(Theme.field)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                .strokeBorder(Theme.divider.opacity(1.3))
-        )
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 8)
+        .padding(.horizontal, Space.md)
+        .frame(height: 36)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .strokeBorder(searchFocused ? Theme.textTertiary : Theme.inputBorder))
+        .padding(.horizontal, Space.lg)
+        .padding(.top, Space.md)
+        .padding(.bottom, Space.lg)
     }
 
     @ViewBuilder
@@ -83,16 +76,11 @@ struct ConversationListView: View {
                 subtitle: "New messages from every account land here."
             )
         } else {
-            ScrollView {
-                LazyVStack(spacing: 1) {
+            OmniScroll {
+                LazyVStack(spacing: Space.sm) {
                     ForEach(model.items) { item in
-                        NotionRow(
-                            selected: item.id == model.selectedConversationID,
-                            padding: EdgeInsets(top: 9, leading: 8, bottom: 9, trailing: 8)
-                        ) {
+                        ConversationRow(item: item, selected: item.id == model.selectedConversationID) {
                             model.select(item.id)
-                        } content: {
-                            ConversationRow(item: item)
                         }
                         .contextMenu {
                             Button(item.conversation.unreadCount > 0 ? "Mark as Read" : "Mark as Unread") {
@@ -110,8 +98,8 @@ struct ConversationListView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
+                .padding(.horizontal, Space.lg)
+                .padding(.bottom, Space.lg)
             }
             .scrollContentBackground(.hidden)
         }
@@ -122,7 +110,7 @@ struct ConversationListView: View {
         if model.searchHits.isEmpty {
             emptyState(title: "No matches", subtitle: "Nothing found for “\(model.searchText)”.")
         } else {
-            ScrollView {
+            OmniScroll {
                 LazyVStack(spacing: 1) {
                     ForEach(model.searchHits) { hit in
                         NotionRow(
@@ -161,49 +149,58 @@ struct ConversationListView: View {
 
 private struct ConversationRow: View {
     let item: FeedItem
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
 
     private var unread: Bool { item.conversation.unreadCount > 0 }
 
     var body: some View {
         let info = SourceInfo.of(item)
-        HStack(alignment: .top, spacing: 10) {
-            AvatarView(name: info.title, handle: item.conversation.externalID, size: 32)
-                .padding(.top, 1)
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(info.title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(item.conversation.lastActivity.inboxLabel)
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundStyle(unread ? Theme.accent : Theme.textSecondary)
-                }
-
-                Text(preview)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(unread ? Theme.textPrimary : Theme.textSecondary)
+        VStack(alignment: .leading, spacing: Space.sm) {
+            HStack(alignment: .center, spacing: Space.sm) {
+                AvatarView(name: info.title, handle: item.conversation.externalID, size: 20)
+                Text(info.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
+                if unread {
+                    Circle().fill(Theme.accent).frame(width: 7, height: 7)
+                }
+                Spacer(minLength: Space.xs)
+                Text(item.conversation.lastActivity.inboxLabel)
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+            }
 
-                HStack(spacing: 5) {
-                    Text(item.conversation.kind == .email ? item.accountLabel : info.name)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Color(hexString: item.conversation.kind == .email ? "#9B9A97" : info.colorHex))
-                    if item.conversation.muted {
-                        Image(systemName: "bell.slash")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    Spacer(minLength: 0)
-                    if unread {
-                        Circle().fill(Theme.accent).frame(width: 7, height: 7)
-                    }
+            Text(preview)
+                .font(.system(size: 12.5))
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(2)
+                .lineSpacing(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: Space.xs) {
+                ShadBadge(text: item.conversation.kind == .email ? item.accountLabel : info.name,
+                          variant: .secondary,
+                          dot: Color(hexString: item.conversation.kind == .email ? "#A3A3A3" : info.colorHex))
+                if item.conversation.unreadCount > 1 {
+                    ShadBadge(text: "\(item.conversation.unreadCount) new", variant: .outline)
+                }
+                if item.conversation.muted {
+                    ShadBadge(text: "Muted", variant: .outline)
                 }
             }
         }
+        .padding(Space.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(selected ? Theme.muted : (hovering ? Theme.hover : Theme.page)))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onHover { hovering = $0 }
+        .onTapGesture(perform: action)
     }
 
     private var preview: String {

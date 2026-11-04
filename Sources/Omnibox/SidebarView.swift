@@ -5,7 +5,7 @@ struct SidebarView: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        ScrollView {
+        OmniScroll {
             VStack(alignment: .leading, spacing: 1) {
                 brand
                 assistantRow
@@ -40,11 +40,7 @@ struct SidebarView: View {
             .padding(.bottom, 12)
         }
         .scrollContentBackground(.hidden)
-        .background {
-            VisualEffectBackground(material: .sidebar)
-                .overlay(Theme.sidebar.opacity(0.85))
-                .ignoresSafeArea()
-        }
+        .background(Theme.sidebar.ignoresSafeArea())
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ConnectionSummary(statuses: model.statuses)
         }
