@@ -144,7 +144,7 @@ struct AccountSetupView: View {
                     showServerFields = false
                 } label: {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.ui(size: 14, weight: .medium))
                         .foregroundStyle(Theme.textSecondary)
                 }
                 .buttonStyle(.plain)
@@ -152,7 +152,7 @@ struct AccountSetupView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(choice.map { "Connect \($0.title)" } ?? "Add an account")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.ui(size: 17, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                 Text("Stored in your login keychain, never in a file.")
                     .font(.omniMeta)
@@ -174,7 +174,7 @@ struct AccountSetupView: View {
                 } content: {
                     HStack(spacing: 11) {
                         Image(systemName: option.symbol)
-                            .font(.system(size: 15))
+                            .font(.ui(size: 15))
                             .foregroundStyle(Color(hexString: option.colorHex))
                             .frame(width: 20)
 
@@ -183,13 +183,13 @@ struct AccountSetupView: View {
                                 .font(.omniTitle)
                                 .foregroundStyle(Theme.textPrimary)
                             Text(option.subtitle)
-                                .font(.system(size: 12.5))
+                                .font(.ui(size: 12.5))
                                 .foregroundStyle(Theme.textTertiary)
                         }
 
                         Spacer()
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 11.5))
+                            .font(.ui(size: 11.5))
                             .foregroundStyle(Theme.textTertiary)
                     }
                 }
@@ -279,11 +279,11 @@ struct AccountSetupView: View {
                     HStack(spacing: 12) {
                         Button("Use an app password instead") { useAppPassword = true }
                             .buttonStyle(.plain)
-                            .font(.system(size: 12.5))
+                            .font(.ui(size: 12.5))
                             .foregroundStyle(Theme.accent)
                         Button("Change Google client") { showingClientSetup = true }
                             .buttonStyle(.plain)
-                            .font(.system(size: 12.5))
+                            .font(.ui(size: 12.5))
                             .foregroundStyle(Theme.textTertiary)
                     }
                 }
@@ -307,7 +307,7 @@ struct AccountSetupView: View {
                     .foregroundStyle(Theme.textPrimary)
                 Text("Google only issues tokens to a registered app. Create a free Desktop client "
                      + "once and every Google account you add afterwards is a single click.")
-                    .font(.system(size: 12.5))
+                    .font(.ui(size: 12.5))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -316,11 +316,11 @@ struct AccountSetupView: View {
                 ForEach(Array(clientSetupSteps.enumerated()), id: \.offset) { index, step in
                     HStack(alignment: .top, spacing: 7) {
                         Text("\(index + 1).")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.ui(size: 12.5, weight: .medium))
                             .foregroundStyle(Theme.textTertiary)
                             .frame(width: 14, alignment: .trailing)
                         Text(step)
-                            .font(.system(size: 12.5))
+                            .font(.ui(size: 12.5))
                             .foregroundStyle(Theme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -338,7 +338,7 @@ struct AccountSetupView: View {
                     Text("Open Google Cloud Console")
                     Image(systemName: "arrow.up.forward.square")
                 }
-                .font(.system(size: 12.5))
+                .font(.ui(size: 12.5))
                 .foregroundStyle(Theme.accent)
             }
             .buttonStyle(.plain)
@@ -356,7 +356,7 @@ struct AccountSetupView: View {
 
                 Button("Use an app password instead") { useAppPassword = true }
                     .buttonStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(.ui(size: 12.5))
                     .foregroundStyle(Theme.accent)
             }
         }
@@ -394,7 +394,7 @@ struct AccountSetupView: View {
                             Text("Create an app password")
                             Image(systemName: "arrow.up.forward.square")
                         }
-                        .font(.system(size: 12.5))
+                        .font(.ui(size: 12.5))
                         .foregroundStyle(Theme.accent)
                     }
                     .buttonStyle(.plain)
@@ -409,7 +409,7 @@ struct AccountSetupView: View {
                                 .onChange(of: homeserver) { _, _ in homeserverEdited = true }
                         }
                         Text("Left alone, this is discovered from your user ID.")
-                            .font(.system(size: 12))
+                            .font(.ui(size: 12))
                             .foregroundStyle(Theme.textTertiary)
                     }
                     .padding(.top, 8)
@@ -423,7 +423,7 @@ struct AccountSetupView: View {
             if option == .gmail {
                 Button("Sign in with Google instead") { useAppPassword = false }
                     .buttonStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(.ui(size: 12.5))
                     .foregroundStyle(Theme.accent)
             }
 
@@ -498,10 +498,10 @@ struct AccountSetupView: View {
     private func banner(_ text: String, symbol: String, color: String) -> some View {
         HStack(alignment: .top, spacing: 7) {
             Image(systemName: symbol)
-                .font(.system(size: 12.5))
+                .font(.ui(size: 12.5))
                 .foregroundStyle(Color(hexString: color))
             Text(text)
-                .font(.system(size: 12.5))
+                .font(.ui(size: 12.5))
                 .foregroundStyle(Theme.textSecondary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)

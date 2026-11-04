@@ -29,7 +29,7 @@ struct AssistantView: View {
                         if !pending.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Waiting for your approval")
-                                    .font(.system(size: 14, weight: .medium))
+                                    .font(.ui(size: 14, weight: .medium))
                                     .foregroundStyle(Theme.textSecondary)
                                 ForEach(pending) { DraftCard(item: $0, model: model) }
                             }
@@ -58,10 +58,10 @@ struct AssistantView: View {
             ToolbarItem(placement: .navigation) {
                 HStack(spacing: 7) {
                     Image(systemName: "sparkles")
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.ui(size: 12.5, weight: .semibold))
                         .foregroundStyle(Theme.accent)
                     Text("Assistant")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.ui(size: 15, weight: .medium))
                         .foregroundStyle(Theme.textPrimary)
                 }
                 .padding(.leading, 4)
@@ -83,10 +83,10 @@ struct AssistantView: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("What do you need?")
-                    .font(.system(size: 23, weight: .semibold))
+                    .font(.ui(size: 23, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                 Text("Ask about iMessage, Beeper chats and mail, or have a reply drafted. Nothing sends until you approve it.")
-                    .font(.system(size: 15))
+                    .font(.ui(size: 15))
                     .foregroundStyle(Theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -103,22 +103,22 @@ struct AssistantView: View {
         VStack(alignment: .leading, spacing: 8) {
             TextField("Ask anything…", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)
-                .font(.system(size: 15.5))
+                .font(.ui(size: 15.5))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1...8)
                 .focused($focused)
                 .onSubmit(submit)
             HStack(spacing: 8) {
                 Text(assistant.isRunning ? "Working…" : "Return to send")
-                    .font(.system(size: 13))
+                    .font(.ui(size: 13))
                     .foregroundStyle(Theme.textTertiary)
                 Spacer()
                 if assistant.isRunning {
-                    Button { assistant.stop() } label: { Image(systemName: "stop.fill").font(.system(size: 11.5)) }
+                    Button { assistant.stop() } label: { Image(systemName: "stop.fill").font(.ui(size: 11.5)) }
                         .buttonStyle(.shad(.secondary, size: .iconSm))
                         .help("Stop")
                 } else {
-                    Button(action: submit) { Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold)) }
+                    Button(action: submit) { Image(systemName: "arrow.up").font(.ui(size: 14, weight: .semibold)) }
                         .buttonStyle(.shad(.primary, size: .iconSm))
                         .disabled(!canSubmit)
                         .help("Send")
@@ -169,7 +169,7 @@ private struct TurnView: View {
             HStack {
                 Spacer(minLength: 100)
                 Text(turn.text)
-                    .font(.system(size: 15.5))
+                    .font(.ui(size: 15.5))
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
                     .padding(.horizontal, 12).padding(.vertical, 8)
@@ -183,7 +183,7 @@ private struct TurnView: View {
                 }
                 if !turn.text.isEmpty {
                     Text(markdown(turn.text))
-                        .font(.system(size: 15.5))
+                        .font(.ui(size: 15.5))
                         .lineSpacing(4)
                         .foregroundStyle(turn.failed ? Color(hexString: "#E5484D") : Theme.textPrimary)
                         .textSelection(.enabled)
@@ -212,20 +212,20 @@ private struct ToolSteps: View {
                         if active {
                             ProgressView().controlSize(.mini)
                         } else {
-                            Image(systemName: "checkmark").font(.system(size: 10.5, weight: .bold))
+                            Image(systemName: "checkmark").font(.ui(size: 10.5, weight: .bold))
                                 .foregroundStyle(Theme.textTertiary)
                         }
                     }
                     .frame(width: 12, height: 12)
                     Text(label(t))
-                        .font(.system(size: 14))
+                        .font(.ui(size: 14))
                         .foregroundStyle(active ? Theme.textSecondary : Theme.textTertiary)
                 }
             }
             if running && tools.isEmpty {
                 HStack(spacing: 7) {
                     ProgressView().controlSize(.mini).frame(width: 12, height: 12)
-                    Text("Thinking").font(.system(size: 14)).foregroundStyle(Theme.textSecondary)
+                    Text("Thinking").font(.ui(size: 14)).foregroundStyle(Theme.textSecondary)
                 }
             }
         }
@@ -259,7 +259,7 @@ private struct DraftCard: View {
                 VStack(alignment: .leading, spacing: Space.xs) {
                     HStack(spacing: Space.sm) {
                         Text(info.title.isEmpty ? item.conversationTitle : info.title)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.ui(size: 16, weight: .semibold))
                             .foregroundStyle(Theme.textPrimary)
                             .lineLimit(1)
                         Spacer()
@@ -267,7 +267,7 @@ private struct DraftCard: View {
                     }
                     if let env = item.envelope {
                         Text(env.cc.isEmpty ? env.subject : "\(env.subject) · cc \(env.cc.joined(separator: ", "))")
-                            .font(.system(size: 14.5))
+                            .font(.ui(size: 14.5))
                             .foregroundStyle(Theme.textSecondary)
                             .lineLimit(1)
                     }
@@ -275,7 +275,7 @@ private struct DraftCard: View {
                 .padding(Space.lg)
                 ShadSeparator()
                 Text(item.body)
-                    .font(.system(size: 15))
+                    .font(.ui(size: 15))
                     .lineSpacing(3)
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
@@ -284,7 +284,7 @@ private struct DraftCard: View {
                 ShadSeparator()
                 HStack(spacing: Space.sm) {
                     Text("Nothing sends until you approve")
-                        .font(.system(size: 14))
+                        .font(.ui(size: 14))
                         .foregroundStyle(Theme.textSecondary)
                     Spacer()
                     Button("Reject") { model.rejectOutbox(item.id) }

@@ -19,6 +19,8 @@ struct HTMLEmailView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: PassthroughWebView, context: Context) {
+        let zoom = Zoom.shared.factor
+        if view.pageZoom != zoom { view.pageZoom = zoom }
         guard context.coordinator.loaded != html else { return }
         context.coordinator.loaded = html
         view.loadHTMLString(Self.document(html), baseURL: nil)

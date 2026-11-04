@@ -9,7 +9,7 @@ struct ConversationListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(heading)
-                .font(.system(size: 20.5, weight: .semibold))
+                .font(.ui(size: 20.5, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
                 .padding(.horizontal, Space.lg)
@@ -40,11 +40,11 @@ struct ConversationListView: View {
     private var searchField: some View {
         HStack(spacing: Space.sm) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 14))
+                .font(.ui(size: 14))
                 .foregroundStyle(Theme.textSecondary)
             TextField("Search", text: $model.searchText)
                 .textFieldStyle(.plain)
-                .font(.system(size: 15))
+                .font(.ui(size: 15))
                 .foregroundStyle(Theme.textPrimary)
                 .focused($searchFocused)
             if !model.searchText.isEmpty {
@@ -52,7 +52,7 @@ struct ConversationListView: View {
                     model.searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12.5))
+                        .font(.ui(size: 12.5))
                         .foregroundStyle(Theme.textTertiary)
                 }
                 .buttonStyle(.plain)
@@ -161,7 +161,7 @@ private struct ConversationRow: View {
             HStack(alignment: .center, spacing: Space.sm) {
                 AvatarView(name: info.title, handle: item.conversation.externalID, size: 23)
                 Text(info.title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.ui(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 if unread {
@@ -169,13 +169,13 @@ private struct ConversationRow: View {
                 }
                 Spacer(minLength: Space.xs)
                 Text(item.conversation.lastActivity.inboxLabel)
-                    .font(.system(size: 13))
+                    .font(.ui(size: 13))
                     .monospacedDigit()
                     .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
             }
 
             Text(preview)
-                .font(.system(size: 14.5))
+                .font(.ui(size: 14.5))
                 .foregroundStyle(Theme.textSecondary)
                 .lineLimit(2)
                 .lineSpacing(1.5)
@@ -235,7 +235,7 @@ private struct SearchRow: View {
             HStack(spacing: 5) {
                 AccountTag(label: hit.accountLabel, colorHex: hit.accountColorHex)
                 Text(hit.message.senderName)
-                    .font(.system(size: 12))
+                    .font(.ui(size: 12))
                     .foregroundStyle(Theme.textTertiary)
             }
             .padding(.top, 1)

@@ -32,7 +32,7 @@ struct ThreadView: View {
     private var emptyState: some View {
         VStack(spacing: 6) {
             Image(systemName: "tray.2")
-                .font(.system(size: 30, weight: .light))
+                .font(.ui(size: 30, weight: .light))
                 .foregroundStyle(Theme.textTertiary)
                 .padding(.bottom, 4)
             Text("Every inbox, one timeline")
@@ -61,11 +61,11 @@ struct ThreadView: View {
                 HStack(spacing: 8) {
                     AvatarView(name: info.title, handle: conversation.externalID, size: 23)
                     Text(info.title)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.ui(size: 15, weight: .medium))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                     Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.system(size: 14))
+                        .font(.ui(size: 14))
                         .foregroundStyle(Theme.textTertiary)
                         .lineLimit(1)
                 }
@@ -116,7 +116,7 @@ struct ThreadView: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if conversation.kind == .email {
                         Text(source(conversation).title)
-                            .font(.system(size: 27.5, weight: .bold))
+                            .font(.ui(size: 27.5, weight: .bold))
                             .foregroundStyle(Theme.textPrimary)
                             .textSelection(.enabled)
                             .padding(.top, 18)
@@ -233,7 +233,7 @@ struct ThreadView: View {
             VStack(alignment: .leading, spacing: Space.md) {
                 TextField(replyPrompt, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 15))
+                    .font(.ui(size: 15))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(3...10)
                     .padding(.horizontal, Space.md)
@@ -245,7 +245,7 @@ struct ThreadView: View {
                     .onSubmit(sendDraft)
                 HStack {
                     Text("⌘↩ to send")
-                        .font(.system(size: 14))
+                        .font(.ui(size: 14))
                         .foregroundStyle(Theme.textTertiary)
                     Spacer()
                     Button(action: sendDraft) {
@@ -291,7 +291,7 @@ private struct DayDivider: View {
     var body: some View {
         HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.ui(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize()
             Rectangle().fill(Theme.divider).frame(height: 1)
@@ -324,10 +324,10 @@ private struct ChatGroup: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
                     Text(group.outbound ? "You" : group.senderName)
-                        .font(.system(size: 15.5, weight: .semibold))
+                        .font(.ui(size: 15.5, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                     Text(group.startedAt.clockLabel)
-                        .font(.system(size: 12.5))
+                        .font(.ui(size: 12.5))
                         .foregroundStyle(Theme.textTertiary)
                 }
                 ForEach(group.messages) { message in
@@ -372,7 +372,7 @@ private struct ChatLine: View {
             }
             if showsBody {
                 Text(MentionText.attributed(parts.text))
-                    .font(.system(size: parts.text.isEmojiOnly && parts.quote == nil ? 30 : 14))
+                    .font(.ui(size: parts.text.isEmojiOnly && parts.quote == nil ? 30 : 14))
                     .lineSpacing(2.5)
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
@@ -407,10 +407,10 @@ private struct ReactionRow: View {
         HStack(spacing: 5) {
             ForEach(groups, id: \.emoji) { g in
                 HStack(spacing: 4) {
-                    Text(g.emoji).font(.system(size: 14))
+                    Text(g.emoji).font(.ui(size: 14))
                     if g.count > 1 {
                         Text("\(g.count)")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.ui(size: 12, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(Theme.textSecondary)
                     }
@@ -451,7 +451,7 @@ private struct EmailMessage: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(message.outbound ? "You" : message.senderName)
-                            .font(.system(size: 15.5, weight: .semibold))
+                            .font(.ui(size: 15.5, weight: .semibold))
                             .foregroundStyle(Theme.textPrimary)
                         Text(message.senderHandle)
                             .font(.omniMeta)
@@ -465,7 +465,7 @@ private struct EmailMessage: View {
                 }
                 Spacer()
                 Text(message.sentAt.clockLabel)
-                    .font(.system(size: 12.5))
+                    .font(.ui(size: 12.5))
                     .foregroundStyle(Theme.textTertiary)
             }
 
@@ -478,7 +478,7 @@ private struct EmailMessage: View {
                     .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
             } else {
                 Text(MIMEParser.cleanPlain(message.body))
-                    .font(.system(size: 16))
+                    .font(.ui(size: 16))
                     .lineSpacing(3.5)
                     .foregroundStyle(Theme.textPrimary)
                     .textSelection(.enabled)
@@ -508,7 +508,7 @@ private struct AttachmentChips: View {
                     InlineImage(attachment: attachment)
                 } else {
                     Label(attachment.filename, systemImage: "paperclip")
-                        .font(.system(size: 12))
+                        .font(.ui(size: 12))
                         .lineLimit(1)
                         .foregroundStyle(tinted ? Color.white.opacity(0.9) : Theme.textSecondary)
                         .padding(.horizontal, 7)
@@ -563,7 +563,7 @@ private struct InlineImage: View {
                     .frame(width: 220, height: 150)
                     .overlay(
                         Image(systemName: "photo")
-                            .font(.system(size: 25.5))
+                            .font(.ui(size: 25.5))
                             .foregroundStyle(Theme.textTertiary)
                     )
             }
@@ -578,6 +578,7 @@ struct AvatarView: View {
     let name: String
     let handle: String
     var size: CGFloat = 28
+    private var z: CGFloat { size * Zoom.shared.factor }
 
     private var directory: AvatarDirectory { .shared }
 
@@ -587,16 +588,16 @@ struct AvatarView: View {
                 Image(nsImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: size, height: size)
+                    .frame(width: z, height: z)
                     .clipShape(Circle())
             } else {
                 let hue = Theme.senderHue(for: handle)
                 Circle()
                     .fill(Color(hue: hue, saturation: 0.42, brightness: 0.72))
-                    .frame(width: size, height: size)
+                    .frame(width: z, height: z)
                     .overlay(
                         Text(initial)
-                            .font(.system(size: size * 0.44, weight: .semibold))
+                            .font(.ui(size: z * 0.44 / Zoom.shared.factor, weight: .semibold))
                             .foregroundStyle(.white)
                     )
             }

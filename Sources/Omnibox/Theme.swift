@@ -93,12 +93,12 @@ enum Theme {
 extension Font {
     /// Notion runs a touch larger than the macOS default; SF at these sizes
     /// keeps the platform feel while matching Notion's rhythm.
-    static let omniBody = Font.system(size: 15)
-    static let omniTitle = Font.system(size: 15, weight: .medium)
-    static let omniHeading = Font.system(size: 15, weight: .semibold)
-    static let omniMeta = Font.system(size: 14)
-    static let omniLabel = Font.system(size: 13, weight: .medium)
-    static let omniSidebar = Font.system(size: 15)
+    static var omniBody: Font { Font.ui(size: 15) }
+    static var omniTitle: Font { Font.ui(size: 15, weight: .medium) }
+    static var omniHeading: Font { Font.ui(size: 15, weight: .semibold) }
+    static var omniMeta: Font { Font.ui(size: 14) }
+    static var omniLabel: Font { Font.ui(size: 13, weight: .medium) }
+    static var omniSidebar: Font { Font.ui(size: 15) }
 }
 
 extension Color {
@@ -170,7 +170,7 @@ struct AccountTag: View {
                 .fill(Color(hexString: colorHex))
                 .frame(width: 5, height: 5)
             Text(label)
-                .font(.system(size: 12, weight: .medium))
+                .font(.ui(size: 12, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
         }
         .padding(.horizontal, 6)

@@ -55,12 +55,12 @@ struct SidebarView: View {
     private var brand: some View {
         HStack(spacing: 8) {
             Text("O")
-                .font(.system(size: 12.5, weight: .bold))
+                .font(.ui(size: 12.5, weight: .bold))
                 .foregroundStyle(Theme.page)
                 .frame(width: 20, height: 20)
                 .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Theme.textPrimary))
             Text("Omnibox")
-                .font(.system(size: 15.5, weight: .semibold))
+                .font(.ui(size: 15.5, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
         }
         .padding(.horizontal, 8)
@@ -79,7 +79,7 @@ struct SidebarView: View {
         NotionRow(selected: selected, action: action) {
             HStack(spacing: 8) {
                 Image(systemName: icon)
-                    .font(.system(size: 14))
+                    .font(.ui(size: 14))
                     .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
                     .frame(width: 16)
                 Text(title)
@@ -89,7 +89,7 @@ struct SidebarView: View {
                 Spacer(minLength: 4)
                 if badge > 0 {
                     Text("\(badge)")
-                        .font(.system(size: 14))
+                        .font(.ui(size: 14))
                         .monospacedDigit()
                         .foregroundStyle(badgeColor ?? Theme.textSecondary)
                 }
@@ -115,7 +115,7 @@ struct SidebarView: View {
                 Spacer(minLength: 4)
                 if source.unread > 0 {
                     Text("\(source.unread)")
-                        .font(.system(size: 14))
+                        .font(.ui(size: 14))
                         .monospacedDigit()
                         .foregroundStyle(Theme.textSecondary)
                 }
@@ -132,7 +132,7 @@ struct SidebarView: View {
             HStack(spacing: 8) {
                 Spacer().frame(width: 16)
                 Text(status.account.label)
-                    .font(.system(size: 14.5))
+                    .font(.ui(size: 14.5))
                     .foregroundStyle(Theme.textSecondary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
@@ -182,7 +182,7 @@ private struct ConnectionSummary: View {
 
             if let first = failing.first, let detail = first.detail {
                 Text("\(first.account.label): \(detail)")
-                    .font(.system(size: 12))
+                    .font(.ui(size: 12))
                     .foregroundStyle(Color(hexString: "#E16259"))
                     .lineLimit(2)
             }

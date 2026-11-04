@@ -59,10 +59,10 @@ struct SourceTag: View {
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: info.symbol)
-                .font(.system(size: 10, weight: .bold))
+                .font(.ui(size: 10, weight: .bold))
                 .foregroundStyle(Color(hexString: info.colorHex))
             Text(info.name)
-                .font(.system(size: 12, weight: .medium))
+                .font(.ui(size: 12, weight: .medium))
                 .foregroundStyle(Theme.textSecondary)
                 .lineLimit(1)
         }
@@ -90,7 +90,7 @@ struct SourceAvatar: View {
                     .frame(width: badge, height: badge)
                     .overlay(
                         Image(systemName: info.symbol)
-                            .font(.system(size: badge * 0.5, weight: .bold))
+                            .font(.ui(size: badge * 0.5, weight: .bold))
                             .foregroundStyle(.white)
                     )
                     .overlay(Circle().stroke(Theme.page, lineWidth: 1.5))
@@ -109,7 +109,7 @@ struct ReplyQuote: View {
                 .fill(outbound ? Color.white.opacity(0.7) : Theme.textTertiary.opacity(0.5))
                 .frame(width: 2)
             Text(text)
-                .font(.system(size: 14.5))
+                .font(.ui(size: 14.5))
                 .foregroundStyle(outbound ? Color.white.opacity(0.85) : Theme.textSecondary)
                 .lineLimit(2)
         }

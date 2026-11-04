@@ -54,13 +54,22 @@ struct OmniboxApp: App {
             CommandGroup(after: .sidebar) {
                 Divider()
                 Button("Assistant") { model.mode = .assistant }
-                    .keyboardShortcut("0", modifiers: .command)
-                Button("All") { model.filter = .all }
                     .keyboardShortcut("1", modifiers: .command)
-                Button("Unread") { model.filter = .unread }
+                Button("Inbox") { model.filter = .all }
                     .keyboardShortcut("2", modifiers: .command)
-                Button("Archived") { model.filter = .archived }
+                Button("Unread") { model.filter = .unread }
                     .keyboardShortcut("3", modifiers: .command)
+                Button("Archived") { model.filter = .archived }
+                    .keyboardShortcut("4", modifiers: .command)
+                Divider()
+                Button("Zoom In") { Zoom.shared.zoomIn() }
+                    .keyboardShortcut("=", modifiers: .command)
+                Button("Zoom In") { Zoom.shared.zoomIn() }
+                    .keyboardShortcut("+", modifiers: .command)
+                Button("Zoom Out") { Zoom.shared.zoomOut() }
+                    .keyboardShortcut("-", modifiers: .command)
+                Button("Actual Size") { Zoom.shared.reset() }
+                    .keyboardShortcut("0", modifiers: .command)
             }
         }
     }
@@ -75,17 +84,17 @@ struct RootView: View {
             if model.mode == .assistant {
                 NavigationSplitView {
                     SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+                        .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
                 } detail: {
                     AssistantView(model: model, assistant: model.assistant)
                 }
             } else {
                 NavigationSplitView {
                     SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+                        .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
                 } content: {
                     ConversationListView(model: model)
-                        .navigationSplitViewColumnWidth(min: 340, ideal: 400, max: 540)
+                        .navigationSplitViewColumnWidth(min: 340 * Zoom.shared.factor, ideal: 400 * Zoom.shared.factor, max: 540 * Zoom.shared.factor)
                 } detail: {
                     ThreadView(model: model)
                 }

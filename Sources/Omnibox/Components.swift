@@ -1,12 +1,39 @@
 import SwiftUI
+import Observation
+
+@Observable
+final class Zoom: @unchecked Sendable {
+    static let shared = Zoom()
+    static let steps: [CGFloat] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.7]
+
+    var factor: CGFloat {
+        didSet { UserDefaults.standard.set(Double(factor), forKey: "uiZoom") }
+    }
+
+    private init() {
+        let saved = UserDefaults.standard.double(forKey: "uiZoom")
+        factor = saved > 0 ? CGFloat(saved) : 1.0
+    }
+
+    func zoomIn() { factor = Self.steps.first { $0 > factor + 0.001 } ?? factor }
+    func zoomOut() { factor = Self.steps.last { $0 < factor - 0.001 } ?? factor }
+    func reset() { factor = 1.0 }
+}
+
+extension Font {
+    static func ui(size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> Font {
+        .system(size: size * Zoom.shared.factor, weight: weight, design: design)
+    }
+}
+
 
 enum Space {
-    static let xs: CGFloat = 4
-    static let sm: CGFloat = 10
-    static let md: CGFloat = 14
-    static let lg: CGFloat = 18
-    static let xl: CGFloat = 28
-    static let xxl: CGFloat = 36
+    static var xs: CGFloat { 4 * Zoom.shared.factor }
+    static var sm: CGFloat { 10 * Zoom.shared.factor }
+    static var md: CGFloat { 14 * Zoom.shared.factor }
+    static var lg: CGFloat { 18 * Zoom.shared.factor }
+    static var xl: CGFloat { 28 * Zoom.shared.factor }
+    static var xxl: CGFloat { 36 * Zoom.shared.factor }
 }
 
 struct ShadButtonStyle: ButtonStyle {
@@ -29,7 +56,7 @@ struct ShadButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.system(size: 15, weight: .medium))
+                .font(.ui(size: 15, weight: .medium))
                 .lineLimit(1)
                 .foregroundStyle(foreground)
                 .padding(.horizontal, horizontal)
@@ -45,7 +72,9 @@ struct ShadButtonStyle: ButtonStyle {
                 .onHover { hovering = $0 }
         }
 
-        private var height: CGFloat {
+        private var height: CGFloat { baseHeight * Zoom.shared.factor }
+
+        private var baseHeight: CGFloat {
             switch size {
             case .sm, .icon: return 37
             case .md: return 41.5
@@ -55,13 +84,15 @@ struct ShadButtonStyle: ButtonStyle {
 
         private var width: CGFloat? {
             switch size {
-            case .icon: return 37
-            case .iconSm: return 32
+            case .icon: return Zoom.shared.factor * 37
+            case .iconSm: return Zoom.shared.factor * 32
             default: return nil
             }
         }
 
-        private var horizontal: CGFloat {
+        private var horizontal: CGFloat { baseHorizontal * Zoom.shared.factor }
+
+        private var baseHorizontal: CGFloat {
             switch size {
             case .sm: return 14
             case .md: return 18.5
@@ -119,7 +150,7 @@ struct ShadBadge: View {
         HStack(spacing: 5) {
             if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
             Text(text)
-                .font(.system(size: 13, weight: .medium))
+                .font(.ui(size: 13, weight: .medium))
                 .lineLimit(1)
         }
         .foregroundStyle(variant == .primary ? Theme.primaryForeground : Theme.textPrimary)
@@ -141,7 +172,7 @@ struct ShadInputStyle: ViewModifier {
     func body(content: Content) -> some View {
         content
             .textFieldStyle(.plain)
-            .font(.system(size: 15))
+            .font(.ui(size: 15))
             .padding(.horizontal, Space.md)
             .frame(minHeight: 41.5)
             .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))

@@ -33,7 +33,7 @@ struct KeyImportView: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Unlock earlier messages")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.ui(size: 17, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                 Text("Omnibox is a new device on \(account.address), so it has none of your "
                      + "existing room keys.")
@@ -104,7 +104,7 @@ struct KeyImportView: View {
             Text("This is the recovery code the service gave you when you signed up "
                  + "(Beeper calls it a recovery code; Element a Security Key). "
                  + "It unlocks the key backup your other devices keep on the server.")
-                .font(.system(size: 12.5))
+                .font(.ui(size: 12.5))
                 .foregroundStyle(Theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -120,7 +120,7 @@ struct KeyImportView: View {
                 .foregroundStyle(Theme.textSecondary)
             TextField("EsTc 9QNu …", text: $recoveryCode)
                 .textFieldStyle(.plain)
-                .font(.system(size: 15, design: .monospaced))
+                .font(.ui(size: 15, design: .monospaced))
                 .foregroundStyle(Theme.textPrimary)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 7)
@@ -143,7 +143,7 @@ struct KeyImportView: View {
                         .foregroundStyle(Theme.textSecondary)
                     Text("Settings → Encryption → Export room keys. You will be asked to set a "
                          + "passphrase; enter the same one below.")
-                        .font(.system(size: 12.5))
+                        .font(.ui(size: 12.5))
                         .foregroundStyle(Theme.textTertiary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -211,10 +211,10 @@ struct KeyImportView: View {
     private func banner(_ text: String, symbol: String, color: String) -> some View {
         HStack(alignment: .top, spacing: 7) {
             Image(systemName: symbol)
-                .font(.system(size: 12.5))
+                .font(.ui(size: 12.5))
                 .foregroundStyle(Color(hexString: color))
             Text(text)
-                .font(.system(size: 12.5))
+                .font(.ui(size: 12.5))
                 .foregroundStyle(Theme.textSecondary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
