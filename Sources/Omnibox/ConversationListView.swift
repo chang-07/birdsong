@@ -9,11 +9,11 @@ struct ConversationListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(heading)
-                .font(.system(size: 20, weight: .bold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
                 .lineLimit(1)
                 .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .padding(.top, 10)
             searchField
 
             if model.isSearching {

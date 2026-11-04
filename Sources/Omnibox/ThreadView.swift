@@ -11,7 +11,6 @@ struct ThreadView: View {
             if let conversation = model.selectedConversation {
                 VStack(spacing: 0) {
                     header(conversation)
-                    Divider().overlay(Theme.divider)
                     transcript(conversation)
                     composer
                 }
@@ -56,24 +55,22 @@ struct ThreadView: View {
 
     private func header(_ conversation: Conversation) -> some View {
         let info = source(conversation)
-        return HStack(spacing: 10) {
-            AvatarView(name: info.title, handle: conversation.externalID, size: 28)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(info.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.omniMeta)
-                    .foregroundStyle(Theme.textSecondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        return Color.clear.frame(height: 0)
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                HStack(spacing: 8) {
+                    AvatarView(name: info.title, handle: conversation.externalID, size: 20)
+                    Text(info.title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.system(size: 12))
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                }
+                .padding(.leading, 4)
+            }
             ToolbarItemGroup {
                 Button {
                     model.toggleRead()

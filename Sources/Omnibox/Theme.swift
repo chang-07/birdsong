@@ -11,30 +11,29 @@ enum Theme {
 
     // MARK: - Surfaces
 
-    static let page = dynamic(hex(0xFFFFFF), hex(0x191919))
-    static let sidebar = dynamic(hex(0xF7F6F3), hex(0x202020))
-    static let list = dynamic(hex(0xFCFCFB), hex(0x1C1C1C))
-    static let field = dynamic(hex(0xFFFFFF), hex(0x252525))
+    static let page = dynamic(hex(0xFCFCFD), hex(0x101113))
+    static let sidebar = dynamic(hex(0xF4F5F7), hex(0x0B0C0E))
+    static let list = dynamic(hex(0xFAFAFB), hex(0x0E0F11))
+    static let field = dynamic(hex(0xFFFFFF), hex(0x16171A))
+    static let raised = dynamic(hex(0xFFFFFF), hex(0x18191C))
 
     // MARK: - Text
 
-    static let textPrimary = dynamic(hex(0x37352F), white(0.81))
-    static let textSecondary = dynamic(hex(0x787774), white(0.55))
-    static let textTertiary = dynamic(hex(0x9B9A97), white(0.40))
+    static let textPrimary = dynamic(hex(0x1B1C1F), hex(0xEDEEF0))
+    static let textSecondary = dynamic(hex(0x5F636B), hex(0x9A9EA6))
+    static let textTertiary = dynamic(hex(0x8A8E96), hex(0x6B6F77))
 
     // MARK: - Lines and fills
 
-    static let divider = dynamic(warm(0.09), white(0.094))
-    static let hover = dynamic(warm(0.045), white(0.055))
-    static let selected = dynamic(warm(0.08), white(0.09))
-    static let bubbleIncoming = dynamic(hex(0xF1F0EE), hex(0x2C2C2C))
+    static let divider = dynamic(hex(0xE6E7EA), hex(0x222327))
+    static let hover = dynamic(rgba(0x1B1C1F, 0.04), white(0.04))
+    static let selected = dynamic(rgba(0x1B1C1F, 0.07), white(0.075))
+    static let bubbleIncoming = dynamic(hex(0xF1F2F4), hex(0x1C1D21))
 
-    static let accent = dynamic(hex(0x2383E2), hex(0x2E8FE8))
+    static let accent = dynamic(hex(0x5E6AD2), hex(0x7B85E0))
 
-    /// Outbound bubbles and the send button carry a gradient rather than a
-    /// flat fill — the single biggest lever against the app reading as grey.
     static let accentGradient = LinearGradient(
-        colors: [Color(hexString: "#2383E2"), Color(hexString: "#2383E2")],
+        colors: [Color(hexString: "#5E6AD2"), Color(hexString: "#5E6AD2")],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
 
@@ -59,8 +58,8 @@ enum Theme {
     // MARK: - Metrics
 
     /// Notion keeps its radii small; anything rounder stops reading as a document.
-    static let radius: CGFloat = 5
-    static let rowRadius: CGFloat = 4
+    static let radius: CGFloat = 6
+    static let rowRadius: CGFloat = 5
     static let rowHeight: CGFloat = 28
 
     // MARK: - Building blocks
@@ -80,10 +79,8 @@ enum Theme {
         )
     }
 
-    /// Notion's dividers are the text colour at low alpha, which is what keeps
-    /// them warm instead of grey.
-    private static func warm(_ alpha: Double) -> NSColor {
-        NSColor(srgbRed: 55 / 255, green: 53 / 255, blue: 47 / 255, alpha: alpha)
+    private static func rgba(_ value: UInt32, _ alpha: Double) -> NSColor {
+        hex(value).withAlphaComponent(alpha)
     }
 
     private static func white(_ alpha: Double) -> NSColor {
@@ -94,12 +91,12 @@ enum Theme {
 extension Font {
     /// Notion runs a touch larger than the macOS default; SF at these sizes
     /// keeps the platform feel while matching Notion's rhythm.
-    static let omniBody = Font.system(size: 13.5)
-    static let omniTitle = Font.system(size: 13.5, weight: .medium)
-    static let omniHeading = Font.system(size: 15, weight: .semibold)
-    static let omniMeta = Font.system(size: 11.5)
+    static let omniBody = Font.system(size: 13)
+    static let omniTitle = Font.system(size: 13, weight: .medium)
+    static let omniHeading = Font.system(size: 13, weight: .semibold)
+    static let omniMeta = Font.system(size: 12)
     static let omniLabel = Font.system(size: 11.5, weight: .medium)
-    static let omniSidebar = Font.system(size: 13, weight: .medium)
+    static let omniSidebar = Font.system(size: 13)
 }
 
 extension Color {
