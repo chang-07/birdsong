@@ -23,15 +23,81 @@ final class AppModel {
     private(set) var events: [CalendarEvent] = []
     private(set) var calendarAccess: CalendarAccess = CalendarReader.access
 
+    let calendarLinks = CalendarLinks(directory: FileManager.default
+        .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Omnibox"))
+    private(set) var linkedCalendars: [CalendarLink] = []
+    private(set) var calendarErrors: [String] = []
+    private(set) var linkingCalendar = false
+    private var calendarLoad: Task<Void, Never>?
+
+    var hasAnyCalendar: Bool { calendarAccess == .granted || !linkedCalendars.isEmpty }
+
     func loadCalendar() {
-        let end = Calendar.current.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
+        let start = weekStart
+        let end = Calendar.current.date(byAdding: .day, value: 7, to: start) ?? start
         if ProcessInfo.processInfo.environment["OMNIBOX_SNAPSHOT_DIR"] != nil {
             calendarAccess = .granted
             events = Self.sampleEvents(weekStart: weekStart)
             return
         }
         calendarAccess = CalendarReader.access
-        events = calendarReader.events(from: weekStart, to: end)
+        let local = calendarReader.events(from: start, to: end)
+        events = local
+        calendarLoad?.cancel()
+        calendarLoad = Task {
+            linkedCalendars = await calendarLinks.all()
+            guard !linkedCalendars.isEmpty else { calendarErrors = []; return }
+            let (remote, errors) = await calendarLinks.events(from: start, to: end)
+            guard !Task.isCancelled, start == weekStart else { return }
+            var seen = Set(local.map { "\($0.title.lowercased())|\(Int($0.start.timeIntervalSince1970 / 60))" })
+            let fresh = remote.filter { seen.insert("\($0.title.lowercased())|\(Int($0.start.timeIntervalSince1970 / 60))").inserted }
+            events = (local + fresh).sorted { $0.start < $1.start }
+            calendarErrors = errors
+        }
+    }
+
+    var googleMailAccounts: [AccountConfig] {
+        configuration.accounts.filter { $0.kind == .imap && ($0.oauthProvider == nil || $0.oauthProvider == "google") && $0.authMethod == .oauth }
+    }
+
+    var microsoftMailAccounts: [AccountConfig] {
+        configuration.accounts.filter { $0.oauthProvider?.lowercased() == "microsoft" }
+    }
+
+    func linkCalendar(_ provider: CalendarLink.Provider, hint: AccountConfig?) {
+        guard !linkingCalendar else { return }
+        let clientID: String?
+        let secret: String?
+        switch provider {
+        case .google:
+            clientID = GoogleAppCredentials.clientID ?? hint?.oauthClientID ?? googleMailAccounts.first?.oauthClientID
+            secret = GoogleAppCredentials.clientSecret
+                ?? (hint ?? googleMailAccounts.first).flatMap { Keychain.get(Keychain.key(accountID: $0.id, purpose: .oauthClientSecret)) }
+        case .microsoft:
+            clientID = hint?.oauthClientID ?? CalendarLinks.microsoftPublicClient
+            secret = nil
+        }
+        guard let clientID else {
+            errorMessage = "Set up Google sign-in in Accounts first, then link Google Calendar."
+            return
+        }
+        linkingCalendar = true
+        Task {
+            do {
+                _ = try await calendarLinks.link(provider, clientID: clientID, clientSecret: secret, loginHint: hint?.address)
+                loadCalendar()
+            } catch {
+                errorMessage = "Could not link the calendar: \(error.localizedDescription)"
+            }
+            linkingCalendar = false
+        }
+    }
+
+    func unlinkCalendar(_ link: CalendarLink) {
+        Task {
+            try? await calendarLinks.unlink(link.id)
+            loadCalendar()
+        }
     }
 
     var suggestingFor: String?
@@ -88,6 +154,24 @@ final class AppModel {
     var accountFilter: String? {
         didSet { mode = .inbox; reload() }
     }
+    enum Tab { case inbox, chats, mail }
+    var tab: Tab = .inbox {
+        didSet {
+            switch tab {
+            case .inbox: sourceFilter = nil
+            case .chats: sourceFilter = "Chats"
+            case .mail: sourceFilter = "Mail"
+            }
+        }
+    }
+    private(set) var inboxCount = 0
+
+    static func needsYou(_ item: FeedItem) -> Bool {
+        guard !item.lastOutbound, !item.conversation.archived, !item.conversation.muted else { return false }
+        if item.conversation.kind == .email { return item.conversation.unreadCount > 0 }
+        return item.conversation.lastActivity > Date().addingTimeInterval(-14 * 86400)
+    }
+
     var sourceFilter: String? {
         didSet { mode = .inbox; reload() }
     }
@@ -170,9 +254,19 @@ final class AppModel {
             let feed = try engine.store.feed(
                 FeedQuery(filter: filter, accountID: accountFilter, limit: 300)
             )
-            items = sourceFilter.map { name in
+            var shown = sourceFilter.map { name in
                 feed.filter { name == "Chats" ? $0.conversation.kind != .email : SourceInfo.network(of: $0) == name }
             } ?? feed
+            if tab == .inbox && filter == .all && sourceFilter == nil && accountFilter == nil {
+                shown = feed.filter(Self.needsYou)
+                if let sel = selectedConversationID, !shown.contains(where: { $0.id == sel }),
+                   let kept = feed.first(where: { $0.id == sel }) {
+                    shown.append(kept)
+                    shown.sort { $0.conversation.lastActivity > $1.conversation.lastActivity }
+                }
+            }
+            items = shown
+            inboxCount = feed.filter(Self.needsYou).count
             let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
             sources = SourceSummary.build(from: everything)
             counts = try engine.store.counts()

@@ -13,11 +13,11 @@ struct SidebarView: View {
                 assistant.reset()
                 model.mode = .assistant
             }
-            item("Inbox", icon: "line.3.horizontal", trailing: model.counts.unread > 0 ? "\(model.counts.unread)" : nil,
+            item("Inbox", icon: "line.3.horizontal", trailing: model.inboxCount > 0 ? "\(model.inboxCount)" : nil,
                  selected: model.mode == .inbox) {
-                model.sourceFilter = nil
                 model.accountFilter = nil
                 model.filter = .all
+                model.tab = .inbox
             }
             item("Drafts to approve", icon: "checkmark", pill: model.pendingOutboxCount, selected: false) {
                 model.loadOutbox(); model.showingOutbox = true

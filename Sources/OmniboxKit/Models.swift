@@ -133,6 +133,7 @@ public struct FeedItem: Identifiable, Hashable, Sendable {
     public let accountColorHex: String
     public let preview: String
     public let previewSender: String
+    public var lastOutbound: Bool = false
 
     public var id: String { conversation.id }
 }

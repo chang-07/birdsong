@@ -14,8 +14,8 @@ struct ConversationListView: View {
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
                 Spacer()
-                if model.counts.unread > 0 {
-                    Text("\(model.counts.unread) unread")
+                if model.tab == .inbox, model.inboxCount > 0 {
+                    Text("\(model.inboxCount) waiting on you")
                         .font(.ui(size: 12.5))
                         .foregroundStyle(Theme.textTertiary)
                 }
@@ -35,17 +35,14 @@ struct ConversationListView: View {
 
     private var filterPills: some View {
         HStack(spacing: 6) {
-            pill("All", on: model.filter == .all && model.sourceFilter == nil && model.accountFilter == nil) {
-                model.sourceFilter = nil; model.accountFilter = nil; model.filter = .all
+            pill("Inbox", on: model.filter == .all && model.tab == .inbox && model.accountFilter == nil) {
+                model.accountFilter = nil; model.filter = .all; model.tab = .inbox
             }
-            pill("Chats", on: model.sourceFilter == "Chats") {
-                model.accountFilter = nil; model.filter = .all; model.sourceFilter = "Chats"
+            pill("Chats", on: model.filter == .all && model.tab == .chats) {
+                model.accountFilter = nil; model.filter = .all; model.tab = .chats
             }
-            pill("Mail", on: model.sourceFilter == "Mail") {
-                model.accountFilter = nil; model.filter = .all; model.sourceFilter = "Mail"
-            }
-            pill("Unread", on: model.filter == .unread) {
-                model.sourceFilter = nil; model.accountFilter = nil; model.filter = .unread
+            pill("Mail", on: model.filter == .all && model.tab == .mail) {
+                model.accountFilter = nil; model.filter = .all; model.tab = .mail
             }
             Spacer(minLength: 0)
         }
@@ -68,14 +65,14 @@ struct ConversationListView: View {
     }
 
     private var heading: String {
-        if let source = model.sourceFilter { return source }
         if let id = model.accountFilter, let account = model.statuses.first(where: { $0.account.id == id })?.account {
             return account.label
         }
-        switch model.filter {
-        case .unread: return "Unread"
-        case .archived: return "Archive"
-        default: return "Inbox"
+        if model.filter == .archived { return "Archive" }
+        switch model.tab {
+        case .inbox: return "Inbox"
+        case .chats: return "Chats"
+        case .mail: return "Mail"
         }
     }
 
@@ -122,8 +119,8 @@ struct ConversationListView: View {
     private var conversations: some View {
         if model.items.isEmpty {
             emptyState(
-                title: model.filter == .archived ? "Nothing archived" : "Inbox zero",
-                subtitle: "New messages from every account land here."
+                title: model.filter == .archived ? "Nothing archived" : (model.tab == .inbox ? "Nobody is waiting on you" : "Nothing here yet"),
+                subtitle: model.tab == .inbox ? "Conversations leave the inbox once you reply. Chats and Mail keep everything." : "New messages from every account land here."
             )
         } else {
             OmniScroll {

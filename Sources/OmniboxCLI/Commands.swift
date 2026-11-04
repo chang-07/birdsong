@@ -203,22 +203,30 @@ struct Commands {
 
     func events(days: Int) async throws -> String {
         let reader = CalendarReader()
-        if CalendarReader.access == .notDetermined { _ = await reader.requestAccess() }
-        guard CalendarReader.access == .granted else {
-            throw CLIError("calendar access is off; open Omnibox and press Connect Calendar, or allow it in System Settings › Privacy & Security › Calendars")
+        let links = CalendarLinks(directory: Paths.support)
+        let linked = await links.all()
+        if CalendarReader.access == .notDetermined && linked.isEmpty { _ = await reader.requestAccess() }
+        guard CalendarReader.access == .granted || !linked.isEmpty else {
+            throw CLIError("no calendar is connected; open Omnibox › Calendar and link Google, Outlook or the Calendar app")
         }
         let start = Calendar.current.startOfDay(for: Date())
         let end = Calendar.current.date(byAdding: .day, value: max(days, 1), to: start) ?? start
-        let events = reader.events(from: start, to: end)
-        guard !events.isEmpty else { return "No events in the next \(days) days." }
+        var events = reader.events(from: start, to: end)
+        let (remote, errors) = await links.events(from: start, to: end)
+        var seen = Set(events.map { "\($0.title.lowercased())|\(Int($0.start.timeIntervalSince1970 / 60))" })
+        events += remote.filter { seen.insert("\($0.title.lowercased())|\(Int($0.start.timeIntervalSince1970 / 60))").inserted }
+        events.sort { $0.start < $1.start }
         let day = DateFormatter(); day.dateFormat = "EEE MMM d"
         let time = DateFormatter(); time.dateFormat = "h:mm a"
-        return events.map { e in
+        var lines = events.map { e in
             let when = e.allDay ? "\(day.string(from: e.start)) all day" : "\(day.string(from: e.start)) \(time.string(from: e.start))–\(time.string(from: e.end))"
             var line = "\(when)  \(e.title)  [\(e.calendar)]"
             if let loc = e.location, !loc.isEmpty { line += "  @ \(loc)" }
             return line
-        }.joined(separator: "\n")
+        }
+        if lines.isEmpty { lines = ["No events in the next \(days) days."] }
+        lines += errors.map { "(could not read \($0))" }
+        return lines.joined(separator: "\n")
     }
 
     func mailAccounts(matching filter: String?) throws -> [AccountConfig] {

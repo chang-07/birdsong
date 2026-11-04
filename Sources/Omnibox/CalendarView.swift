@@ -14,11 +14,7 @@ struct CalendarView: View {
 
     var body: some View {
         Group {
-            switch model.calendarAccess {
-            case .granted: content
-            case .notDetermined: connect
-            case .denied: denied
-            }
+            if model.hasAnyCalendar { content } else { connect }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.page)
@@ -28,35 +24,57 @@ struct CalendarView: View {
     // MARK: - Access
 
     private var connect: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             Image(systemName: "calendar").font(.ui(size: 30, weight: .light)).foregroundStyle(Theme.textTertiary)
-            Text("Show your calendar next to your messages")
-                .font(.ui(size: 20, weight: .medium)).foregroundStyle(Theme.textPrimary)
-            Text("Omnibox reads the calendars already in the Calendar app, including Google and iCloud. It never changes events.")
+            Text("Link a calendar")
+                .font(.ui(size: 22, weight: .medium)).foregroundStyle(Theme.textPrimary)
+            Text("See your week next to your messages, and let the assistant check when you are free. Read-only: Omnibox never changes events.")
                 .font(.ui(size: 14)).foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center).frame(maxWidth: 420)
-            Button { model.requestCalendarAccess() } label: {
-                Text("Connect Calendar").font(.ui(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.primaryForeground)
-                    .padding(.horizontal, 18 * z).padding(.vertical, 9 * z)
-                    .background(Capsule().fill(Theme.primary))
+                .multilineTextAlignment(.center).frame(maxWidth: 440)
+            VStack(spacing: 8) {
+                linkButtons
             }
-            .buttonStyle(.plain)
+            .frame(maxWidth: 320)
+            if model.linkingCalendar {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Finish signing in in your browser…").font(.ui(size: 13)).foregroundStyle(Theme.textTertiary)
+                }
+            }
         }
     }
 
-    private var denied: some View {
-        VStack(spacing: 12) {
-            Text("Calendar access is off").font(.ui(size: 20, weight: .medium)).foregroundStyle(Theme.textPrimary)
-            Text("Turn on Omnibox in System Settings › Privacy & Security › Calendars, then come back.")
-                .font(.ui(size: 14)).foregroundStyle(Theme.textSecondary)
-                .multilineTextAlignment(.center).frame(maxWidth: 420)
-            Button("Open System Settings") {
-                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
+    @ViewBuilder
+    private var linkButtons: some View {
+        ForEach(model.googleMailAccounts, id: \.id) { acct in
+            ConnectRow(title: "Google Calendar", detail: acct.address, symbol: "g.circle") {
+                model.linkCalendar(.google, hint: acct)
+            }
+        }
+        if model.googleMailAccounts.isEmpty {
+            ConnectRow(title: "Google Calendar", detail: "Sign in with Google", symbol: "g.circle") {
+                model.linkCalendar(.google, hint: nil)
+            }
+        }
+        ForEach(model.microsoftMailAccounts, id: \.id) { acct in
+            ConnectRow(title: "Outlook", detail: acct.address, symbol: "envelope.circle") {
+                model.linkCalendar(.microsoft, hint: acct)
+            }
+        }
+        ConnectRow(title: "Outlook", detail: model.microsoftMailAccounts.isEmpty ? "Sign in with Microsoft" : "Another Microsoft account",
+                   symbol: "envelope.circle") {
+            model.linkCalendar(.microsoft, hint: nil)
+        }
+        if model.calendarAccess != .granted {
+            ConnectRow(title: "Calendar app", detail: model.calendarAccess == .denied ? "Turn on in System Settings" : "iCloud and anything already in Calendar",
+                       symbol: "calendar.circle") {
+                if model.calendarAccess == .denied,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") {
                     NSWorkspace.shared.open(url)
+                } else {
+                    model.requestCalendarAccess()
                 }
             }
-            .buttonStyle(PillStyle(filled: true))
         }
     }
 
@@ -93,6 +111,36 @@ struct CalendarView: View {
             Text(monthTitle).font(.ui(size: 20, weight: .semibold)).foregroundStyle(Theme.textPrimary)
             Text(rangeTitle).font(.ui(size: 14)).foregroundStyle(Theme.textTertiary)
             Spacer()
+            if model.linkingCalendar { ProgressView().controlSize(.small) }
+            if !model.calendarErrors.isEmpty {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.ui(size: 13))
+                    .foregroundStyle(Theme.destructive)
+                    .help(model.calendarErrors.joined(separator: "\n"))
+            }
+            Menu {
+                ForEach(model.linkedCalendars) { link in
+                    Menu(link.label) {
+                        Button("Unlink", role: .destructive) { model.unlinkCalendar(link) }
+                    }
+                }
+                if model.calendarAccess == .granted { Text("Calendar app: on") }
+                Divider()
+                ForEach(model.googleMailAccounts, id: \.id) { acct in
+                    Button("Link Google Calendar · \(acct.address)") { model.linkCalendar(.google, hint: acct) }
+                }
+                ForEach(model.microsoftMailAccounts, id: \.id) { acct in
+                    Button("Link Outlook · \(acct.address)") { model.linkCalendar(.microsoft, hint: acct) }
+                }
+                Button("Link another Outlook account") { model.linkCalendar(.microsoft, hint: nil) }
+                if model.calendarAccess != .granted {
+                    Button("Use Calendar app calendars") { model.requestCalendarAccess() }
+                }
+            } label: {
+                Text("Calendars").font(.ui(size: 13.5))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
             Button("Ask about my week") {
                 model.ask("Look at my calendar this week and my messages. Anything I should prepare for or reply to before these events?")
             }
@@ -325,5 +373,33 @@ private struct AgendaRow: View {
             : (Calendar.current.isDateInTomorrow(event.start) ? "Tomorrow" : CalendarView.weekday.string(from: event.start))
         let time = event.allDay ? "all day" : event.start.clockLabel
         return [day, time, event.location].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+private struct ConnectRow: View {
+    let title: String
+    let detail: String
+    let symbol: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol).font(.ui(size: 18)).foregroundStyle(Theme.textSecondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).font(.ui(size: 14.5, weight: .medium)).foregroundStyle(Theme.textPrimary)
+                    Text(detail).font(.ui(size: 12.5)).foregroundStyle(Theme.textTertiary).lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "arrow.right").font(.ui(size: 12)).foregroundStyle(Theme.textTertiary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hovering ? Theme.hover : Theme.raised))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.inputBorder))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }

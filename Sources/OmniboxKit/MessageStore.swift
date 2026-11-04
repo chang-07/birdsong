@@ -254,7 +254,7 @@ public final class MessageStore: @unchecked Sendable {
             """
             SELECT c.*, a.label AS account_label, a.color AS account_color,
                    COALESCE(unread.n, 0) AS unread_count,
-                   last.body AS preview, last.sender_name AS preview_sender
+                   last.body AS preview, last.sender_name AS preview_sender, COALESCE(last.outbound, 0) AS last_outbound
             FROM conversations c
             JOIN accounts a ON a.id = c.account_id
             LEFT JOIN (
@@ -280,7 +280,8 @@ public final class MessageStore: @unchecked Sendable {
                 accountLabel: row.string("account_label"),
                 accountColorHex: row.string("account_color"),
                 preview: Self.oneLine(row.string("preview")),
-                previewSender: row.string("preview_sender")
+                previewSender: row.string("preview_sender"),
+                lastOutbound: row.bool("last_outbound")
             )
         }
     }
