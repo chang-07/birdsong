@@ -7,23 +7,33 @@ struct SidebarView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 1) {
+                brand
                 assistantRow
-                    .padding(.top, 6)
-                SectionLabel("Inbox")
-                filterRow(.all, title: "All", icon: "tray", badge: model.counts.total)
-                filterRow(.unread, title: "Unread", icon: "circle.righthalf.filled", badge: model.counts.unread)
-                filterRow(.archived, title: "Archived", icon: "archivebox", badge: 0)
+                navRow(title: "Inbox", icon: "tray", badge: model.counts.unread,
+                       selected: model.mode == .inbox && model.filter == .all && model.sourceFilter == nil && model.accountFilter == nil) {
+                    show(.all)
+                }
+                navRow(title: "Unread", icon: "circle.inset.filled", badge: 0,
+                       selected: model.mode == .inbox && model.filter == .unread && model.sourceFilter == nil && model.accountFilter == nil) {
+                    show(.unread)
+                }
+                navRow(title: "Waiting for approval", icon: "checkmark.seal", badge: model.pendingOutboxCount,
+                       badgeColor: Color(hexString: "#C4554D"), selected: false) {
+                    model.loadOutbox(); model.showingOutbox = true
+                }
+                navRow(title: "Archive", icon: "archivebox", badge: 0,
+                       selected: model.mode == .inbox && model.filter == .archived) {
+                    show(.archived)
+                }
 
-                SectionLabel("Accounts")
-                accountRow(id: nil, label: "All accounts", colorHex: nil, state: nil)
-                ForEach(model.statuses) { status in
-                    accountRow(
-                        id: status.account.id,
-                        label: status.account.label,
-                        colorHex: status.account.colorHex,
-                        state: status.state,
-                        detail: status.detail
-                    )
+                SectionLabel("Sources")
+                ForEach(model.sources) { source in
+                    sourceRow(source)
+                    if source.name == "Mail" {
+                        ForEach(model.statuses.filter { $0.account.kind == .email }) { status in
+                            mailAccountRow(status)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 8)
@@ -32,7 +42,7 @@ struct SidebarView: View {
         .scrollContentBackground(.hidden)
         .background {
             VisualEffectBackground(material: .sidebar)
-                .overlay(Theme.sidebar.opacity(0.55))
+                .overlay(Theme.sidebar.opacity(0.85))
                 .ignoresSafeArea()
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -40,96 +50,98 @@ struct SidebarView: View {
         }
     }
 
+    private func show(_ filter: FeedFilter) {
+        model.sourceFilter = nil
+        model.accountFilter = nil
+        model.filter = filter
+    }
+
+    private var brand: some View {
+        HStack(spacing: 8) {
+            Text("O")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Theme.page)
+                .frame(width: 20, height: 20)
+                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Theme.textPrimary))
+            Text("Omnibox")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+    }
+
     private var assistantRow: some View {
-        let selected = model.mode == .assistant
-        return NotionRow(selected: selected) {
+        navRow(title: "Assistant", icon: "sparkles", badge: 0, selected: model.mode == .assistant) {
             model.mode = .assistant
-        } content: {
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(selected ? Theme.accent : Theme.textTertiary)
-                    .frame(width: 15)
-                Text("Assistant")
-                    .font(.omniSidebar)
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-                Spacer(minLength: 4)
-                if model.pendingOutboxCount > 0 {
-                    Text("\(model.pendingOutboxCount)")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color(hexString: "#E16259")))
-                        .help("Drafts waiting for approval")
-                }
-            }
         }
     }
 
-    private func filterRow(_ filter: FeedFilter, title: String, icon: String, badge: Int) -> some View {
-        let selected = model.mode == .inbox && model.filter == filter
-        return NotionRow(selected: selected) {
-            model.filter = filter
-            model.mode = .inbox
-        } content: {
+    private func navRow(title: String, icon: String, badge: Int, badgeColor: Color? = nil,
+                        selected: Bool, action: @escaping () -> Void) -> some View {
+        NotionRow(selected: selected, action: action) {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 12))
-                    .foregroundStyle(selected ? Theme.accent : Theme.textTertiary)
-                    .frame(width: 15)
+                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .frame(width: 16)
                 Text(title)
                     .font(.omniSidebar)
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
                 Spacer(minLength: 4)
                 if badge > 0 {
                     Text("\(badge)")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 12))
                         .monospacedDigit()
-                        .foregroundStyle(selected ? Color.white : Theme.textSecondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(selected ? Theme.accent : Theme.hover))
+                        .foregroundStyle(badgeColor ?? Theme.textSecondary)
                 }
             }
         }
     }
 
-    private func accountRow(
-        id: String?, label: String, colorHex: String?, state: ConnectorState?, detail: String? = nil
-    ) -> some View {
-        let selected = model.mode == .inbox && model.accountFilter == id
+    private func sourceRow(_ source: SourceSummary) -> some View {
+        let selected = model.mode == .inbox && model.sourceFilter == source.name && model.accountFilter == nil
         return NotionRow(selected: selected) {
-            // Clicking the active account clears the filter, so the row doubles
-            // as its own off switch.
-            model.accountFilter = (model.accountFilter == id && id != nil) ? nil : id
+            model.accountFilter = nil
+            model.sourceFilter = selected ? nil : source.name
         } content: {
             HStack(spacing: 8) {
-                Group {
-                    if let colorHex {
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(Color(hexString: colorHex))
-                            .frame(width: 9, height: 9)
-                    } else {
-                        Image(systemName: "square.grid.2x2")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                }
-                .frame(width: 15)
-
-                Text(label)
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(Color(hexString: source.colorHex))
+                    .frame(width: 8, height: 8)
+                    .frame(width: 16)
+                Text(source.detail.map { "\(source.name) · \($0)" } ?? source.name)
                     .font(.omniSidebar)
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
+                    .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-
                 Spacer(minLength: 4)
-
-                if let state {
-                    StateDot(state: state)
-                        .help(detail ?? state.rawValue)
+                if source.unread > 0 {
+                    Text("\(source.unread)")
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.textSecondary)
                 }
+            }
+        }
+    }
+
+    private func mailAccountRow(_ status: AccountStatus) -> some View {
+        let selected = model.mode == .inbox && model.accountFilter == status.account.id
+        return NotionRow(selected: selected) {
+            model.sourceFilter = nil
+            model.accountFilter = selected ? nil : status.account.id
+        } content: {
+            HStack(spacing: 8) {
+                Spacer().frame(width: 16)
+                Text(status.account.label)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                StateDot(state: status.state)
+                    .help(status.detail ?? status.state.rawValue)
             }
         }
     }

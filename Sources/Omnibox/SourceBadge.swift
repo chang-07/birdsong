@@ -38,6 +38,15 @@ struct SourceInfo: Hashable {
         return SourceInfo(name: accountLabel, colorHex: accountColor, symbol: "bubble.left.fill", title: title)
     }
 
+    static func network(of item: FeedItem) -> String {
+        item.conversation.kind == .email ? "Mail" : of(item).name
+    }
+
+    static func color(forNetwork name: String) -> String {
+        if name == "Mail" { return "#9B9A97" }
+        return networks.first { $0.name == name }?.color ?? "#9B9A97"
+    }
+
     static func of(_ item: FeedItem) -> SourceInfo {
         of(title: item.conversation.title, kind: item.conversation.kind,
            accountLabel: item.accountLabel, accountColor: item.accountColorHex)
@@ -97,14 +106,58 @@ struct ReplyQuote: View {
     var body: some View {
         HStack(spacing: 6) {
             RoundedRectangle(cornerRadius: 1)
-                .fill(outbound ? Color.white.opacity(0.7) : Theme.accent)
-                .frame(width: 2.5)
+                .fill(outbound ? Color.white.opacity(0.7) : Theme.textTertiary.opacity(0.5))
+                .frame(width: 2)
             Text(text)
-                .font(.system(size: 12))
+                .font(.system(size: 12.5))
                 .foregroundStyle(outbound ? Color.white.opacity(0.85) : Theme.textSecondary)
                 .lineLimit(2)
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 2)
+    }
+}
+
+struct SourceSummary: Identifiable, Hashable {
+    let name: String
+    let colorHex: String
+    let unread: Int
+    let detail: String?
+    var id: String { name }
+
+    static func build(from items: [FeedItem]) -> [SourceSummary] {
+        var unread: [String: Int] = [:]
+        var mailAccounts = Set<String>()
+        for item in items {
+            let name = SourceInfo.network(of: item)
+            unread[name, default: 0] += item.conversation.archived ? 0 : item.conversation.unreadCount
+            if name == "Mail" { mailAccounts.insert(item.conversation.accountID) }
+        }
+        let order = ["iMessage", "SMS", "Instagram", "Discord", "WhatsApp", "Messenger", "LinkedIn", "Telegram", "Signal", "Slack", "X"]
+        let names = unread.keys.sorted { a, b in
+            if a == "Mail" { return false }
+            if b == "Mail" { return true }
+            return (order.firstIndex(of: a) ?? 99, a) < (order.firstIndex(of: b) ?? 99, b)
+        }
+        return names.map { name in
+            SourceSummary(name: name, colorHex: SourceInfo.color(forNetwork: name), unread: unread[name] ?? 0,
+                          detail: name == "Mail" ? "\(mailAccounts.count) accounts" : nil)
+        }
+    }
+}
+
+struct MentionText {
+    static func attributed(_ text: String) -> AttributedString {
+        var out = AttributedString(text)
+        guard let regex = try? NSRegularExpression(pattern: "@[\\p{L}][\\p{L}\\p{N}._-]*(?: [\\p{Lu}][\\p{L}]+)?") else { return out }
+        let ns = text as NSString
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            guard let range = Range(match.range, in: text),
+                  let lower = AttributedString.Index(range.lowerBound, within: out),
+                  let upper = AttributedString.Index(range.upperBound, within: out) else { continue }
+            out[lower..<upper].foregroundColor = Theme.accent
+            out[lower..<upper].backgroundColor = Theme.accent.opacity(0.12)
+        }
+        return out
     }
 }

@@ -7,9 +7,14 @@ struct ConversationListView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(heading)
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(1)
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
             searchField
-            Divider().overlay(Theme.divider)
 
             if model.isSearching {
                 searchResults
@@ -20,13 +25,25 @@ struct ConversationListView: View {
         .background(Theme.list)
     }
 
+    private var heading: String {
+        if let source = model.sourceFilter { return source }
+        if let id = model.accountFilter, let account = model.statuses.first(where: { $0.account.id == id })?.account {
+            return account.label
+        }
+        switch model.filter {
+        case .unread: return "Unread"
+        case .archived: return "Archive"
+        default: return "Inbox"
+        }
+    }
+
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 11.5))
                 .foregroundStyle(Theme.textTertiary)
 
-            TextField("Search all conversations", text: $model.searchText)
+            TextField("Search everything", text: $model.searchText)
                 .textFieldStyle(.plain)
                 .font(.omniBody)
                 .foregroundStyle(Theme.textPrimary)
@@ -43,14 +60,19 @@ struct ConversationListView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                .fill(Theme.hover)
+                .fill(Theme.field)
         )
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+                .strokeBorder(Theme.divider.opacity(1.3))
+        )
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
     }
 
     @ViewBuilder
@@ -66,7 +88,7 @@ struct ConversationListView: View {
                     ForEach(model.items) { item in
                         NotionRow(
                             selected: item.id == model.selectedConversationID,
-                            padding: EdgeInsets(top: 8, leading: 9, bottom: 8, trailing: 9)
+                            padding: EdgeInsets(top: 9, leading: 8, bottom: 9, trailing: 8)
                         ) {
                             model.select(item.id)
                         } content: {
@@ -88,8 +110,8 @@ struct ConversationListView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
             }
             .scrollContentBackground(.hidden)
         }
@@ -105,7 +127,7 @@ struct ConversationListView: View {
                     ForEach(model.searchHits) { hit in
                         NotionRow(
                             selected: hit.message.conversationID == model.selectedConversationID,
-                            padding: EdgeInsets(top: 8, leading: 9, bottom: 8, trailing: 9)
+                            padding: EdgeInsets(top: 9, leading: 8, bottom: 9, trailing: 8)
                         ) {
                             model.select(hit.message.conversationID)
                         } content: {
@@ -113,8 +135,8 @@ struct ConversationListView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
             }
             .scrollContentBackground(.hidden)
         }
@@ -145,54 +167,41 @@ private struct ConversationRow: View {
     var body: some View {
         let info = SourceInfo.of(item)
         HStack(alignment: .top, spacing: 10) {
-            SourceAvatar(name: info.title, handle: item.conversation.externalID, info: info, size: 36)
+            AvatarView(name: info.title, handle: item.conversation.externalID, size: 32)
                 .padding(.top, 1)
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(info.title)
-                        .font(unread ? .omniTitle : .omniBody)
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text(item.conversation.lastActivity.inboxLabel)
-                        .font(.omniMeta)
+                        .font(.system(size: 11.5))
                         .monospacedDigit()
-                        .foregroundStyle(unread ? Theme.accent : Theme.textTertiary)
+                        .foregroundStyle(unread ? Theme.accent : Theme.textSecondary)
                 }
 
-                HStack(alignment: .top, spacing: 6) {
-                    Text(preview)
-                        .font(.omniMeta)
-                        .foregroundStyle(unread ? Theme.textPrimary.opacity(0.8) : Theme.textSecondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    if unread {
-                        Text(item.conversation.unreadCount > 99 ? "99+" : "\(item.conversation.unreadCount)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Theme.accent))
-                    }
-                }
+                Text(preview)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(unread ? Theme.textPrimary : Theme.textSecondary)
+                    .lineLimit(1)
 
                 HStack(spacing: 5) {
-                    SourceTag(info: info)
-                    if item.conversation.kind != .email, info.name != item.accountLabel, item.accountLabel != "Beeper", item.accountLabel != "iMessage" {
-                        Text(item.accountLabel)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
+                    Text(item.conversation.kind == .email ? item.accountLabel : info.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(hexString: item.conversation.kind == .email ? "#9B9A97" : info.colorHex))
                     if item.conversation.muted {
                         Image(systemName: "bell.slash")
                             .font(.system(size: 9.5))
                             .foregroundStyle(Theme.textTertiary)
                     }
+                    Spacer(minLength: 0)
+                    if unread {
+                        Circle().fill(Theme.accent).frame(width: 7, height: 7)
+                    }
                 }
-                .padding(.top, 1)
             }
         }
     }

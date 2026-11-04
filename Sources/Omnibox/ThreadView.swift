@@ -57,26 +57,22 @@ struct ThreadView: View {
     private func header(_ conversation: Conversation) -> some View {
         let info = source(conversation)
         return HStack(spacing: 10) {
-            SourceAvatar(name: info.title, handle: conversation.externalID, info: info, size: 34)
+            AvatarView(name: info.title, handle: conversation.externalID, size: 28)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(info.title)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    SourceTag(info: info)
-                    Text(subtitle(for: conversation))
-                        .font(.omniMeta)
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
-                }
+                Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.omniMeta)
+                    .foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
             }
             Spacer()
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
         .toolbar {
             ToolbarItemGroup {
                 Button {
@@ -142,7 +138,7 @@ struct ThreadView: View {
                 }
                 .padding(.horizontal, conversation.kind == .email ? 28 : 12)
                 .padding(.vertical, 8)
-                .frame(maxWidth: conversation.kind == .email ? 860 : .infinity, alignment: .leading)
+                .frame(maxWidth: conversation.kind == .email ? 860 : 820, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: conversation.kind == .email ? .center : .leading)
             }
             .scrollContentBackground(.hidden)
@@ -233,19 +229,19 @@ struct ThreadView: View {
             Divider().overlay(Theme.divider)
 
             HStack(alignment: .bottom, spacing: 9) {
-                TextField("Message…", text: $draft, axis: .vertical)
+                TextField(replyPrompt, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 14))
                     .foregroundStyle(Theme.textPrimary)
                     .lineLimit(1...8)
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
                     .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.field)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Theme.divider, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(Theme.divider.opacity(1.5), lineWidth: 1)
                     )
                     .focused($composerFocused)
                     .onSubmit(sendDraft)
@@ -270,9 +266,19 @@ struct ThreadView: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSend)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(maxWidth: 800, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var replyPrompt: String {
+        guard let conversation = model.selectedConversation else { return "Reply…" }
+        let title = source(conversation).title
+        let first = title.split(separator: " ").first.map(String.init) ?? title
+        return conversation.kind == .email || title.count > 24 ? "Reply…" : "Reply to \(first)…"
     }
 
     private var canSend: Bool {
@@ -375,7 +381,7 @@ private struct ChatLine: View {
                 ReplyQuote(text: quote, outbound: false)
             }
             if showsBody {
-                Text(parts.text)
+                Text(MentionText.attributed(parts.text))
                     .font(.system(size: parts.text.isEmojiOnly && parts.quote == nil ? 30 : 14))
                     .lineSpacing(2.5)
                     .foregroundStyle(Theme.textPrimary)

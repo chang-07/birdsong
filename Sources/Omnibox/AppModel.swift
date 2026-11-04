@@ -24,6 +24,10 @@ final class AppModel {
     var accountFilter: String? {
         didSet { mode = .inbox; reload() }
     }
+    var sourceFilter: String? {
+        didSet { mode = .inbox; reload() }
+    }
+    private(set) var sources: [SourceSummary] = []
     var searchText: String = "" {
         didSet { reloadSearchSoon() }
     }
@@ -97,9 +101,12 @@ final class AppModel {
     func reload() {
         guard let engine else { return }
         do {
-            items = try engine.store.feed(
+            let feed = try engine.store.feed(
                 FeedQuery(filter: filter, accountID: accountFilter, limit: 300)
             )
+            items = sourceFilter.map { name in feed.filter { SourceInfo.network(of: $0) == name } } ?? feed
+            let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
+            sources = SourceSummary.build(from: everything)
             counts = try engine.store.counts()
             if isSearching {
                 searchHits = try engine.store.search(searchText)

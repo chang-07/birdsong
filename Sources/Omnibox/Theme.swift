@@ -34,7 +34,7 @@ enum Theme {
     /// Outbound bubbles and the send button carry a gradient rather than a
     /// flat fill — the single biggest lever against the app reading as grey.
     static let accentGradient = LinearGradient(
-        colors: [Color(hexString: "#3B8BEB"), Color(hexString: "#5E5CE6")],
+        colors: [Color(hexString: "#2383E2"), Color(hexString: "#2383E2")],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
 
