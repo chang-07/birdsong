@@ -61,6 +61,8 @@ struct OmniboxApp: App {
                     .keyboardShortcut("3", modifiers: .command)
                 Button("Archived") { model.filter = .archived }
                     .keyboardShortcut("4", modifiers: .command)
+                Button("Calendar") { model.mode = .calendar; model.loadCalendar() }
+                    .keyboardShortcut("5", modifiers: .command)
                 Divider()
                 Button("Zoom In") { Zoom.shared.zoomIn() }
                     .keyboardShortcut("=", modifiers: .command)
@@ -81,12 +83,16 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if model.mode == .assistant {
+            if model.mode == .assistant || model.mode == .calendar {
                 NavigationSplitView {
                     SidebarView(model: model)
                         .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
                 } detail: {
-                    AssistantView(model: model, assistant: model.assistant)
+                    if model.mode == .calendar {
+                        CalendarView(model: model)
+                    } else {
+                        AssistantView(model: model, assistant: model.assistant)
+                    }
                 }
             } else {
                 NavigationSplitView {

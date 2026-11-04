@@ -201,6 +201,26 @@ struct Commands {
         return "rejected \(id)"
     }
 
+    func events(days: Int) async throws -> String {
+        let reader = CalendarReader()
+        if CalendarReader.access == .notDetermined { _ = await reader.requestAccess() }
+        guard CalendarReader.access == .granted else {
+            throw CLIError("calendar access is off; open Omnibox and press Connect Calendar, or allow it in System Settings › Privacy & Security › Calendars")
+        }
+        let start = Calendar.current.startOfDay(for: Date())
+        let end = Calendar.current.date(byAdding: .day, value: max(days, 1), to: start) ?? start
+        let events = reader.events(from: start, to: end)
+        guard !events.isEmpty else { return "No events in the next \(days) days." }
+        let day = DateFormatter(); day.dateFormat = "EEE MMM d"
+        let time = DateFormatter(); time.dateFormat = "h:mm a"
+        return events.map { e in
+            let when = e.allDay ? "\(day.string(from: e.start)) all day" : "\(day.string(from: e.start)) \(time.string(from: e.start))–\(time.string(from: e.end))"
+            var line = "\(when)  \(e.title)  [\(e.calendar)]"
+            if let loc = e.location, !loc.isEmpty { line += "  @ \(loc)" }
+            return line
+        }.joined(separator: "\n")
+    }
+
     func mailAccounts(matching filter: String?) throws -> [AccountConfig] {
         let cfg = try Configuration.load(from: Paths.config)
         let all = cfg.accounts.filter { $0.kind == .imap }

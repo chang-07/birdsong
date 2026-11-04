@@ -204,8 +204,8 @@ struct OmniScroll<Content: View>: View {
 
     var body: some View {
         if staticScroll {
-            VStack(spacing: 0) { content() }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            Color.clear
+                .overlay(alignment: .top) { VStack(spacing: 0) { content() }.fixedSize(horizontal: false, vertical: true) }
                 .clipped()
         } else {
             ScrollView { content() }

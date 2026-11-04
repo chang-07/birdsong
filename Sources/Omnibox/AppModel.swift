@@ -14,9 +14,73 @@ final class AppModel {
     private(set) var configuration = Configuration(accounts: [])
     var showingAccounts = false
 
-    enum Mode { case assistant, inbox }
+    enum Mode { case assistant, inbox, calendar }
     var mode: Mode = .assistant
     let assistant = AssistantModel()
+
+    let calendarReader = CalendarReader()
+    var weekStart: Date = Calendar.current.dateInterval(of: .weekOfYear, for: Date())?.start ?? Date()
+    private(set) var events: [CalendarEvent] = []
+    private(set) var calendarAccess: CalendarAccess = CalendarReader.access
+
+    func loadCalendar() {
+        let end = Calendar.current.date(byAdding: .day, value: 7, to: weekStart) ?? weekStart
+        if ProcessInfo.processInfo.environment["OMNIBOX_SNAPSHOT_DIR"] != nil {
+            calendarAccess = .granted
+            events = Self.sampleEvents(weekStart: weekStart)
+            return
+        }
+        calendarAccess = CalendarReader.access
+        events = calendarReader.events(from: weekStart, to: end)
+    }
+
+    var suggestingFor: String?
+
+    func ask(_ prompt: String) {
+        mode = .assistant
+        assistant.reset()
+        assistant.send(prompt)
+    }
+
+    func suggestReply(for conversation: Conversation) {
+        guard !assistant.isRunning else { return }
+        suggestingFor = conversation.id
+        assistant.reset()
+        assistant.send("Read the chat with id \(conversation.externalID) (\(conversation.title)) and draft one short reply in my voice with draft_message. Don't explain, just queue the draft.")
+    }
+
+    func requestCalendarAccess() {
+        Task {
+            _ = await calendarReader.requestAccess()
+            loadCalendar()
+        }
+    }
+
+    func shiftWeek(_ by: Int) {
+        if by == 0 {
+            weekStart = Calendar.current.dateInterval(of: .weekOfYear, for: Date())?.start ?? Date()
+        } else {
+            weekStart = Calendar.current.date(byAdding: .day, value: 7 * by, to: weekStart) ?? weekStart
+        }
+        loadCalendar()
+    }
+
+    static func sampleEvents(weekStart: Date) -> [CalendarEvent] {
+        let cal = Calendar.current
+        func at(_ day: Int, _ hour: Double, _ len: Double, _ title: String, _ calName: String, _ color: String, _ place: String? = nil) -> CalendarEvent {
+            let d = cal.date(byAdding: .day, value: day, to: weekStart)!
+            let s = d.addingTimeInterval(hour * 3600)
+            return CalendarEvent(id: "\(day)-\(hour)", title: title, start: s, end: s.addingTimeInterval(len * 3600),
+                                 allDay: false, calendar: calName, colorHex: color, location: place)
+        }
+        return [
+            at(1, 9.5, 1, "Standup", "Work", "#3B82F6"), at(1, 13, 1.5, "CS 3307 lecture", "School", "#8B5CF6", "MC 110"),
+            at(2, 9.5, 1, "Standup", "Work", "#3B82F6"), at(2, 15, 1, "Pitch rehearsal", "Work", "#3B82F6"),
+            at(3, 9.5, 1, "Standup", "Work", "#3B82F6"), at(3, 16, 0.5, "Call with Jordan", "Personal", "#10B981"),
+            at(4, 15, 1, "Investor pitch", "Work", "#3B82F6", "Zoom"), at(4, 19, 2, "Dinner with Maya", "Personal", "#10B981"),
+            at(5, 10, 3, "CS 3307 midterm", "School", "#8B5CF6", "MC 110"), at(6, 11, 2, "Brunch", "Personal", "#10B981")
+        ]
+    }
 
     var filter: FeedFilter = .all {
         didSet { mode = .inbox; reload() }
@@ -106,7 +170,9 @@ final class AppModel {
             let feed = try engine.store.feed(
                 FeedQuery(filter: filter, accountID: accountFilter, limit: 300)
             )
-            items = sourceFilter.map { name in feed.filter { SourceInfo.network(of: $0) == name } } ?? feed
+            items = sourceFilter.map { name in
+                feed.filter { name == "Chats" ? $0.conversation.kind != .email : SourceInfo.network(of: $0) == name }
+            } ?? feed
             let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
             sources = SourceSummary.build(from: everything)
             counts = try engine.store.counts()

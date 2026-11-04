@@ -30,6 +30,8 @@ struct MCPServer {
         Tool(name: "draft_email_reply", description: "Queue a threaded reply to an email (account + uid from list_mail) for Chang's approval. reply_all adds the other recipients as cc.",
              properties: ["account": ["type": "string"], "uid": ["type": "integer"], "body": ["type": "string"], "reply_all": ["type": "boolean"]],
              required: ["account", "uid", "body"]),
+        Tool(name: "list_events", description: "List calendar events (all calendars in the Calendar app) from today for the next N days (default 7). Read-only.",
+             properties: ["days": ["type": "integer"]], required: []),
         Tool(name: "list_outbox", description: "Show queued drafts and their status (pending/sent/rejected/failed).",
              properties: ["pending_only": ["type": "boolean"]], required: []),
     ]
@@ -92,6 +94,7 @@ struct MCPServer {
         case "draft_email_reply":
             return try await cmd.draftReply(account: try str("account"), uid: int("uid", 0), body: try str("body"),
                                             replyAll: a["reply_all"] as? Bool ?? false, createdBy: "agent-mcp")
+        case "list_events": return try await cmd.events(days: int("days", 7))
         case "list_outbox": return try cmd.outbox(pendingOnly: a["pending_only"] as? Bool ?? false)
         default: throw CLIError("unknown tool \(name)")
         }

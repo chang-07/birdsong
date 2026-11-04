@@ -73,6 +73,21 @@ struct ThreadView: View {
             }
             ToolbarItemGroup {
                 Button {
+                    model.ask("Summarize my conversation \(info.title) (chat id \(conversation.externalID)). What do I need to know or do?")
+                } label: {
+                    Label("Summarize", systemImage: "text.alignleft")
+                }
+                .help("Ask the assistant to summarize this conversation")
+                if conversation.kind != .email {
+                    Button {
+                        model.suggestReply(for: conversation)
+                    } label: {
+                        Label("Suggest reply", systemImage: "pencil.line")
+                    }
+                    .help("Have the assistant draft a reply for you to approve")
+                    .disabled(model.assistant.isRunning)
+                }
+                Button {
                     model.toggleRead()
                 } label: {
                     Label(conversation.unreadCount > 0 ? "Mark as Read" : "Mark as Unread",
@@ -128,12 +143,12 @@ struct ThreadView: View {
                             if conversation.kind == .email {
                                 EmailGroup(group: group, threadTitle: conversation.title)
                             } else {
-                                ChatGroup(group: group)
+                                ChatGroup(group: group, showNames: conversation.participants.count > 2)
                             }
                         }
                     }
                 }
-                .padding(.horizontal, conversation.kind == .email ? 28 : 12)
+                .padding(.horizontal, conversation.kind == .email ? 28 : 24)
                 .padding(.vertical, 8)
                 .frame(maxWidth: conversation.kind == .email ? 960 : 920, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: conversation.kind == .email ? .center : .leading)
@@ -227,48 +242,97 @@ struct ThreadView: View {
 
     // MARK: - Composer
 
+    private var suggestion: OutboxItem? {
+        guard let c = model.selectedConversation else { return nil }
+        return model.outboxItems.last { $0.status == .pending && $0.conversationExternalID == c.externalID }
+    }
+
     private var composer: some View {
-        VStack(spacing: 0) {
-            ShadSeparator()
-            VStack(alignment: .leading, spacing: Space.md) {
+        let z = Zoom.shared.factor
+        return VStack(spacing: 10) {
+            if let item = suggestion {
+                HStack(spacing: 12) {
+                    Image(systemName: "pencil.line").font(.ui(size: 14)).foregroundStyle(Theme.textTertiary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Suggested").font(.ui(size: 12)).foregroundStyle(Theme.textTertiary)
+                        Text(item.body).font(.ui(size: 14.5)).foregroundStyle(Theme.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Edit") { draft = item.body; model.rejectOutbox(item.id); composerFocused = true }
+                        .buttonStyle(PillStyle())
+                    Button("Discard") { model.rejectOutbox(item.id) }
+                        .buttonStyle(PillStyle())
+                    Button { model.approveOutbox(item.id) } label: {
+                        Text("Send").font(.ui(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Theme.primaryForeground)
+                            .padding(.horizontal, 14 * z).padding(.vertical, 6 * z)
+                            .background(Capsule().fill(Theme.primary))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Theme.inputBorder, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+            } else if model.suggestingFor == model.selectedConversation?.id && model.assistant.isRunning {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text("Drafting a reply…").font(.ui(size: 13.5)).foregroundStyle(Theme.textTertiary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Theme.inputBorder, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
+            }
+            HStack(spacing: 10) {
                 TextField(replyPrompt, text: $draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.ui(size: 15))
                     .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(3...10)
-                    .padding(.horizontal, Space.md)
-                    .padding(.vertical, 10)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(composerFocused ? Theme.textTertiary : Theme.inputBorder))
+                    .lineLimit(1...8)
                     .focused($composerFocused)
                     .onSubmit(sendDraft)
-                HStack {
-                    Text("⌘↩ to send")
-                        .font(.ui(size: 14))
-                        .foregroundStyle(Theme.textTertiary)
-                    Spacer()
-                    Button(action: sendDraft) {
+                if let c = model.selectedConversation {
+                    Text(source(c).name)
+                        .font(.ui(size: 13))
+                        .foregroundStyle(Theme.textSecondary)
+                        .padding(.horizontal, 12 * z).padding(.vertical, 6 * z)
+                        .background(Capsule().fill(Theme.selected))
+                        .overlay(Capsule().strokeBorder(Theme.inputBorder))
+                }
+                Button(action: sendDraft) {
+                    Group {
                         if model.isSending {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("Send")
+                            Image(systemName: "arrow.up").font(.ui(size: 15, weight: .bold))
                         }
                     }
-                    .buttonStyle(.shad(.primary, size: .sm))
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!canSend)
+                    .frame(width: 36 * z, height: 36 * z)
+                    .foregroundStyle(Theme.primaryForeground)
+                    .background(Circle().fill(Theme.primary.opacity(canSend ? 1 : 0.35)))
                 }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canSend)
+                .help("Send")
             }
-            .padding(Space.lg)
+            .padding(.leading, 20 * z)
+            .padding(.trailing, 8 * z)
+            .padding(.vertical, 8 * z)
+            .background(RoundedRectangle(cornerRadius: 28 * z, style: .continuous).fill(Theme.field))
+            .overlay(RoundedRectangle(cornerRadius: 28 * z, style: .continuous).strokeBorder(Theme.inputBorder))
         }
+        .padding(.horizontal, 24)
+        .padding(.top, 6)
+        .padding(.bottom, 20)
     }
 
     private var replyPrompt: String {
         guard let conversation = model.selectedConversation else { return "Reply…" }
         let title = source(conversation).title
         let first = title.split(separator: " ").first.map(String.init) ?? title
-        return conversation.kind == .email || title.count > 24 ? "Reply…" : "Reply to \(first)…"
+        return conversation.kind == .email || title.count > 24 ? "Reply, or start with / to ask" : "Message \(first), or start with / to ask"
     }
 
     private var canSend: Bool {
@@ -279,6 +343,11 @@ struct ThreadView: View {
         guard canSend else { return }
         let body = draft
         draft = ""
+        if body.hasPrefix("/"), let c = model.selectedConversation {
+            let question = body.dropFirst().trimmingCharacters(in: .whitespaces)
+            model.ask("About my conversation \(source(c).title) (chat id \(c.externalID)): \(question)")
+            return
+        }
         model.send(body)
     }
 }
@@ -289,16 +358,12 @@ private struct DayDivider: View {
     let date: Date
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.ui(size: 13, weight: .semibold))
-                .foregroundStyle(Theme.textTertiary)
-                .fixedSize()
-            Rectangle().fill(Theme.divider).frame(height: 1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 14)
-        .padding(.bottom, 4)
+        Text(label)
+            .font(.ui(size: 12))
+            .foregroundStyle(Theme.textTertiary)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 16)
+            .padding(.bottom, 6)
     }
 
     private var label: String {
@@ -316,46 +381,36 @@ private struct DayDivider: View {
 
 private struct ChatGroup: View {
     let group: ThreadView.MessageGroup
+    let showNames: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            AvatarView(name: group.outbound ? "You" : group.senderName, handle: group.senderHandle, size: 30)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Text(group.outbound ? "You" : group.senderName)
-                        .font(.ui(size: 15.5, weight: .semibold))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text(group.startedAt.clockLabel)
-                        .font(.ui(size: 12.5))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                ForEach(group.messages) { message in
-                    ChatLine(message: message)
-                        .id(message.id)
-                }
+        VStack(alignment: group.outbound ? .trailing : .leading, spacing: 5) {
+            if showNames && !group.outbound {
+                Text(group.senderName)
+                    .font(.ui(size: 12.5, weight: .medium))
+                    .foregroundStyle(Theme.textTertiary)
+                    .padding(.leading, 14)
             }
-            Spacer(minLength: 0)
+            ForEach(Array(group.messages.enumerated()), id: \.element.id) { index, message in
+                Bubble(message: message, outbound: group.outbound,
+                       first: index == 0, last: index == group.messages.count - 1)
+                    .id(message.id)
+            }
+            Text(group.messages.last?.sentAt.clockLabel ?? "")
+                .font(.ui(size: 11))
+                .foregroundStyle(Theme.textTertiary)
+                .padding(.horizontal, 14)
         }
-        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: group.outbound ? .trailing : .leading)
         .padding(.vertical, 6)
-        .modifier(HoverRow())
     }
 }
 
-private struct HoverRow: ViewModifier {
-    @State private var hovering = false
-
-    func body(content: Content) -> some View {
-        content
-            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-                .fill(hovering ? Theme.hover : .clear))
-            .onHover { hovering = $0 }
-    }
-}
-
-private struct ChatLine: View {
+private struct Bubble: View {
     let message: Message
+    let outbound: Bool
+    let first: Bool
+    let last: Bool
 
     private var parts: (quote: String?, text: String) {
         MessageText.splitReply(MessageText.plain(message.body))
@@ -365,27 +420,52 @@ private struct ChatLine: View {
         !parts.text.isEmpty && !message.attachments.contains { $0.filename == parts.text }
     }
 
+    private var emojiOnly: Bool { parts.text.isEmojiOnly && parts.quote == nil }
+
+    private var shape: UnevenRoundedRectangle {
+        let big: CGFloat = 20, small: CGFloat = 6
+        return outbound
+            ? UnevenRoundedRectangle(topLeadingRadius: big, bottomLeadingRadius: big,
+                                     bottomTrailingRadius: last ? small : big, topTrailingRadius: first ? big : small,
+                                     style: .continuous)
+            : UnevenRoundedRectangle(topLeadingRadius: first ? big : small, bottomLeadingRadius: last ? small : big,
+                                     bottomTrailingRadius: big, topTrailingRadius: big, style: .continuous)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: outbound ? .trailing : .leading, spacing: 4) {
             if let quote = parts.quote {
-                ReplyQuote(text: quote, outbound: false)
-            }
-            if showsBody {
-                Text(MentionText.attributed(parts.text))
-                    .font(.ui(size: parts.text.isEmojiOnly && parts.quote == nil ? 30 : 14))
-                    .lineSpacing(2.5)
-                    .foregroundStyle(Theme.textPrimary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 820, alignment: .leading)
+                Text("↪ " + quote)
+                    .font(.ui(size: 12.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
             }
             if !message.attachments.isEmpty {
                 AttachmentChips(attachments: message.attachments, tinted: false)
             }
+            if showsBody {
+                if emojiOnly {
+                    Text(parts.text).font(.ui(size: 40))
+                } else {
+                    Text(MentionText.attributed(parts.text))
+                        .font(.ui(size: 15))
+                        .lineSpacing(2.5)
+                        .foregroundStyle(outbound ? Theme.bubbleOutgoingText : Theme.textPrimary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 15 * Zoom.shared.factor)
+                        .padding(.vertical, 10 * Zoom.shared.factor)
+                        .background(shape.fill(outbound ? Theme.bubbleOutgoing : Theme.bubbleIncoming))
+                }
+            }
             if !message.reactions.isEmpty {
                 ReactionRow(reactions: message.reactions)
+                    .padding(.horizontal, 10)
+                    .padding(.top, -10)
             }
         }
+        .frame(maxWidth: 560 * Zoom.shared.factor, alignment: outbound ? .trailing : .leading)
     }
 }
 
@@ -417,11 +497,10 @@ private struct ReactionRow: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
-                .background(Capsule().fill(Theme.muted))
-                .overlay(Capsule().strokeBorder(Theme.divider))
+                .background(Capsule().fill(Theme.bubbleIncoming))
+                .overlay(Capsule().strokeBorder(Theme.page, lineWidth: 2))
             }
         }
-        .padding(.top, 2)
     }
 }
 

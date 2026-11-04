@@ -1,13 +1,27 @@
 import Foundation
 import Observation
 
-struct AssistantTurn: Identifiable, Hashable {
-    enum Role { case user, assistant }
-    let id = UUID()
+struct AssistantTurn: Identifiable, Hashable, Codable {
+    enum Role: String, Codable { case user, assistant }
+    var id = UUID()
     let role: Role
     var text: String
     var tools: [String] = []
     var failed = false
+    var startedAt = Date()
+    var finishedAt: Date?
+}
+
+struct AssistantSession: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var title: String
+    var updatedAt: Date
+    var sessionID: String?
+    var turns: [AssistantTurn]
+}
+
+enum AssistantScope: String, CaseIterable, Hashable {
+    case chats = "Chats", mail = "Mail", drafts = "Draft replies"
 }
 
 @MainActor
@@ -15,13 +29,59 @@ struct AssistantTurn: Identifiable, Hashable {
 final class AssistantModel {
     private(set) var turns: [AssistantTurn] = []
     private(set) var isRunning = false
+    private(set) var history: [AssistantSession] = []
+    private(set) var currentID = UUID()
+    var scopes: Set<AssistantScope> = [.chats, .mail]
     private var sessionID: String?
+
+    private static var historyURL: URL? {
+        guard ProcessInfo.processInfo.environment["OMNIBOX_SNAPSHOT_DIR"] == nil else { return nil }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Omnibox/assistant/history.json")
+    }
+
+    init() {
+        if let url = Self.historyURL, let data = try? Data(contentsOf: url) {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            history = (try? decoder.decode([AssistantSession].self, from: data)) ?? []
+        }
+    }
+
+    private func saveCurrent() {
+        guard let first = turns.first(where: { $0.role == .user }) else { return }
+        let session = AssistantSession(id: currentID, title: String(first.text.prefix(80)), updatedAt: Date(),
+                                       sessionID: sessionID, turns: turns)
+        history.removeAll { $0.id == currentID }
+        history.insert(session, at: 0)
+        history = Array(history.prefix(100))
+        guard let url = Self.historyURL else { return }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? encoder.encode(history).write(to: url, options: .atomic)
+    }
+
+    func open(_ session: AssistantSession) {
+        guard !isRunning else { return }
+        turns = session.turns
+        sessionID = session.sessionID
+        currentID = session.id
+    }
+
+    func delete(_ session: AssistantSession) {
+        history.removeAll { $0.id == session.id }
+        if session.id == currentID { reset() }
+        if let url = Self.historyURL, let data = try? { let e = JSONEncoder(); e.dateEncodingStrategy = .iso8601; return try e.encode(history) }() {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
     private var process: Process?
     var onTurnFinished: (() -> Void)?
 
     static let systemPrompt = """
     You are the assistant inside Omnibox, Chang's unified inbox (iMessage/SMS, Discord, Instagram, WhatsApp, \
-    Messenger, LinkedIn via Beeper, and four mail accounts). Use the omnibox tools to read chats and mail. \
+    Messenger, LinkedIn via Beeper, and four mail accounts). Use the omnibox tools to read chats, mail and the calendar (list_events). \
     You cannot send anything directly: to send, call draft_message, draft_email or draft_email_reply. \
     Drafts appear in the app with Approve and Reject buttons, and Chang approves every send. \
     Discord sends are always refused. Be brief. When you draft, say in one line what you queued and to whom. \
@@ -50,6 +110,7 @@ final class AssistantModel {
         process?.terminate()
         turns = []
         sessionID = nil
+        currentID = UUID()
         isRunning = false
     }
 
@@ -62,6 +123,7 @@ final class AssistantModel {
         guard !text.isEmpty, !isRunning else { return }
         turns.append(AssistantTurn(role: .user, text: text))
         turns.append(AssistantTurn(role: .assistant, text: ""))
+        let scoped = scopeNote + text
 
         guard let claude = Self.claudePath else {
             fail("Claude Code isn't installed. Install it, sign in with `claude`, then try again.")
@@ -77,7 +139,7 @@ final class AssistantModel {
         try? FileManager.default.createDirectory(at: workdir, withIntermediateDirectories: true)
 
         let mcp = #"{"mcpServers":{"omnibox":{"command":"\#(omnibox)","args":["mcp"]}}}"#
-        var args = ["-p", text, "--output-format", "stream-json", "--verbose",
+        var args = ["-p", scoped, "--output-format", "stream-json", "--verbose",
                     "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", mcp,
                     "--tools", "", "--allowedTools", "mcp__omnibox",
                     "--append-system-prompt", Self.systemPrompt]
@@ -114,11 +176,13 @@ final class AssistantModel {
                 guard let self else { return }
                 self.isRunning = false
                 self.process = nil
+                if let last = self.turns.indices.last { self.turns[last].finishedAt = Date() }
                 if let last = self.turns.indices.last, self.turns[last].role == .assistant, self.turns[last].text.isEmpty {
                     let msg = errText.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.turns[last].text = status == 0 ? "(no reply)" : (msg.isEmpty ? "Claude stopped (exit \(status))." : msg)
                     self.turns[last].failed = status != 0
                 }
+                self.saveCurrent()
                 self.onTurnFinished?()
             }
         }
@@ -128,6 +192,14 @@ final class AssistantModel {
             process = nil
             fail("Couldn't start Claude: \(error.localizedDescription)")
         }
+    }
+
+    private var scopeNote: String {
+        var parts: [String] = []
+        if scopes.contains(.chats) && !scopes.contains(.mail) { parts.append("Only look at chats, not mail.") }
+        if scopes.contains(.mail) && !scopes.contains(.chats) { parts.append("Only look at mail, not chats.") }
+        if scopes.contains(.drafts) { parts.append("Draft a reply for each thing that needs one.") }
+        return parts.isEmpty ? "" : "(" + parts.joined(separator: " ") + ")\n"
     }
 
     private func fail(_ message: String) {

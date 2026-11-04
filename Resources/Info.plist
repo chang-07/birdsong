@@ -26,5 +26,9 @@
     <false/>
     <key>NSSupportsSuddenTermination</key>
     <false/>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Omnibox shows your calendar next to your messages and lets the assistant check when you are free. It never changes events.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Omnibox shows your calendar next to your messages and lets the assistant check when you are free. It never changes events.</string>
 </dict>
 </plist>

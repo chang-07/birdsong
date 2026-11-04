@@ -9,32 +9,34 @@ import AppKit
 /// on the send button and unread markers, nowhere else.
 enum Theme {
 
-    // MARK: - Surfaces (shadcn neutral)
+    // MARK: - Surfaces (monochrome)
 
-    static let page = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))
-    static let sidebar = dynamic(hex(0xFAFAFA), hex(0x121212))
-    static let list = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))
-    static let field = dynamic(hex(0xFFFFFF), rgba(0xFFFFFF, 0.045))
-    static let raised = dynamic(hex(0xFFFFFF), hex(0x171717))
-    static let muted = dynamic(hex(0xF5F5F5), hex(0x262626))
+    static let page = dynamic(hex(0xFFFFFF), hex(0x000000))
+    static let sidebar = dynamic(hex(0xF7F7F7), hex(0x0A0A0A))
+    static let list = dynamic(hex(0xFBFBFB), hex(0x0A0A0A))
+    static let field = dynamic(hex(0xF4F4F4), hex(0x141414))
+    static let raised = dynamic(hex(0xFFFFFF), hex(0x0B0B0B))
+    static let muted = dynamic(hex(0xF0F0F0), hex(0x1A1A1A))
 
     // MARK: - Text
 
-    static let textPrimary = dynamic(hex(0x0A0A0A), hex(0xFAFAFA))
-    static let textSecondary = dynamic(hex(0x737373), hex(0xA1A1A1))
-    static let textTertiary = dynamic(hex(0xA3A3A3), hex(0x737373))
+    static let textPrimary = dynamic(hex(0x0A0A0A), hex(0xECECEC))
+    static let textSecondary = dynamic(hex(0x5C5C5C), hex(0xA3A3A3))
+    static let textTertiary = dynamic(hex(0x8A8A8A), hex(0x737373))
 
     // MARK: - Lines and fills
 
-    static let divider = dynamic(hex(0xE5E5E5), rgba(0xFFFFFF, 0.10))
-    static let inputBorder = dynamic(hex(0xE5E5E5), rgba(0xFFFFFF, 0.15))
-    static let hover = dynamic(hex(0xF5F5F5), hex(0x1F1F1F))
-    static let selected = dynamic(hex(0xF0F0F0), hex(0x262626))
-    static let bubbleIncoming = dynamic(hex(0xF5F5F5), hex(0x262626))
+    static let divider = dynamic(hex(0xEBEBEB), hex(0x1C1C1C))
+    static let inputBorder = dynamic(hex(0xDEDEDE), hex(0x262626))
+    static let hover = dynamic(hex(0xF5F5F5), hex(0x111111))
+    static let selected = dynamic(hex(0xEDEDED), hex(0x1A1A1A))
+    static let bubbleIncoming = dynamic(hex(0xF0F0F0), hex(0x1A1A1A))
+    static let bubbleOutgoing = dynamic(hex(0x0A0A0A), hex(0xF5F5F5))
+    static let bubbleOutgoingText = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))
 
-    static let primary = dynamic(hex(0x171717), hex(0xE5E5E5))
-    static let primaryForeground = dynamic(hex(0xFAFAFA), hex(0x171717))
-    static let accent = dynamic(hex(0x2563EB), hex(0x60A5FA))
+    static let primary = dynamic(hex(0x0A0A0A), hex(0xF5F5F5))
+    static let primaryForeground = dynamic(hex(0xFFFFFF), hex(0x000000))
+    static let accent = dynamic(hex(0x0A0A0A), hex(0xF5F5F5))
     static let destructive = dynamic(hex(0xDC2626), hex(0xF87171))
 
     static let accentGradient = LinearGradient(colors: [primary, primary], startPoint: .top, endPoint: .bottom)

@@ -8,14 +8,22 @@ struct ConversationListView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(heading)
-                .font(.ui(size: 20.5, weight: .semibold))
-                .foregroundStyle(Theme.textPrimary)
-                .lineLimit(1)
-                .padding(.horizontal, Space.lg)
-                .padding(.top, Space.lg)
+            HStack(alignment: .firstTextBaseline) {
+                Text(heading)
+                    .font(.ui(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Spacer()
+                if model.counts.unread > 0 {
+                    Text("\(model.counts.unread) unread")
+                        .font(.ui(size: 12.5))
+                        .foregroundStyle(Theme.textTertiary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
             searchField
-
+            filterPills
             if model.isSearching {
                 searchResults
             } else {
@@ -23,6 +31,40 @@ struct ConversationListView: View {
             }
         }
         .background(Theme.list)
+    }
+
+    private var filterPills: some View {
+        HStack(spacing: 6) {
+            pill("All", on: model.filter == .all && model.sourceFilter == nil && model.accountFilter == nil) {
+                model.sourceFilter = nil; model.accountFilter = nil; model.filter = .all
+            }
+            pill("Chats", on: model.sourceFilter == "Chats") {
+                model.accountFilter = nil; model.filter = .all; model.sourceFilter = "Chats"
+            }
+            pill("Mail", on: model.sourceFilter == "Mail") {
+                model.accountFilter = nil; model.filter = .all; model.sourceFilter = "Mail"
+            }
+            pill("Unread", on: model.filter == .unread) {
+                model.sourceFilter = nil; model.accountFilter = nil; model.filter = .unread
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    private func pill(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.ui(size: 13, weight: on ? .semibold : .regular))
+                .foregroundStyle(on ? Theme.primaryForeground : Theme.textSecondary)
+                .padding(.horizontal, 12 * Zoom.shared.factor)
+                .padding(.vertical, 5 * Zoom.shared.factor)
+                .background(Capsule().fill(on ? Theme.primary : Color.clear))
+                .overlay(Capsule().strokeBorder(on ? Color.clear : Theme.inputBorder))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private var heading: String {
@@ -38,34 +80,42 @@ struct ConversationListView: View {
     }
 
     private var searchField: some View {
-        HStack(spacing: Space.sm) {
+        HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.ui(size: 14))
-                .foregroundStyle(Theme.textSecondary)
-            TextField("Search", text: $model.searchText)
+                .font(.ui(size: 13))
+                .foregroundStyle(Theme.textTertiary)
+            TextField("Search or ask", text: $model.searchText)
                 .textFieldStyle(.plain)
-                .font(.ui(size: 15))
+                .font(.ui(size: 14))
                 .foregroundStyle(Theme.textPrimary)
                 .focused($searchFocused)
+                .onSubmit {
+                    let q = model.searchText.trimmingCharacters(in: .whitespaces)
+                    if q.hasSuffix("?") || q.split(separator: " ").count > 4 {
+                        model.searchText = ""
+                        model.mode = .assistant
+                        model.assistant.reset()
+                        model.assistant.send(q)
+                    }
+                }
             if !model.searchText.isEmpty {
                 Button {
                     model.searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.ui(size: 12.5))
+                        .font(.ui(size: 12))
                         .foregroundStyle(Theme.textTertiary)
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, Space.md)
-        .frame(height: 36)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Theme.field))
-        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .strokeBorder(searchFocused ? Theme.textTertiary : Theme.inputBorder))
-        .padding(.horizontal, Space.lg)
-        .padding(.top, Space.md)
-        .padding(.bottom, Space.lg)
+        .padding(.horizontal, 14)
+        .frame(height: 36 * Zoom.shared.factor)
+        .background(Capsule().fill(Theme.field))
+        .overlay(Capsule().strokeBorder(searchFocused ? Theme.textTertiary : Theme.inputBorder))
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
@@ -77,7 +127,7 @@ struct ConversationListView: View {
             )
         } else {
             OmniScroll {
-                LazyVStack(spacing: Space.sm) {
+                LazyVStack(spacing: 0) {
                     ForEach(model.items) { item in
                         ConversationRow(item: item, selected: item.id == model.selectedConversationID) {
                             model.select(item.id)
@@ -98,7 +148,6 @@ struct ConversationListView: View {
                         }
                     }
                 }
-                .padding(.horizontal, Space.lg)
                 .padding(.bottom, Space.lg)
             }
             .scrollContentBackground(.hidden)
@@ -157,48 +206,44 @@ private struct ConversationRow: View {
 
     var body: some View {
         let info = SourceInfo.of(item)
-        VStack(alignment: .leading, spacing: Space.sm) {
-            HStack(alignment: .center, spacing: Space.sm) {
-                AvatarView(name: info.title, handle: item.conversation.externalID, size: 23)
-                Text(info.title)
-                    .font(.ui(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                if unread {
-                    Circle().fill(Theme.accent).frame(width: 7, height: 7)
+        HStack(alignment: .center, spacing: 12) {
+            AvatarView(name: info.title, handle: item.conversation.externalID, size: 40)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(info.title)
+                        .font(.ui(size: 14.5, weight: unread ? .bold : .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(item.conversation.lastActivity.inboxLabel)
+                        .font(.ui(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(Theme.textTertiary)
                 }
-                Spacer(minLength: Space.xs)
-                Text(item.conversation.lastActivity.inboxLabel)
-                    .font(.ui(size: 13))
-                    .monospacedDigit()
-                    .foregroundStyle(selected ? Theme.textPrimary : Theme.textSecondary)
-            }
-
-            Text(preview)
-                .font(.ui(size: 14.5))
-                .foregroundStyle(Theme.textSecondary)
-                .lineLimit(2)
-                .lineSpacing(1.5)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: Space.xs) {
-                ShadBadge(text: item.conversation.kind == .email ? item.accountLabel : info.name,
-                          variant: .secondary,
-                          dot: Color(hexString: item.conversation.kind == .email ? "#A3A3A3" : info.colorHex))
-                if item.conversation.unreadCount > 1 {
-                    ShadBadge(text: "\(item.conversation.unreadCount) new", variant: .outline)
-                }
-                if item.conversation.muted {
-                    ShadBadge(text: "Muted", variant: .outline)
+                HStack(spacing: 6) {
+                    Text(item.conversation.kind == .email ? item.accountLabel : info.name)
+                        .font(.ui(size: 11.5))
+                        .foregroundStyle(Theme.textTertiary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 1)
+                        .overlay(Capsule().strokeBorder(Theme.inputBorder))
+                    Text(preview)
+                        .font(.ui(size: 13.5))
+                        .foregroundStyle(unread ? Theme.textPrimary.opacity(0.85) : Theme.textTertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if unread {
+                        Circle().fill(Theme.textPrimary).frame(width: 7, height: 7)
+                    }
                 }
             }
         }
-        .padding(Space.md)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10 * Zoom.shared.factor)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(selected ? Theme.muted : (hovering ? Theme.hover : Theme.page)))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(selected ? Theme.selected : (hovering ? Theme.hover : Color.clear))
+        .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture(perform: action)
     }

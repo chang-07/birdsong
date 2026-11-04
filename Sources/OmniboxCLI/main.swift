@@ -27,6 +27,7 @@ usage: omnibox <command>
   draft <chatID> <body...>
   mail-draft <account> --to a@x,b@y [--cc c@z] --subject S <body...>
   mail-reply <account> <uid> [--all] <body...>
+  calendar [--days N]
   outbox [--pending]
   approve <id>
   reject <id>
@@ -42,6 +43,7 @@ do {
     switch command {
     case "mcp": await MCPServer().run()
     case "accounts": print(try await cmd.accounts())
+    case "calendar": print(try await cmd.events(days: Int(flags["days"] ?? "") ?? 7))
     case "chats": print(try await cmd.chats(limit: Int(flags["limit"] ?? "") ?? 40, unreadOnly: flags["unread"] != nil, source: flags["source"]))
     case "read":
         guard let id = pos.first else { throw CLIError("read needs a <chatID>") }

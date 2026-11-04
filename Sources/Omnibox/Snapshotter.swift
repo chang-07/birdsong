@@ -4,7 +4,7 @@ import OmniboxKit
 
 @MainActor
 enum Snapshotter {
-    enum Screen { case assistantEmpty, assistant, chat, mail }
+    enum Screen { case assistantEmpty, assistant, chat, mail, calendar }
 
     static func run(model: AppModel, directory: URL) async {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -29,6 +29,9 @@ enum Snapshotter {
             render(model, .assistantEmpty, dark, directory.appendingPathComponent("1-assistant-empty-\(suffix).png"))
             model.assistant.seedPreview()
             render(model, .assistant, dark, directory.appendingPathComponent("2-assistant-\(suffix).png"))
+            model.mode = .calendar
+            model.loadCalendar()
+            render(model, .calendar, dark, directory.appendingPathComponent("5-calendar-\(suffix).png"))
             if let chat = model.items.first(where: { $0.conversation.kind != .email }) {
                 model.select(chat.id)
                 render(model, .chat, dark, directory.appendingPathComponent("3-chat-\(suffix).png"))
@@ -64,6 +67,8 @@ private struct SnapshotRoot: View {
             switch screen {
             case .assistantEmpty, .assistant:
                 AssistantView(model: model, assistant: model.assistant)
+            case .calendar:
+                CalendarView(model: model)
             case .chat, .mail:
                 ConversationListView(model: model).frame(width: 400)
                 Rectangle().fill(Theme.divider).frame(width: 1)
