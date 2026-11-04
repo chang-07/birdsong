@@ -182,3 +182,20 @@ struct MIMETests {
         #expect(message.outbound)
     }
 }
+
+@Test func plainTextLinkNoiseIsStripped() {
+    let raw = "[\n [Wealthsimple]\n\n](https://clicks.example.com/f/a/CAZKKRMsq8NjMompVS_qXQ~~/AAQRxRA~/\nnkTXdunoOlr25Q4kMgQqi8v9ChjeQwgzBywh86Af8GX)\n\n----------------------------\nWe got your deposit!\n\n\n\n\n   Give $25 ( https://clicks.example.com/f/a/k1kVdJ0k83CEWIsnOtrjig~~/AAQRxRA~/vZ5U88 )"
+    let clean = MIMEParser.cleanPlain(raw)
+    #expect(!clean.contains("https://"))
+    #expect(!clean.contains("----"))
+    #expect(clean.contains("We got your deposit!"))
+    #expect(clean.contains("Give $25"))
+    #expect(!clean.contains("\n\n\n"))
+}
+
+@Test func htmlAlternativeIsKept() {
+    let raw = "Content-Type: multipart/alternative; boundary=b\r\nMessage-ID: <x@y>\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>hi <b>there</b></p>\r\n--b--\r\n"
+    let email = MIMEParser.parse(Data(raw.utf8))
+    #expect(email.text == "hi")
+    #expect(email.html?.contains("<b>there</b>") == true)
+}

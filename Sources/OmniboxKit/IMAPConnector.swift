@@ -86,8 +86,16 @@ public actor IMAPConnector: Connector {
         let uidValidity = await client.uidValidity
 
         if let storedUID, storedValidity == uidValidity, let last = Int(storedUID) {
+            if context.cursor("html-backfill") == nil {
+                let total = await client.exists
+                if total > 0 {
+                    try await fetchAndDeliver(range: "\(max(1, total - backfill + 1)):*", byUID: false)
+                }
+                context.setCursor("html-backfill", "1")
+            }
             try await fetchAndDeliver(range: "\(last + 1):*", byUID: true)
         } else {
+            context.setCursor("html-backfill", "1")
             // First run, or UIDVALIDITY changed and the old UIDs are meaningless.
             context.setCursor("uidvalidity", uidValidity)
             let total = await client.exists
@@ -144,7 +152,8 @@ public actor IMAPConnector: Connector {
             body: email.text,
             outbound: senderHandle == account.selfHandle.lowercased(),
             read: item.flags.contains("\\Seen"),
-            attachments: email.attachments
+            attachments: email.attachments,
+            html: email.html
         )
     }
 

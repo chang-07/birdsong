@@ -18,6 +18,7 @@ public final class MessageStore: @unchecked Sendable {
         db = try Database(path: path)
         try db.execute(Self.schema)
         try? db.execute("ALTER TABLE outbox ADD COLUMN envelope TEXT")
+        try? db.execute("ALTER TABLE messages ADD COLUMN html TEXT")
     }
 
     public static func inMemory() throws -> MessageStore {
@@ -187,7 +188,15 @@ public final class MessageStore: @unchecked Sendable {
                  .int(message.sentAt.millis)]
             )
 
-            guard existing.isEmpty else { return nil }
+            guard existing.isEmpty else {
+                if let html = message.html {
+                    try db.run(
+                        "UPDATE messages SET html = ?, body = ? WHERE account_id = ? AND external_id = ? AND html IS NULL",
+                        [.text(html), .text(message.body), .text(accountID), .text(message.externalID)]
+                    )
+                }
+                return nil
+            }
 
             let attachments = (try? JSONEncoder().encode(message.attachments))
                 .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
@@ -195,14 +204,14 @@ public final class MessageStore: @unchecked Sendable {
             try db.run(
                 """
                 INSERT INTO messages (id, conversation_id, account_id, external_id, sender_name,
-                  sender_handle, sent_at, subject, body, outbound, read, attachments)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  sender_handle, sent_at, subject, body, outbound, read, attachments, html)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [.text(messageID), .text(conversationID), .text(accountID), .text(message.externalID),
                  .text(message.senderName), .text(message.senderHandle), .int(message.sentAt.millis),
                  message.subject.map { SQLValue.text($0) } ?? .null, .text(message.body),
                  .int(message.outbound ? 1 : 0), .int(message.read || message.outbound ? 1 : 0),
-                 .text(attachments)]
+                 .text(attachments), message.html.map { SQLValue.text($0) } ?? .null]
             )
 
             // New inbound traffic pulls a thread back out of the archive — the
@@ -557,7 +566,8 @@ public final class MessageStore: @unchecked Sendable {
             body: row.string("body"),
             outbound: row.bool("outbound"),
             read: row.bool("read"),
-            attachments: attachments
+            attachments: attachments,
+            html: row.optionalString("html")
         )
     }
 

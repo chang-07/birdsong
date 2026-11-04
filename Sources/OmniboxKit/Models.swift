@@ -81,6 +81,7 @@ public struct Message: Identifiable, Hashable, Sendable {
     public let outbound: Bool
     public let read: Bool
     public let attachments: [Attachment]
+    public var html: String? = nil
 }
 
 /// What a connector hands to the store. Ids and threading are resolved for it.
@@ -99,12 +100,15 @@ public struct IncomingMessage: Sendable {
     public var outbound: Bool
     public var read: Bool
     public var attachments: [Attachment]
+    public var html: String?
 
     public init(
         externalID: String, threadKey: String, threadTitle: String, participants: [String],
         senderName: String, senderHandle: String, sentAt: Date, subject: String? = nil,
-        body: String, outbound: Bool = false, read: Bool = false, attachments: [Attachment] = []
+        body: String, outbound: Bool = false, read: Bool = false, attachments: [Attachment] = [],
+        html: String? = nil
     ) {
+        self.html = html
         self.externalID = externalID
         self.threadKey = threadKey
         self.threadTitle = threadTitle

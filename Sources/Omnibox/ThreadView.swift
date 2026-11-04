@@ -121,6 +121,14 @@ struct ThreadView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    if conversation.kind == .email {
+                        Text(source(conversation).title)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(Theme.textPrimary)
+                            .textSelection(.enabled)
+                            .padding(.top, 18)
+                            .padding(.bottom, 6)
+                    }
                     ForEach(days(from: model.selectedMessages)) { day in
                         DayDivider(date: day.date)
                         ForEach(day.groups) { group in
@@ -132,9 +140,10 @@ struct ThreadView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, conversation.kind == .email ? 28 : 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: conversation.kind == .email ? 860 : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: conversation.kind == .email ? .center : .leading)
             }
             .scrollContentBackground(.hidden)
             .defaultScrollAnchor(.bottom)
@@ -261,7 +270,7 @@ struct ThreadView: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSend)
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }
     }
@@ -284,18 +293,16 @@ private struct DayDivider: View {
     let date: Date
 
     var body: some View {
-        HStack(spacing: 10) {
-            Rectangle().fill(Theme.divider).frame(height: 1)
+        HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Theme.textSecondary)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Theme.textTertiary)
                 .fixedSize()
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Theme.hover))
             Rectangle().fill(Theme.divider).frame(height: 1)
         }
-        .padding(.vertical, 12)
+        .padding(.horizontal, 8)
+        .padding(.top, 14)
+        .padding(.bottom, 4)
     }
 
     private var label: String {
@@ -315,168 +322,141 @@ private struct ChatGroup: View {
     let group: ThreadView.MessageGroup
 
     var body: some View {
-        HStack(alignment: .top, spacing: 9) {
-            if group.outbound {
-                Spacer(minLength: 60)
-                VStack(alignment: .trailing, spacing: 2.5) {
-                    ForEach(group.messages) { message in
-                        ChatBubble(message: message, outbound: true)
-                            .id(message.id)
-                    }
-                    Text(group.messages.last?.sentAt.clockLabel ?? "")
-                        .font(.system(size: 10))
+        HStack(alignment: .top, spacing: 10) {
+            AvatarView(name: group.outbound ? "You" : group.senderName, handle: group.senderHandle, size: 26)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(group.outbound ? "You" : group.senderName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(Theme.textPrimary)
+                    Text(group.startedAt.clockLabel)
+                        .font(.system(size: 11))
                         .foregroundStyle(Theme.textTertiary)
-                        .padding(.trailing, 3)
                 }
-            } else {
-                AvatarView(name: group.senderName, handle: group.senderHandle, size: 32)
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(spacing: 6) {
-                        Text(group.senderName)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.senderColor(for: group.senderHandle))
-                        Text(group.startedAt.clockLabel)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Theme.textTertiary)
-                    }
-                    ForEach(group.messages) { message in
-                        ChatBubble(message: message, outbound: false)
-                            .id(message.id)
-                    }
+                ForEach(group.messages) { message in
+                    ChatLine(message: message)
+                        .id(message.id)
                 }
-                Spacer(minLength: 60)
             }
+            Spacer(minLength: 0)
         }
-        .padding(.vertical, 4)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .modifier(HoverRow())
     }
 }
 
-private struct ChatBubble: View {
-    let message: Message
-    let outbound: Bool
+private struct HoverRow: ViewModifier {
+    @State private var hovering = false
 
-    /// Media messages carry the filename as their body; showing it above the
-    /// image is just noise.
+    func body(content: Content) -> some View {
+        content
+            .background(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+                .fill(hovering ? Theme.hover : .clear))
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct ChatLine: View {
+    let message: Message
+
     private var parts: (quote: String?, text: String) {
         MessageText.splitReply(MessageText.plain(message.body))
     }
 
-    private var text: String { parts.text }
-
     private var showsBody: Bool {
-        !text.isEmpty
-            && !message.attachments.contains { $0.filename == text }
+        !parts.text.isEmpty && !message.attachments.contains { $0.filename == parts.text }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
             if let quote = parts.quote {
-                ReplyQuote(text: quote, outbound: outbound)
+                ReplyQuote(text: quote, outbound: false)
             }
             if showsBody {
-                if text.isEmojiOnly && parts.quote == nil {
-                    Text(text)
-                        .font(.system(size: 36))
-                } else {
-                    Text(text)
-                        .font(.system(size: 14.5))
-                        .lineSpacing(3)
-                        .foregroundStyle(outbound ? .white : Theme.textPrimary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text(parts.text)
+                    .font(.system(size: parts.text.isEmojiOnly && parts.quote == nil ? 30 : 14))
+                    .lineSpacing(2.5)
+                    .foregroundStyle(Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 720, alignment: .leading)
             }
-
             if !message.attachments.isEmpty {
-                AttachmentChips(attachments: message.attachments, tinted: outbound)
+                AttachmentChips(attachments: message.attachments, tinted: false)
             }
         }
-        .padding(.horizontal, bare ? 2 : 11)
-        .padding(.vertical, bare ? 0 : 7)
-        .background {
-            if !bare {
-                if outbound {
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(Theme.accentGradient)
-                } else {
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(Theme.bubbleIncoming)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .stroke(Theme.divider, lineWidth: 0.5)
-                        )
-                }
-            }
-        }
-        .frame(maxWidth: 640, alignment: outbound ? .trailing : .leading)
     }
-
-    private var bare: Bool { text.isEmojiOnly && parts.quote == nil }
 }
 
 // MARK: - Email rendering
 
-/// Mail keeps a document register: a full header per message, the body on an
-/// open card, subjects surfaced when they differ from the thread's.
 private struct EmailGroup: View {
     let group: ThreadView.MessageGroup
     let threadTitle: String
 
     var body: some View {
         ForEach(group.messages) { message in
-            HStack(alignment: .top, spacing: 10) {
+            EmailMessage(message: message, threadTitle: threadTitle)
+                .id(message.id)
+        }
+    }
+}
+
+private struct EmailMessage: View {
+    let message: Message
+    let threadTitle: String
+    @State private var height: CGFloat = 120
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
                 AvatarView(name: message.senderName, handle: message.senderHandle, size: 30)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 7) {
-                        Text(message.senderName)
-                            .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(message.outbound ? "You" : message.senderName)
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(Theme.textPrimary)
-                        if message.outbound {
-                            Text("You")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(Theme.accent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                        .fill(Theme.accent.opacity(0.13))
-                                )
-                        }
-                        Spacer()
-                        Text(message.sentAt.clockLabel)
-                            .font(.system(size: 10.5))
+                        Text(message.senderHandle)
+                            .font(.omniMeta)
                             .foregroundStyle(Theme.textTertiary)
+                            .lineLimit(1)
                     }
-
                     if let subject = message.subject,
                        MIMEParser.normalizeSubject(subject) != threadTitle {
-                        Text(subject)
-                            .font(.omniTitle)
-                            .foregroundStyle(Theme.textPrimary)
-                    }
-
-                    Text(message.body)
-                        .font(.system(size: 14))
-                        .lineSpacing(3.5)
-                        .foregroundStyle(Theme.textPrimary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if !message.attachments.isEmpty {
-                        AttachmentChips(attachments: message.attachments, tinted: false)
-                            .padding(.top, 2)
+                        Text(subject).font(.omniMeta).foregroundStyle(Theme.textSecondary).lineLimit(1)
                     }
                 }
+                Spacer()
+                Text(message.sentAt.clockLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.textTertiary)
             }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(message.outbound ? Theme.accent.opacity(0.06) : Theme.hover.opacity(0.6))
-            )
-            .padding(.vertical, 4)
-            .id(message.id)
+
+            if let html = message.html {
+                HTMLEmailView(html: html, height: $height)
+                    .frame(height: height)
+                    .frame(maxWidth: .infinity)
+                    .padding(14)
+                    .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Theme.divider))
+            } else {
+                Text(MIMEParser.cleanPlain(message.body))
+                    .font(.system(size: 14))
+                    .lineSpacing(3.5)
+                    .foregroundStyle(Theme.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 720, alignment: .leading)
+            }
+
+            if !message.attachments.isEmpty {
+                AttachmentChips(attachments: message.attachments, tinted: false)
+            }
         }
+        .padding(.vertical, 14)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.divider).frame(height: 1) }
     }
 }
 

@@ -6,6 +6,7 @@ import Foundation
 public struct ParsedEmail: Sendable {
     public var headers: [String: [String]] = [:]
     public var text: String = ""
+    public var html: String?
     public var attachments: [Attachment] = []
 
     public func header(_ name: String) -> String? {
@@ -62,10 +63,12 @@ public enum MIMEParser {
         let contentType = email.header("content-type") ?? "text/plain"
         let encoding = email.header("content-transfer-encoding") ?? "7bit"
         var attachments: [Attachment] = []
+        var html: String?
         email.text = extractText(
-            body: bodyData, contentType: contentType, encoding: encoding, attachments: &attachments
+            body: bodyData, contentType: contentType, encoding: encoding, attachments: &attachments, html: &html
         )
         email.attachments = attachments
+        email.html = html
         return email
     }
 
@@ -119,6 +122,13 @@ public enum MIMEParser {
     static func extractText(
         body: Data, contentType: String, encoding: String, attachments: inout [Attachment]
     ) -> String {
+        var html: String?
+        return extractText(body: body, contentType: contentType, encoding: encoding, attachments: &attachments, html: &html)
+    }
+
+    static func extractText(
+        body: Data, contentType: String, encoding: String, attachments: inout [Attachment], html: inout String?
+    ) -> String {
         let type = contentType.lowercased()
 
         if type.hasPrefix("multipart/"), let boundary = parameter("boundary", in: contentType) {
@@ -146,7 +156,7 @@ public enum MIMEParser {
                 }
 
                 let text = extractText(
-                    body: partBody, contentType: partType, encoding: partEncoding, attachments: &attachments
+                    body: partBody, contentType: partType, encoding: partEncoding, attachments: &attachments, html: &html
                 )
                 if !text.isEmpty {
                     alternatives.append((partType.lowercased(), text))
@@ -155,7 +165,7 @@ public enum MIMEParser {
 
             // Prefer text/plain; fall back to the first thing that produced text.
             if let plain = alternatives.first(where: { $0.type.hasPrefix("text/plain") }) {
-                return plain.text
+                return cleanPlain(plain.text)
             }
             return alternatives.first?.text ?? ""
         }
@@ -165,6 +175,7 @@ public enum MIMEParser {
         let text = decodeString(decoded, charset: charset)
 
         if type.hasPrefix("text/html") {
+            if html == nil { html = text }
             return htmlToText(text)
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -414,6 +425,21 @@ public enum MIMEParser {
             if let date = formatter.date(from: cleaned) { return date }
         }
         return nil
+    }
+
+    public static func cleanPlain(_ text: String) -> String {
+        var t = text.replacingOccurrences(of: "\r\n", with: "\n")
+        t = t.replacingOccurrences(of: "\\[\\s*([^\\]\\[]*?)\\s*\\]\\(\\s*https?://[^)]{0,800}\\)", with: "$1", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\]\\(\\s*https?://[^)]{0,800}\\)", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\(\\s*https?://[^)]{30,800}\\)", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?m)^[ \\t]*[\\[\\]][ \\t]*$", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "<https?://[^>\\s]{40,}>", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?m)^[ \\t]*[-=_*]{8,}[ \\t]*$", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?m)^[ \\t]+", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "[\\u200B-\\u200D\\u2060\\uFEFF\\u034F\\u00AD]", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?m)^[ \\t]*$\\n", with: "\n", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Crude but predictable: strip scripts and tags, unescape the common
