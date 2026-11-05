@@ -261,85 +261,135 @@ struct ThreadView: View {
         return model.outboxItems.last { $0.status == .pending && $0.conversationExternalID == c.externalID }
     }
 
+    private var drafting: Bool {
+        model.suggestingFor == model.selectedConversation?.id && model.assistant.isRunning
+    }
+
     private var composer: some View {
         let z = Zoom.shared.factor
-        return VStack(spacing: 10) {
-            if let item = suggestion {
-                HStack(spacing: 12) {
-                    Image(systemName: "pencil.line").font(.ui(size: 14)).foregroundStyle(Theme.textTertiary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Suggested").font(.ui(size: 12)).foregroundStyle(Theme.textTertiary)
-                        Text(item.body).font(.ui(size: 14.5)).foregroundStyle(Theme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    Button("Edit") { draft = item.body; model.rejectOutbox(item.id); composerFocused = true }
-                        .buttonStyle(PillStyle())
-                    Button("Discard") { model.rejectOutbox(item.id) }
-                        .buttonStyle(PillStyle())
-                    Button { model.approveOutbox(item.id) } label: {
-                        Text("Send").font(.ui(size: 13.5, weight: .semibold))
-                            .foregroundStyle(Theme.primaryForeground)
-                            .padding(.horizontal, 14 * z).padding(.vertical, 6 * z)
-                            .background(Capsule().fill(Theme.primary))
-                    }
-                    .buttonStyle(.plain)
+        let info = model.selectedConversation.map(source)
+        let ghost = draft.isEmpty ? suggestion : nil
+        return VStack(alignment: .leading, spacing: 8 * z) {
+            HStack(spacing: 8 * z) {
+                if let info {
+                    SourceDot(info: info, size: 30 * z)
+                        .help("Sending via \(info.name)")
                 }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Theme.inputBorder, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
-            } else if model.suggestingFor == model.selectedConversation?.id && model.assistant.isRunning {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.mini)
-                    Text("Drafting a reply…").font(.ui(size: 13.5)).foregroundStyle(Theme.textTertiary)
-                    Spacer()
-                }
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Theme.inputBorder, style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
-            }
-            HStack(spacing: 10) {
-                TextField(replyPrompt, text: $draft, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.ui(size: 15))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1...8)
-                    .focused($composerFocused)
-                    .onSubmit(sendDraft)
-                if let c = model.selectedConversation {
-                    Text(source(c).name)
-                        .font(.ui(size: 13))
-                        .foregroundStyle(Theme.textSecondary)
-                        .padding(.horizontal, 12 * z).padding(.vertical, 6 * z)
-                        .background(Capsule().fill(Theme.selected))
-                        .overlay(Capsule().strokeBorder(Theme.inputBorder))
-                }
-                Button(action: sendDraft) {
-                    Group {
-                        if model.isSending {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.up").font(.ui(size: 15, weight: .bold))
+                ZStack(alignment: .leading) {
+                    if let ghost {
+                        HStack(spacing: 7) {
+                            Text(ghost.body)
+                                .lineLimit(1)
+                                .foregroundStyle(LinearGradient(colors: [Theme.textTertiary, Theme.ai.opacity(0.85)],
+                                                                startPoint: .leading, endPoint: .trailing))
+                            KeyHint(text: "⇥")
                         }
+                        .font(.ui(size: 14.5))
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                    } else if draft.isEmpty && drafting {
+                        ShimmerText(text: "Drafting a reply…", active: true)
+                            .allowsHitTesting(false)
                     }
-                    .frame(width: 36 * z, height: 36 * z)
-                    .foregroundStyle(Theme.primaryForeground)
-                    .background(Circle().fill(Theme.primary.opacity(canSend ? 1 : 0.35)))
+                    TextField(ghost == nil && !drafting ? replyPrompt : "", text: $draft, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.ui(size: 14.5))
+                        .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1...8)
+                        .focused($composerFocused)
+                        .onSubmit(sendDraft)
+                        .onKeyPress(.tab) {
+                            guard draft.isEmpty, let item = suggestion else { return .ignored }
+                            acceptSuggestion(item)
+                            return .handled
+                        }
+                        .onKeyPress(.escape) {
+                            guard draft.isEmpty, let item = suggestion else { return .ignored }
+                            model.rejectOutbox(item.id)
+                            return .handled
+                        }
                 }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canSend)
-                .help("Send")
+                .frame(minHeight: 30 * z)
+                if let ghost {
+                    HStack(spacing: 4) {
+                        Button("Edit") { acceptSuggestion(ghost) }
+                        Button("Discard") { model.rejectOutbox(ghost.id) }
+                    }
+                    .buttonStyle(GhostButtonStyle())
+                    .transition(.opacity.combined(with: .move(edge: .trailing)))
+                }
+                sendButton(info: info, ghost: ghost)
             }
-            .padding(.leading, 20 * z)
-            .padding(.trailing, 8 * z)
-            .padding(.vertical, 8 * z)
-            .background(RoundedRectangle(cornerRadius: 28 * z, style: .continuous).fill(Theme.field))
-            .overlay(RoundedRectangle(cornerRadius: 28 * z, style: .continuous).strokeBorder(Theme.inputBorder))
+            .padding(.horizontal, 9 * z)
+            .padding(.vertical, 9 * z)
+            .background(RoundedRectangle(cornerRadius: 15 * z, style: .continuous)
+                .fill(composerFocused ? Theme.raised : Theme.field))
+            .overlay(RoundedRectangle(cornerRadius: 15 * z, style: .continuous).strokeBorder(Theme.inputBorder))
+            .glowRing(cornerRadius: 15 * z, active: !draft.isEmpty, aurora: true, visible: composerFocused)
+            HStack(spacing: 14) {
+                if ghost != nil {
+                    keyLabel("⇥", "accept")
+                    keyLabel("esc", "discard")
+                }
+                keyLabel("/", "ask Birdsong")
+                keyLabel("↵", "send")
+                keyLabel("⌥↵", "new line")
+            }
+            .foregroundStyle(composerFocused ? Theme.textTertiary : Theme.textQuaternary)
+            .padding(.horizontal, 6)
         }
         .padding(.horizontal, 24)
         .padding(.top, 6)
-        .padding(.bottom, 20)
+        .padding(.bottom, 16)
+        .animation(.spring(response: 0.4, dampingFraction: 0.82), value: draft.isEmpty)
+        .animation(.easeOut(duration: 0.2), value: ghost?.id)
+        .animation(.easeOut(duration: 0.2), value: composerFocused)
+    }
+
+    private func keyLabel(_ key: String, _ label: String) -> some View {
+        HStack(spacing: 5) {
+            KeyHint(text: key)
+            Text(label).font(.ui(size: 11))
+        }
+    }
+
+    private func sendButton(info: SourceInfo?, ghost: OutboxItem?) -> some View {
+        let z = Zoom.shared.factor
+        let wide = canSend
+        return Button {
+            if draft.isEmpty, let ghost { model.approveOutbox(ghost.id) } else { sendDraft() }
+        } label: {
+            HStack(spacing: 6) {
+                if model.isSending {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.right").font(.ui(size: 13, weight: .semibold))
+                }
+                if wide {
+                    Text(info.map { $0.name.count < 14 ? "Send via \($0.name)" : "Send" } ?? "Send")
+                        .font(.ui(size: 12.5, weight: .medium))
+                        .fixedSize()
+                        .transition(.opacity.combined(with: .scale(scale: 0.8, anchor: .leading)))
+                }
+            }
+            .padding(.horizontal, wide ? 12 * z : 0)
+            .frame(minWidth: 32 * z, minHeight: 32 * z)
+            .foregroundStyle(wide || ghost != nil ? Theme.primaryForeground : Theme.textTertiary)
+            .background(RoundedRectangle(cornerRadius: 10 * z, style: .continuous)
+                .fill(wide || ghost != nil ? Theme.primary : Theme.muted))
+            .shadow(color: wide ? Theme.primary.opacity(0.15) : .clear, radius: 8, y: 2)
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.return, modifiers: .command)
+        .disabled(!canSend && ghost == nil)
+        .help(ghost != nil && draft.isEmpty ? "Send the suggested reply" : "Send")
+        .animation(.spring(response: 0.45, dampingFraction: 0.72), value: wide)
+    }
+
+    private func acceptSuggestion(_ item: OutboxItem) {
+        draft = item.body
+        model.rejectOutbox(item.id)
+        composerFocused = true
     }
 
     private var replyPrompt: String {
@@ -840,6 +890,45 @@ struct ShimmerText: View {
             }
         } else {
             label.foregroundStyle(Theme.ai)
+        }
+    }
+}
+
+struct SourceDot: View {
+    let info: SourceInfo
+    var size: CGFloat = 30
+    @State private var hovering = false
+
+    var body: some View {
+        Circle()
+            .fill(Color(hexString: info.colorHex))
+            .frame(width: size, height: size)
+            .overlay(Image(systemName: info.symbol).font(.system(size: size * 0.42, weight: .bold)).foregroundStyle(.white))
+            .overlay(Circle().strokeBorder(.white.opacity(0.15)))
+            .scaleEffect(hovering ? 1.08 : 1)
+            .animation(.spring(response: 0.3, dampingFraction: 0.6), value: hovering)
+            .onHover { hovering = $0 }
+    }
+}
+
+struct GhostButtonStyle: ButtonStyle {
+    func makeBody(configuration: ButtonStyleConfiguration) -> some View {
+        GhostButton(configuration: configuration)
+    }
+
+    private struct GhostButton: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .font(.ui(size: 12, weight: .medium))
+                .foregroundStyle(hovering ? Theme.textPrimary : Theme.textSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24 * Zoom.shared.factor)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(hovering ? Theme.selected : .clear))
+                .scaleEffect(configuration.isPressed ? 0.96 : 1)
+                .onHover { hovering = $0 }
         }
     }
 }
