@@ -10,6 +10,7 @@ struct OutboxView: View {
     @State private var editText = ""
     @State private var exit: Edge = .trailing
     @State private var fanned = false
+    @State private var showHistory = false
     @FocusState private var editorFocused: Bool
 
     private var pending: [OutboxItem] { model.outboxItems.filter { $0.status == .pending } }
@@ -36,7 +37,7 @@ struct OutboxView: View {
             if !history.isEmpty { recent }
             Spacer(minLength: 0)
         }
-        .frame(minWidth: 540, minHeight: 520)
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 440)
         .background(
             RadialGradient(colors: [Theme.ai.opacity(0.10), .clear], center: .bottom, startRadius: 0, endRadius: 420)
                 .background(Theme.page)
@@ -59,14 +60,9 @@ struct OutboxView: View {
             Text(deck.isEmpty ? "No drafts waiting" : "\(deck.count) \(deck.count == 1 ? "draft" : "drafts") waiting")
                 .font(.ui(size: 14, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
-            if !deck.isEmpty {
-                Text("· nothing sends without you").font(.ui(size: 12)).foregroundStyle(Theme.textQuaternary)
-            }
             Spacer()
-            HStack(spacing: 4) {
-                ForEach(0..<min(deck.count, 8), id: \.self) { i in
-                    Capsule().fill(i == 0 ? Theme.textPrimary : Theme.inputBorder).frame(width: 16, height: 3)
-                }
+            if deck.count > 1 {
+                Text("1 of \(deck.count)").font(.ui(size: 12)).monospacedDigit().foregroundStyle(Theme.textTertiary)
             }
             Button("Done") { dismiss() }
                 .buttonStyle(GhostButtonStyle())
@@ -91,7 +87,7 @@ struct OutboxView: View {
                         removal: .move(edge: exit).combined(with: .opacity)))
             }
         }
-        .frame(width: 460 * z)
+        .frame(width: 440 * z)
         .padding(.bottom, fanned ? 60 : 24)
         .onHover { h in withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) { fanned = h } }
         .animation(.spring(response: 0.45, dampingFraction: 0.82), value: deck.map(\.id))
@@ -100,7 +96,7 @@ struct OutboxView: View {
     private func card(_ item: OutboxItem, depth: Int) -> some View {
         let info = SourceInfo.of(title: item.conversationTitle, kind: item.envelope == nil ? .matrix : .email,
                                  accountLabel: item.network ?? "Mail", accountColor: "#9B9A97")
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
                 SourceAvatar(name: info.title, handle: item.conversationExternalID, info: info, size: 28)
@@ -126,9 +122,8 @@ struct OutboxView: View {
                     .padding(.top, 10)
             } else {
                 Text(item.body)
-                    .font(.ui(size: 14.5))
-                    .tracking(-0.1)
-                    .lineSpacing(3)
+                    .font(.ui(size: 13.5))
+                    .lineSpacing(2.5)
                     .foregroundStyle(depth == 0 ? Theme.textPrimary : Theme.textTertiary)
                     .lineLimit(depth == 0 ? 8 : 1)
                     .textSelection(.enabled)
@@ -152,32 +147,24 @@ struct OutboxView: View {
     private func actions(_ item: OutboxItem) -> some View {
         HStack(spacing: 6) {
             if editing == item.id {
-                DeckButton(title: "Cancel", icon: "xmark", hint: "esc") { editing = nil }
-                DeckButton(title: "Save", icon: "checkmark", hint: "⌘S") {
+                Spacer()
+                DeckButton(title: "Cancel") { editing = nil }
+                DeckButton(title: "Save") {
                     let body = editText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !body.isEmpty, body != item.body { model.editOutbox(item.id, body: body) }
                     editing = nil
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                DeckButton(title: "Save and send", icon: "arrow.right", primary: true) {
-                    let body = editText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !body.isEmpty else { return }
-                    editing = nil
-                    if body != item.body {
-                        model.editOutbox(item.id, body: body)
-                        Task { try? await Task.sleep(for: .milliseconds(250)); send(item) }
-                    } else {
-                        send(item)
-                    }
-                }
             } else {
-                DeckButton(title: "Discard", icon: "arrow.left", hint: "←", destructive: true) { discard(item) }
-                DeckButton(title: "Edit", icon: "pencil", hint: "E") { beginEdit(item) }
-                DeckButton(title: "Send", icon: "arrow.right", hint: "→", primary: true) { send(item) }
+                DeckButton(title: "Discard", icon: "xmark", destructive: true) { discard(item) }
+                DeckButton(title: "Edit", icon: "pencil") { beginEdit(item) }
+                Spacer()
+                DeckButton(title: "Send", icon: "arrow.up", primary: true) { send(item) }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.divider).frame(height: 1) }
     }
 
     private var keys: some View {
@@ -197,21 +184,47 @@ struct OutboxView: View {
     }
 
     private var recent: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Recent").font(.ui(size: 11, weight: .medium)).foregroundStyle(Theme.textQuaternary).padding(.bottom, 2)
-            ForEach(history) { item in
-                HStack(spacing: 8) {
-                    Text(SourceInfo.of(title: item.conversationTitle, kind: .matrix, accountLabel: "", accountColor: "#999").title)
-                        .font(.ui(size: 12.5, weight: .medium)).foregroundStyle(Theme.textSecondary).lineLimit(1)
-                    Text(item.body).font(.ui(size: 12.5)).foregroundStyle(Theme.textTertiary).lineLimit(1)
-                    Spacer(minLength: 6)
-                    status(item)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { showHistory.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right").font(.ui(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(showHistory ? 90 : 0))
+                    Text("History").font(.ui(size: 11.5, weight: .medium))
+                    Text("\(history.count)").font(.ui(size: 11.5)).monospacedDigit().foregroundStyle(Theme.textQuaternary)
                 }
-                .help(item.error ?? "")
+                .foregroundStyle(Theme.textTertiary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showHistory {
+                ForEach(history) { item in
+                    HStack(spacing: 8) {
+                        Circle().fill(statusColor(item.status)).frame(width: 5, height: 5)
+                        Text(SourceInfo.of(title: item.conversationTitle, kind: .matrix, accountLabel: "", accountColor: "#999").title)
+                            .font(.ui(size: 12, weight: .medium)).foregroundStyle(Theme.textSecondary).lineLimit(1)
+                            .frame(maxWidth: 170, alignment: .leading)
+                        Text(item.body).font(.ui(size: 12)).foregroundStyle(Theme.textTertiary).lineLimit(1)
+                        Spacer(minLength: 6)
+                        status(item)
+                    }
+                    .help(item.error ?? "")
+                    .transition(.opacity)
+                }
             }
         }
-        .padding(.horizontal, 26)
-        .padding(.top, 28)
+        .padding(.horizontal, 24)
+        .padding(.top, 24)
+        .padding(.bottom, 16)
+    }
+
+    private func statusColor(_ s: OutboxStatus) -> Color {
+        switch s {
+        case .sent: Theme.live
+        case .failed: Theme.destructive
+        default: Theme.textQuaternary
+        }
     }
 
     private func status(_ item: OutboxItem) -> some View {
@@ -264,8 +277,7 @@ struct OutboxView: View {
 
 private struct DeckButton: View {
     let title: String
-    let icon: String
-    var hint: String?
+    var icon: String?
     var primary = false
     var destructive = false
     let action: () -> Void
@@ -274,23 +286,20 @@ private struct DeckButton: View {
     var body: some View {
         let z = Zoom.shared.factor
         Button(action: action) {
-            HStack(spacing: 6) {
-                if !primary { Image(systemName: icon).font(.ui(size: 12, weight: .medium)).offset(x: hovering ? -2 : 0) }
+            HStack(spacing: 5) {
+                if let icon { Image(systemName: icon).font(.ui(size: 11, weight: .semibold)) }
                 Text(title).font(.ui(size: 12.5, weight: .medium))
-                if let hint { KeyHint(text: hint).opacity(primary ? 0.6 : 1) }
-                if primary { Image(systemName: icon).font(.ui(size: 12, weight: .semibold)).offset(x: hovering ? 3 : 0) }
             }
-            .foregroundStyle(primary ? Theme.primaryForeground : (destructive && hovering ? Theme.destructive : Theme.textPrimary))
-            .frame(maxWidth: .infinity)
-            .frame(height: 32 * z)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(primary ? Theme.primary : (destructive && hovering ? Theme.destructive.opacity(0.08) : (hovering ? Theme.selected : Theme.field))))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(primary ? .clear : (destructive && hovering ? Theme.destructive.opacity(0.35) : Theme.inputBorder)))
+            .foregroundStyle(primary ? Theme.primaryForeground : (destructive && hovering ? Theme.destructive : (hovering ? Theme.textPrimary : Theme.textSecondary)))
+            .padding(.horizontal, primary ? 14 : 10)
+            .frame(height: 28 * z)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(primary ? Theme.primary : (hovering ? (destructive ? Theme.destructive.opacity(0.08) : Theme.selected) : .clear)))
+            .scaleEffect(hovering && primary ? 1.03 : 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .animation(.spring(response: 0.3, dampingFraction: 0.6), value: hovering)
+        .animation(.spring(response: 0.25, dampingFraction: 0.7), value: hovering)
     }
 }
