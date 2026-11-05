@@ -3,7 +3,34 @@ import OmniboxKit
 
 struct ThreadView: View {
     @Bindable var model: AppModel
-    @State private var draft = ""
+    @State private var emojiIndex = 0
+    @State private var dismissedToken: String?
+
+    private var draft: String {
+        get { model.selectedConversationID.flatMap { model.composerDrafts[$0] } ?? "" }
+        nonmutating set {
+            guard let id = model.selectedConversationID else { return }
+            model.composerDrafts[id] = newValue.isEmpty ? nil : newValue
+        }
+    }
+
+    private var draftBinding: Binding<String> {
+        Binding(get: { draft }, set: { draft = $0 })
+    }
+
+    private var emojiToken: String? {
+        guard let t = EmojiSearch.activeToken(in: draft), t != dismissedToken else { return nil }
+        return t
+    }
+
+    private var emojiMatches: [EmojiMatch] {
+        emojiToken.map { EmojiSearch.matches($0, limit: 6) } ?? []
+    }
+
+    private func insertEmoji(_ match: EmojiMatch) {
+        draft = EmojiSearch.replacingToken(in: draft, with: match.emoji)
+        emojiIndex = 0
+    }
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -15,7 +42,6 @@ struct ThreadView: View {
                     transcript(conversation)
                     composer
                 }
-                .onChange(of: conversation.id) { _, _ in draft = "" }
             } else {
                 emptyState
             }
@@ -292,22 +318,46 @@ struct ThreadView: View {
                         ShimmerText(text: "Drafting a reply…", active: true)
                             .allowsHitTesting(false)
                     }
-                    TextField(ghost == nil && !drafting ? replyPrompt : "", text: $draft, axis: .vertical)
+                    TextField(ghost == nil && !drafting ? replyPrompt : "", text: draftBinding, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.ui(size: 14.5))
                         .foregroundStyle(Theme.textPrimary)
                         .lineLimit(1...8)
                         .focused($composerFocused)
                         .onSubmit(sendDraft)
+                        .onKeyPress(.upArrow) {
+                            guard !emojiMatches.isEmpty else { return .ignored }
+                            emojiIndex = (emojiIndex - 1 + emojiMatches.count) % emojiMatches.count
+                            return .handled
+                        }
+                        .onKeyPress(.downArrow) {
+                            guard !emojiMatches.isEmpty else { return .ignored }
+                            emojiIndex = (emojiIndex + 1) % emojiMatches.count
+                            return .handled
+                        }
+                        .onKeyPress(.return) {
+                            let m = emojiMatches
+                            guard !m.isEmpty else { return .ignored }
+                            insertEmoji(m[min(emojiIndex, m.count - 1)])
+                            return .handled
+                        }
                         .onKeyPress(.tab) {
+                            let m = emojiMatches
+                            if !m.isEmpty { insertEmoji(m[min(emojiIndex, m.count - 1)]); return .handled }
                             guard draft.isEmpty, let item = suggestion else { return .ignored }
                             acceptSuggestion(item)
                             return .handled
                         }
                         .onKeyPress(.escape) {
+                            if let t = emojiToken { dismissedToken = t; return .handled }
                             guard draft.isEmpty, let item = suggestion else { return .ignored }
                             model.rejectOutbox(item.id)
                             return .handled
+                        }
+                        .onChange(of: draft) { _, new in
+                            if let expanded = EmojiSearch.expandClosedShortcode(new) { draft = expanded }
+                            emojiIndex = 0
+                            if EmojiSearch.activeToken(in: new) == nil { dismissedToken = nil }
                         }
                 }
                 .frame(minHeight: 30 * z)
@@ -327,6 +377,17 @@ struct ThreadView: View {
                 .fill(composerFocused ? Theme.raised : Theme.field))
             .overlay(RoundedRectangle(cornerRadius: 15 * z, style: .continuous).strokeBorder(Theme.inputBorder))
             .glowRing(cornerRadius: 15 * z, active: !draft.isEmpty, aurora: true, visible: composerFocused)
+            .overlay(alignment: .topLeading) {
+                let m = emojiMatches
+                if !m.isEmpty {
+                    EmojiPopover(matches: m, query: emojiToken ?? "", selected: min(emojiIndex, m.count - 1),
+                                 onHover: { emojiIndex = $0 }, onPick: insertEmoji)
+                        .alignmentGuide(.top) { d in d[.bottom] + 8 }
+                        .padding(.leading, 40 * z)
+                        .transition(.scale(scale: 0.96, anchor: .bottomLeading).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.85), value: emojiMatches.isEmpty)
             HStack(spacing: 14) {
                 if ghost != nil {
                     keyLabel("⇥", "accept")
@@ -925,5 +986,49 @@ struct GhostButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed ? 0.96 : 1)
                 .onHover { hovering = $0 }
         }
+    }
+}
+
+struct EmojiPopover: View {
+    let matches: [EmojiMatch]
+    let query: String
+    let selected: Int
+    let onHover: (Int) -> Void
+    let onPick: (EmojiMatch) -> Void
+
+    var body: some View {
+        let z = Zoom.shared.factor
+        VStack(alignment: .leading, spacing: 1) {
+            Text("Emoji matching :\(query)")
+                .font(.ui(size: 11, weight: .medium))
+                .foregroundStyle(Theme.textQuaternary)
+                .padding(.horizontal, 10)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
+            ForEach(Array(matches.enumerated()), id: \.element) { i, m in
+                HStack(spacing: 10) {
+                    Text(m.emoji).font(.system(size: 18 * z))
+                    Text(":\(m.name):")
+                        .font(.ui(size: 12.5, weight: i == selected ? .medium : .regular))
+                        .foregroundStyle(i == selected ? Theme.textPrimary : Theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if i == selected { KeyHint(text: "⇥") }
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30 * z)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(i == selected ? Theme.selected : .clear))
+                .contentShape(Rectangle())
+                .onHover { if $0 { onHover(i) } }
+                .onTapGesture { onPick(m) }
+            }
+        }
+        .padding(4)
+        .frame(width: 280 * z, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(.regularMaterial))
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Theme.raised.opacity(0.6)))
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Theme.inputBorder))
+        .shadow(color: .black.opacity(0.35), radius: 18, y: 10)
+        .animation(.easeOut(duration: 0.12), value: selected)
     }
 }

@@ -101,6 +101,7 @@ final class AppModel {
     }
 
     var suggestingFor: String?
+    var composerDrafts: [String: String] = [:]
 
     enum InlineSummary: Equatable {
         case loading
