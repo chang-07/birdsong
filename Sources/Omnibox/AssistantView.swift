@@ -67,7 +67,7 @@ struct AssistantView: View {
         }
         .padding(.horizontal, 40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AuroraBackground())
+        .background(MoonriseBackground(energy: assistant.isRunning ? 1 : (focused && !draft.isEmpty ? 0.5 : 0)))
     }
 
     private var greeting: String {
