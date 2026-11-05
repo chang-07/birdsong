@@ -88,8 +88,9 @@ struct SidebarView: View {
         }
         .foregroundStyle(Theme.textPrimary)
         .padding(.horizontal, 8)
-        .padding(.top, 10)
+        .padding(.top, 40)
         .padding(.bottom, 12)
+        .background(WindowDragArea())
     }
 
     @ViewBuilder

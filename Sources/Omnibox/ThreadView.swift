@@ -15,7 +15,6 @@ struct ThreadView: View {
                     transcript(conversation)
                     composer
                 }
-                .navigationTitle(source(conversation).title)
                 .onChange(of: conversation.id) { _, _ in draft = "" }
             } else {
                 emptyState
@@ -56,56 +55,58 @@ struct ThreadView: View {
 
     private func header(_ conversation: Conversation) -> some View {
         let info = source(conversation)
-        return Color.clear.frame(height: 0)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                HStack(spacing: 8) {
-                    AvatarView(name: info.title, handle: conversation.externalID, size: 23)
-                    Text(info.title)
-                        .font(.ui(size: 15, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
-                        .font(.ui(size: 14))
-                        .foregroundStyle(Theme.textTertiary)
-                        .lineLimit(1)
-                }
-                .padding(.leading, 4)
+        return HStack(spacing: 10) {
+            SourceAvatar(name: info.title, handle: conversation.externalID, info: info, size: 28 * Zoom.shared.factor)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(info.title)
+                    .font(.ui(size: 13.5, weight: .semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1)
+                Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Theme.textTertiary)
+                    .lineLimit(1)
             }
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 2) {
-                    UnfoldAction(title: "Summarize", icon: "text.alignleft", hint: "⇧⌘S", ai: true,
-                                 pressed: model.inlineSummaries[conversation.id] != nil) {
-                        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
-                            if model.inlineSummaries[conversation.id] == nil { model.summarizeInline(conversation) }
-                            else { model.inlineSummaries[conversation.id] = nil }
-                        }
-                    }
-                    .keyboardShortcut("s", modifiers: [.command, .shift])
-                    if conversation.kind != .email {
-                        UnfoldAction(title: "Suggest reply", icon: "sparkles", hint: "⇧⌘R", ai: true,
-                                     pressed: model.suggestingFor == conversation.id && model.assistant.isRunning) {
-                            model.suggestReply(for: conversation)
-                        }
-                        .keyboardShortcut("r", modifiers: [.command, .shift])
-                        .disabled(model.assistant.isRunning)
-                    }
-                    Rectangle().fill(Theme.inputBorder).frame(width: 1, height: 16).padding(.horizontal, 6)
-                    UnfoldAction(title: conversation.unreadCount > 0 ? "Mark read" : "Mark unread",
-                                 icon: conversation.unreadCount > 0 ? "checkmark" : "envelope.badge", hint: "⇧⌘U") {
-                        model.toggleRead()
-                    }
-                    UnfoldAction(title: conversation.archived ? "Move to Inbox" : "Archive",
-                                 icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: "⌘⌫") {
-                        model.toggleArchived()
-                    }
-                    UnfoldAction(title: conversation.muted ? "Unmute" : "Mute",
-                                 icon: conversation.muted ? "bell.slash" : "bell", hint: "⇧⌘M") {
-                        model.toggleMuted()
-                    }
+            .layoutPriority(1)
+            Spacer(minLength: 12)
+        HStack(spacing: 2) {
+            UnfoldAction(title: "Summarize", icon: "text.alignleft", hint: "⇧⌘S", ai: true,
+                         pressed: model.inlineSummaries[conversation.id] != nil) {
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                    if model.inlineSummaries[conversation.id] == nil { model.summarizeInline(conversation) }
+                    else { model.inlineSummaries[conversation.id] = nil }
                 }
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            if conversation.kind != .email {
+                UnfoldAction(title: "Suggest reply", icon: "sparkles", hint: "⇧⌘R", ai: true,
+                             pressed: model.suggestingFor == conversation.id && model.assistant.isRunning) {
+                    model.suggestReply(for: conversation)
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(model.assistant.isRunning)
+            }
+            Rectangle().fill(Theme.inputBorder).frame(width: 1, height: 16).padding(.horizontal, 6)
+            UnfoldAction(title: conversation.unreadCount > 0 ? "Mark read" : "Mark unread",
+                         icon: conversation.unreadCount > 0 ? "checkmark" : "envelope.badge", hint: "⇧⌘U") {
+                model.toggleRead()
+            }
+            UnfoldAction(title: conversation.archived ? "Move to Inbox" : "Archive",
+                         icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: "⌘⌫") {
+                model.toggleArchived()
+            }
+            UnfoldAction(title: conversation.muted ? "Unmute" : "Mute",
+                         icon: conversation.muted ? "bell.slash" : "bell", hint: "⇧⌘M") {
+                model.toggleMuted()
             }
         }
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .frame(height: 52 * Zoom.shared.factor)
+        .background(WindowDragArea())
+        .background(Theme.page)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.divider).frame(height: 1) }
     }
 
     @ViewBuilder

@@ -29,7 +29,7 @@ struct OmniboxApp: App {
                     }
                 }
         }
-        .windowToolbarStyle(.unified(showsTitle: false))
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {}
 
@@ -82,30 +82,26 @@ struct RootView: View {
     @State private var ticker = Date()
 
     var body: some View {
-        Group {
-            if model.mode == .assistant || model.mode == .calendar {
-                NavigationSplitView {
-                    SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
-                } detail: {
-                    if model.mode == .calendar {
-                        CalendarView(model: model)
-                    } else {
-                        AssistantView(model: model, assistant: model.assistant)
-                    }
-                }
-            } else {
-                NavigationSplitView {
-                    SidebarView(model: model)
-                        .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
-                } content: {
+        NavigationSplitView {
+            SidebarView(model: model)
+                .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
+                .toolbar(removing: .sidebarToggle)
+        } detail: {
+            switch model.mode {
+            case .calendar:
+                CalendarView(model: model)
+            case .assistant:
+                AssistantView(model: model, assistant: model.assistant)
+            case .inbox:
+                HSplitView {
                     ConversationListView(model: model)
-                        .navigationSplitViewColumnWidth(min: 340 * Zoom.shared.factor, ideal: 400 * Zoom.shared.factor, max: 540 * Zoom.shared.factor)
-                } detail: {
+                        .frame(minWidth: 320 * Zoom.shared.factor, idealWidth: 380 * Zoom.shared.factor, maxWidth: 540 * Zoom.shared.factor)
                     ThreadView(model: model)
+                        .frame(minWidth: 420)
                 }
             }
         }
+        .toolbar(.hidden, for: .windowToolbar)
         .background(Theme.page)
         .onChange(of: model.engine?.revision ?? 0) { _, _ in
             model.syncIfNeeded()
