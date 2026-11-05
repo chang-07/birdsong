@@ -187,6 +187,8 @@ final class AppModel {
         }
     }
     private(set) var inboxCount = 0
+    private(set) var chatsUnread = 0
+    private(set) var mailUnread = 0
 
     static func needsYou(_ item: FeedItem) -> Bool {
         guard !item.lastOutbound, !item.conversation.archived, !item.conversation.muted else { return false }
@@ -291,6 +293,8 @@ final class AppModel {
             inboxCount = feed.filter(Self.needsYou).count
             let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
             sources = SourceSummary.build(from: everything)
+            chatsUnread = everything.filter { $0.conversation.kind != .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
+            mailUnread = everything.filter { $0.conversation.kind == .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
             counts = try engine.store.counts()
             if isSearching {
                 searchHits = try engine.store.search(searchText)
