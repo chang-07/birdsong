@@ -103,7 +103,7 @@ struct OutboxView: View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                SourceAvatar(name: info.title, handle: item.conversationExternalID, info: info, size: 28 * z)
+                SourceAvatar(name: info.title, handle: item.conversationExternalID, info: info, size: 28)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(info.title).font(.ui(size: 13.5, weight: .semibold)).foregroundStyle(Theme.textPrimary).lineLimit(1)
                     Text(item.network ?? info.name).font(.ui(size: 11.5)).foregroundStyle(Theme.textTertiary)

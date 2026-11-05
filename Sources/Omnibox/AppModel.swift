@@ -171,10 +171,10 @@ final class AppModel {
     }
 
     var filter: FeedFilter = .all {
-        didSet { mode = .inbox; reload() }
+        didSet { if mode != .inbox { mode = .inbox }; scheduleReload() }
     }
     var accountFilter: String? {
-        didSet { mode = .inbox; reload() }
+        didSet { if mode != .inbox { mode = .inbox }; scheduleReload() }
     }
     enum Tab { case inbox, chats, mail }
     var tab: Tab = .inbox {
@@ -197,7 +197,7 @@ final class AppModel {
     }
 
     var sourceFilter: String? {
-        didSet { mode = .inbox; reload() }
+        didSet { if mode != .inbox { mode = .inbox }; scheduleReload() }
     }
     private(set) var sources: [SourceSummary] = []
     var searchText: String = "" {
@@ -272,12 +272,24 @@ final class AppModel {
         notifyIfNeeded()
     }
 
+    private var reloadQueued = false
+
+    func scheduleReload() {
+        guard !reloadQueued else { return }
+        reloadQueued = true
+        Task { @MainActor in
+            reloadQueued = false
+            reload()
+        }
+    }
+
     func reload() {
         guard let engine else { return }
         do {
-            let feed = try engine.store.feed(
-                FeedQuery(filter: filter, accountID: accountFilter, limit: 300)
-            )
+            let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
+            let feed = filter == .all && accountFilter == nil
+                ? Array(everything.prefix(300))
+                : try engine.store.feed(FeedQuery(filter: filter, accountID: accountFilter, limit: 300))
             var shown = sourceFilter.map { name in
                 feed.filter { name == "Chats" ? $0.conversation.kind != .email : SourceInfo.network(of: $0) == name }
             } ?? feed
@@ -291,7 +303,6 @@ final class AppModel {
             }
             items = shown
             inboxCount = feed.filter(Self.needsYou).count
-            let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
             sources = SourceSummary.build(from: everything)
             chatsUnread = everything.filter { $0.conversation.kind != .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
             mailUnread = everything.filter { $0.conversation.kind == .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count

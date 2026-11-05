@@ -56,7 +56,7 @@ struct ThreadView: View {
     private func header(_ conversation: Conversation) -> some View {
         let info = source(conversation)
         return HStack(spacing: 10) {
-            SourceAvatar(name: info.title, handle: conversation.externalID, info: info, size: 28 * Zoom.shared.factor)
+            SourceAvatar(name: info.title, handle: conversation.externalID, info: info, size: 28)
             VStack(alignment: .leading, spacing: 1) {
                 Text(info.title)
                     .font(.ui(size: 13.5, weight: .semibold))
@@ -435,10 +435,8 @@ private struct DayDivider: View {
         let calendar = Calendar.current
         if calendar.isDateInToday(date) { return "Today" }
         if calendar.isDateInYesterday(date) { return "Yesterday" }
-        let formatter = DateFormatter()
-        formatter.dateFormat = calendar.isDate(date, equalTo: Date(), toGranularity: .year)
-            ? "EEEE, MMM d" : "MMM d, yyyy"
-        return formatter.string(from: date)
+        return (calendar.isDate(date, equalTo: Date(), toGranularity: .year) ? Formatters.longDay : Formatters.longDayYear)
+            .string(from: date)
     }
 }
 
@@ -758,11 +756,7 @@ struct AvatarView: View {
 }
 
 extension Date {
-    var clockLabel: String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "h:mm a"
-        return formatter.string(from: self)
-    }
+    var clockLabel: String { Formatters.time.string(from: self) }
 }
 
 extension String {

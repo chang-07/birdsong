@@ -221,7 +221,7 @@ private struct ConversationRow: View {
         let info = SourceInfo.of(item)
         let z = Zoom.shared.factor
         HStack(alignment: .top, spacing: 11) {
-            AvatarView(name: info.title, handle: item.conversation.externalID, size: 30 * z)
+            AvatarView(name: info.title, handle: item.conversation.externalID, size: 30)
                 .padding(.top, 1)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .center, spacing: 6) {
@@ -324,28 +324,27 @@ private struct SearchRow: View {
     }
 }
 
+enum Formatters {
+    static func make(_ format: String) -> DateFormatter {
+        let f = DateFormatter(); f.locale = .current; f.setLocalizedDateFormatFromTemplate(format); return f
+    }
+    static let time = make("hmma")
+    static let weekday = make("EEE")
+    static let monthDay = make("MMMd")
+    static let longDay = make("EEEEMMMd")
+    static let longDayYear = make("MMMdyyyy")
+    static let full: DateFormatter = { let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short; return f }()
+}
+
 extension Date {
-    /// Time for today, weekday for this week, date beyond that — the
-    /// convention every mail client on this platform follows.
     var inboxLabel: String {
         let calendar = Calendar.current
-        let formatter = DateFormatter()
-        formatter.locale = .current
-
-        if calendar.isDateInToday(self) {
-            formatter.dateFormat = "h:mm a"
-        } else if let days = calendar.dateComponents([.day], from: self, to: Date()).day, days < 7 {
-            formatter.dateFormat = "EEE"
-        } else {
-            formatter.dateFormat = "MMM d"
+        if calendar.isDateInToday(self) { return Formatters.time.string(from: self) }
+        if let days = calendar.dateComponents([.day], from: self, to: Date()).day, days < 7 {
+            return Formatters.weekday.string(from: self)
         }
-        return formatter.string(from: self)
+        return Formatters.monthDay.string(from: self)
     }
 
-    var fullLabel: String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: self)
-    }
+    var fullLabel: String { Formatters.full.string(from: self) }
 }
