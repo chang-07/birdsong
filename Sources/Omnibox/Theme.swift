@@ -23,6 +23,7 @@ enum Theme {
     static let textPrimary = dynamic(hex(0x0A0A0A), hex(0xECECEC))
     static let textSecondary = dynamic(hex(0x5C5C5C), hex(0xA3A3A3))
     static let textTertiary = dynamic(hex(0x8A8A8A), hex(0x737373))
+    static let textQuaternary = dynamic(hex(0xB0B0B0), hex(0x4D4D4D))
 
     // MARK: - Lines and fills
 
@@ -30,6 +31,9 @@ enum Theme {
     static let inputBorder = dynamic(hex(0xDEDEDE), hex(0x262626))
     static let hover = dynamic(hex(0xF5F5F5), hex(0x111111))
     static let selected = dynamic(hex(0xEDEDED), hex(0x1A1A1A))
+    static let hairlineHighlight = dynamic(rgba(0x000000, 0.05), rgba(0xFFFFFF, 0.055))
+    static let amber = dynamic(hex(0xB7791F), hex(0xF5B544))
+    static let live = dynamic(hex(0x16A34A), hex(0x34D399))
     static let bubbleIncoming = dynamic(hex(0xF0F0F0), hex(0x1A1A1A))
     static let bubbleOutgoing = dynamic(hex(0x0A0A0A), hex(0xF5F5F5))
     static let bubbleOutgoingText = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))
