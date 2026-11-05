@@ -102,6 +102,24 @@ final class AppModel {
 
     var suggestingFor: String?
     var composerDrafts: [String: String] = [:]
+    var showingPalette = false
+    var showingShortcuts = false
+    var focusSearchToken = 0
+    var focusComposerToken = 0
+    private(set) var allItems: [FeedItem] = []
+
+    func selectAdjacent(_ offset: Int) {
+        guard !items.isEmpty else { return }
+        let current = items.firstIndex { $0.id == selectedConversationID } ?? (offset > 0 ? -1 : items.count)
+        let next = min(max(current + offset, 0), items.count - 1)
+        select(items[next].id)
+    }
+
+    func goTo(_ tab: Tab) {
+        accountFilter = nil
+        filter = .all
+        self.tab = tab
+    }
 
     enum InlineSummary: Equatable {
         case loading
@@ -305,6 +323,7 @@ final class AppModel {
             items = shown
             inboxCount = feed.filter(Self.needsYou).count
             sources = SourceSummary.build(from: everything)
+            allItems = everything
             chatsUnread = everything.filter { $0.conversation.kind != .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
             mailUnread = everything.filter { $0.conversation.kind == .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
             counts = try engine.store.counts()

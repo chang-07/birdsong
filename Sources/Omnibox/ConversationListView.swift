@@ -35,6 +35,7 @@ struct ConversationListView: View {
             }
         }
         .background(Theme.list)
+        .onChange(of: model.focusSearchToken) { _, _ in searchFocused = true }
     }
 
     private var tabs: some View {

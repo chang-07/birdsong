@@ -31,7 +31,31 @@ struct OmniboxApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("New Ask") { model.assistant.reset(); model.mode = .assistant }
+                    .keyboardShortcut("n", modifiers: .command)
+            }
+
+            CommandMenu("Go") {
+                Button("Command Palette…") { model.showingPalette.toggle() }
+                    .keyboardShortcut("k", modifiers: .command)
+                Button("Search") { model.mode = .inbox; model.focusSearchToken += 1 }
+                    .keyboardShortcut("f", modifiers: .command)
+                Divider()
+                Button("Next Conversation") { model.selectAdjacent(1) }
+                    .keyboardShortcut(.downArrow, modifiers: .option)
+                Button("Previous Conversation") { model.selectAdjacent(-1) }
+                    .keyboardShortcut(.upArrow, modifiers: .option)
+                Button("Reply") { model.focusComposerToken += 1 }
+                    .keyboardShortcut("l", modifiers: .command)
+                Divider()
+                Button("Inbox") { model.goTo(.inbox) }
+                Button("Chats") { model.goTo(.chats) }
+                Button("Mail") { model.goTo(.mail) }
+                Divider()
+                Button("Keyboard Shortcuts") { model.showingShortcuts = true }
+                    .keyboardShortcut("/", modifiers: .command)
+            }
 
             CommandGroup(replacing: .appSettings) {
                 Button("Accounts…") { model.showingAccounts = true }
@@ -46,7 +70,7 @@ struct OmniboxApp: App {
                 Button("Mark as Read / Unread") { model.toggleRead() }
                     .keyboardShortcut("u", modifiers: [.command, .shift])
                 Button("Archive") { model.toggleArchived() }
-                    .keyboardShortcut(.delete, modifiers: .command)
+                    .keyboardShortcut("e", modifiers: .command)
                 Button("Mute") { model.toggleMuted() }
                     .keyboardShortcut("m", modifiers: [.command, .shift])
             }
@@ -114,6 +138,22 @@ struct RootView: View {
         .sheet(isPresented: $model.showingOutbox) {
             OutboxView(model: model)
         }
+        .sheet(isPresented: $model.showingShortcuts) {
+            ShortcutsView()
+        }
+        .overlay {
+            if model.showingPalette {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                        .onTapGesture { model.showingPalette = false }
+                        .transition(.opacity)
+                    CommandPalette(model: model)
+                        .padding(.top, 90)
+                        .transition(.scale(scale: 0.97, anchor: .top).combined(with: .opacity))
+                }
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.86), value: model.showingPalette)
         // Relative timestamps ("12m ago") need a nudge to stay honest.
         .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now in
             ticker = now

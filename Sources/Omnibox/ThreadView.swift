@@ -47,6 +47,7 @@ struct ThreadView: View {
             }
         }
         .background(Theme.page)
+        .onChange(of: model.focusComposerToken) { _, _ in composerFocused = true }
         .overlay {
             if let item = ImageInspector.shared.item {
                 ImageViewerOverlay(item: item) { ImageInspector.shared.dismiss() }
@@ -118,7 +119,7 @@ struct ThreadView: View {
                 model.toggleRead()
             }
             UnfoldAction(title: conversation.archived ? "Move to Inbox" : "Archive",
-                         icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: "⌘⌫") {
+                         icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: "⌘E") {
                 model.toggleArchived()
             }
             UnfoldAction(title: conversation.muted ? "Unmute" : "Mute",
