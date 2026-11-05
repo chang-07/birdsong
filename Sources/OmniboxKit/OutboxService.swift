@@ -93,6 +93,13 @@ public actor OutboxService {
         store.audit(actor: approver, action: "reject", detail: item.conversationTitle)
     }
 
+    public func edit(id: String, body: String, editor: String = "user") throws {
+        guard let item = try store.outboxItem(id: id) else { throw OutboxError.notFound(id) }
+        guard item.status == .pending else { throw OutboxError.notPending(id, item.status) }
+        try store.setOutboxBody(id: id, body)
+        store.audit(actor: editor, action: "edit", detail: item.conversationTitle)
+    }
+
     public func pending() throws -> [OutboxItem] { try store.outbox(status: .pending) }
     public func all() throws -> [OutboxItem] { try store.outbox() }
 }

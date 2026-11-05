@@ -447,6 +447,15 @@ final class AppModel {
         }
     }
 
+    func editOutbox(_ id: String, body: String) {
+        guard let engine else { return }
+        Task {
+            do { try await engine.outbox.edit(id: id, body: body) }
+            catch { errorMessage = (error as? LocalizedError)?.errorDescription ?? "\(error)" }
+            loadOutbox()
+        }
+    }
+
     func rejectOutbox(_ id: String) {
         guard let engine else { return }
         Task { try? await engine.outbox.reject(id: id); loadOutbox() }

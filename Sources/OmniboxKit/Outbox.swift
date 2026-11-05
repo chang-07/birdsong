@@ -101,6 +101,12 @@ public extension MessageStore {
         }
     }
 
+    func setOutboxBody(id: String, _ body: String) throws {
+        try withLock {
+            try db.run("UPDATE outbox SET body = ? WHERE id = ? AND status = 'pending'", [.text(body), .text(id)])
+        }
+    }
+
     func audit(actor: String, action: String, detail: String? = nil) {
         _ = try? withLock {
             try db.run("INSERT INTO audit_log (ts, actor, action, detail) VALUES (?, ?, ?, ?)",
