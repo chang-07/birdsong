@@ -13,6 +13,7 @@ struct PaletteEntry: Identifiable {
 
 struct CommandPalette: View {
     @Bindable var model: AppModel
+    var initialQuery = ""
     @State private var query = ""
     @State private var index = 0
     @FocusState private var focused: Bool
@@ -65,7 +66,9 @@ struct CommandPalette: View {
         return out
     }
 
-    private var results: [PaletteEntry] {
+    var results: [PaletteEntry] { results(for: query) }
+
+    func results(for query: String) -> [PaletteEntry] {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return Array(actions.prefix(12)) }
         var scored: [(Int, PaletteEntry)] = actions.compactMap { a in FuzzyMatch.score(q, a.title).map { ($0 + 5, a) } }
@@ -144,7 +147,7 @@ struct CommandPalette: View {
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.raised.opacity(0.85)))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.inputBorder))
         .shadow(color: .black.opacity(0.5), radius: 40, y: 24)
-        .onAppear { focused = true; index = 0 }
+        .onAppear { focused = true; index = 0; if query.isEmpty { query = initialQuery } }
         .onChange(of: query) { _, _ in index = 0 }
     }
 
