@@ -19,7 +19,7 @@ struct OmniboxApp: App {
     }
 
     var body: some Scene {
-        Window("Omnibox", id: "main") {
+        Window("Birdsong", id: "main") {
             RootView(model: model)
                 .frame(minWidth: 860, minHeight: 520)
                 .task {

@@ -46,6 +46,7 @@ struct AssistantView: View {
             BotComposer(text: $draft, focused: $focused, placeholder: "What do you want to know?",
                         large: true, running: assistant.isRunning, scopes: $assistant.scopes,
                         extra: nil, onSubmit: submit, onStop: assistant.stop)
+                .glowRing(cornerRadius: 28 * Zoom.shared.factor, active: assistant.isRunning || focused)
                 .frame(maxWidth: 760)
             FlowPills(items: suggestions) { assistant.send($0) }
                 .frame(maxWidth: 760)
@@ -65,6 +66,8 @@ struct AssistantView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AuroraBackground())
     }
 
     private var greeting: String {

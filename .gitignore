@@ -1,6 +1,7 @@
 .build/
 .DS_Store
 Omnibox.app/
+Birdsong.app/
 node_modules/
 dist/
 

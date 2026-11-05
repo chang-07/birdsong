@@ -35,7 +35,7 @@ struct KeyImportView: View {
                 Text("Unlock earlier messages")
                     .font(.ui(size: 17, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
-                Text("Omnibox is a new device on \(account.address), so it has none of your "
+                Text("Birdsong is a new device on \(account.address), so it has none of your "
                      + "existing room keys.")
                     .font(.omniMeta)
                     .foregroundStyle(Theme.textTertiary)

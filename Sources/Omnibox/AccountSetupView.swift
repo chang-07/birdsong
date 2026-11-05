@@ -247,7 +247,7 @@ struct AccountSetupView: View {
                 clientSetup
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Sign in through Google in your browser. Omnibox never sees your password, "
+                    Text("Sign in through Google in your browser. Birdsong never sees your password, "
                          + "and there is no app password to create.")
                         .font(.omniBody)
                         .foregroundStyle(Theme.textSecondary)
@@ -621,7 +621,7 @@ struct AccountSetupView: View {
         guard let refresh = tokens.refreshToken else {
             status = .failure(
                 "Google returned no refresh token, so the sign-in would not survive a restart. "
-                + "Remove Omnibox at myaccount.google.com/permissions and try again."
+                + "Remove Birdsong (or your app's name) at myaccount.google.com/permissions and try again."
             )
             return
         }

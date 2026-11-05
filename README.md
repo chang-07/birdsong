@@ -1,4 +1,4 @@
-# Omnibox
+# Birdsong
 
 One inbox for email and Matrix. A native macOS app that pulls every inbound
 conversation — IMAP mailboxes and Matrix rooms — into a single timeline you can
@@ -11,10 +11,10 @@ for storage and search.
 ## Build and run
 
 ```bash
-./scripts/bundle.sh && open Omnibox.app
+./scripts/bundle.sh && open Birdsong.app
 ```
 
-That produces a real `Omnibox.app` you can move to `/Applications`. It builds
+That produces a real `Birdsong.app` you can move to `/Applications`. It builds
 with SwiftPM and assembles the bundle by hand, so only the Command Line Tools
 are required — no full Xcode install.
 

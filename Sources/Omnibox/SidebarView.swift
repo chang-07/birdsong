@@ -70,12 +70,12 @@ struct SidebarView: View {
 
     private var brand: some View {
         HStack(spacing: 10) {
-            Text("O")
+            Text("B")
                 .font(.ui(size: 13, weight: .bold))
                 .foregroundStyle(Theme.textPrimary)
                 .frame(width: 26 * Zoom.shared.factor, height: 26 * Zoom.shared.factor)
                 .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Theme.textPrimary, lineWidth: 1.5))
-            Text("Omnibox")
+            Text("Birdsong")
                 .font(.ui(size: 15, weight: .semibold))
                 .foregroundStyle(Theme.textPrimary)
         }

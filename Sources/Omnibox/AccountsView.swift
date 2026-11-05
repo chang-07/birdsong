@@ -78,7 +78,7 @@ struct AccountsView: View {
         } message: {
             Text(
                 "\(pendingRemoval?.label ?? "This account") will be signed out, its saved password "
-                + "deleted from the keychain, and its messages removed from Omnibox. "
+                + "deleted from the keychain, and its messages removed from Birdsong. "
                 + "Nothing on the server is touched."
             )
         }

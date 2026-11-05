@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds Omnibox.app — a real, double-clickable Mac application bundle.
+# Builds Birdsong.app — a real, double-clickable Mac application bundle.
 #
 # Uses SwiftPM plus a hand-assembled bundle rather than xcodebuild, so it works
 # on a machine with only the Command Line Tools installed.
@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIGURATION="${1:-release}"
-APP="Omnibox.app"
+APP="Birdsong.app"
 
 echo "Building ($CONFIGURATION)…"
 swift build -c "$CONFIGURATION"

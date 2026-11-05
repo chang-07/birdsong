@@ -28,7 +28,7 @@ struct CalendarView: View {
             Image(systemName: "calendar").font(.ui(size: 30, weight: .light)).foregroundStyle(Theme.textTertiary)
             Text("Link a calendar")
                 .font(.ui(size: 22, weight: .medium)).foregroundStyle(Theme.textPrimary)
-            Text("See your week next to your messages, and let the assistant check when you are free. Read-only: Omnibox never changes events.")
+            Text("See your week next to your messages, and let the assistant check when you are free. Read-only: Birdsong never changes events.")
                 .font(.ui(size: 14)).foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center).frame(maxWidth: 440)
             VStack(spacing: 8) {

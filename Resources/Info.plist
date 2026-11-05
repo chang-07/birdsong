@@ -2,33 +2,33 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key>
-    <string>Omnibox</string>
-    <key>CFBundleDisplayName</key>
-    <string>Omnibox</string>
-    <key>CFBundleExecutable</key>
-    <string>Omnibox</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.omnibox.app</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
-    <key>CFBundleVersion</key>
-    <string>1</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>14.0</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-    <key>NSPrincipalClass</key>
-    <string>NSApplication</string>
-    <key>NSSupportsAutomaticTermination</key>
-    <false/>
-    <key>NSSupportsSuddenTermination</key>
-    <false/>
-    <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>Omnibox shows your calendar next to your messages and lets the assistant check when you are free. It never changes events.</string>
-    <key>NSCalendarsUsageDescription</key>
-    <string>Omnibox shows your calendar next to your messages and lets the assistant check when you are free. It never changes events.</string>
+	<key>CFBundleDisplayName</key>
+	<string>Birdsong</string>
+	<key>CFBundleExecutable</key>
+	<string>Omnibox</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.omnibox.app</string>
+	<key>CFBundleName</key>
+	<string>Birdsong</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Birdsong shows your calendar next to your messages and lets the assistant check when you are free. It never changes events.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Birdsong shows your calendar next to your messages and lets the assistant check when you are free. It never changes events.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
 </dict>
 </plist>
