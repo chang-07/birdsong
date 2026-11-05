@@ -34,6 +34,7 @@ enum Theme {
     static let hairlineHighlight = dynamic(rgba(0x000000, 0.05), rgba(0xFFFFFF, 0.055))
     static let amber = dynamic(hex(0xB7791F), hex(0xF5B544))
     static let live = dynamic(hex(0x16A34A), hex(0x34D399))
+    static let ai = dynamic(hex(0x6D5BD0), hex(0xBBA8FF))
     static let bubbleIncoming = dynamic(hex(0xF0F0F0), hex(0x1A1A1A))
     static let bubbleOutgoing = dynamic(hex(0x0A0A0A), hex(0xF5F5F5))
     static let bubbleOutgoingText = dynamic(hex(0xFFFFFF), hex(0x0A0A0A))

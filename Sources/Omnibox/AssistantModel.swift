@@ -79,7 +79,7 @@ final class AssistantModel {
     private var process: Process?
     var onTurnFinished: (() -> Void)?
 
-    static let systemPrompt = """
+    nonisolated static let systemPrompt = """
     You are the assistant inside Omnibox, Chang's unified inbox (iMessage/SMS, Discord, Instagram, WhatsApp, \
     Messenger, LinkedIn via Beeper, and four mail accounts). Use the omnibox tools to read chats, mail and the calendar (list_events). \
     You cannot send anything directly: to send, call draft_message, draft_email or draft_email_reply. \
@@ -88,13 +88,13 @@ final class AssistantModel {
     Write drafts in Chang's casual voice unless told otherwise.
     """
 
-    static var claudePath: String? {
+    nonisolated static var claudePath: String? {
         let home = NSHomeDirectory()
         return ["\(home)/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "\(home)/.claude/local/claude"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    static var omniboxPath: String? {
+    nonisolated static var omniboxPath: String? {
         let home = NSHomeDirectory()
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/OmniboxCLI").path
         return [bundled, "\(home)/.local/bin/omnibox"].first { FileManager.default.isExecutableFile(atPath: $0) }
@@ -233,6 +233,51 @@ final class AssistantModel {
             break
         }
     }
+}
+
+extension AssistantModel {
+    nonisolated static func oneShot(_ prompt: String) async -> Result<String, Error> {
+        guard let claude = claudePath, let omnibox = omniboxPath else {
+            return .failure(OneShotError(message: "Claude Code or the omnibox CLI isn't installed."))
+        }
+        return await Task.detached {
+            let workdir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Omnibox/assistant")
+            try? FileManager.default.createDirectory(at: workdir, withIntermediateDirectories: true)
+            let mcp = #"{"mcpServers":{"omnibox":{"command":"\#(omnibox)","args":["mcp"]}}}"#
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: claude)
+            p.arguments = ["-p", prompt, "--output-format", "text",
+                           "--setting-sources", "project", "--strict-mcp-config", "--mcp-config", mcp,
+                           "--tools", "", "--allowedTools", "mcp__omnibox",
+                           "--append-system-prompt", systemPrompt]
+            p.currentDirectoryURL = workdir
+            var env = ProcessInfo.processInfo.environment
+            env.removeValue(forKey: "ANTHROPIC_API_KEY")
+            let home = NSHomeDirectory()
+            env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+            p.environment = env
+            p.standardInput = FileHandle.nullDevice
+            let out = Pipe(), err = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            do { try p.run() } catch { return .failure(error) }
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            let errData = err.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if p.terminationStatus != 0 || text.isEmpty {
+                let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                return .failure(OneShotError(message: msg.isEmpty ? "Claude stopped (exit \(p.terminationStatus))." : msg))
+            }
+            return .success(text)
+        }.value
+    }
+}
+
+struct OneShotError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
 final class LineReader: @unchecked Sendable {

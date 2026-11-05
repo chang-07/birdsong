@@ -11,6 +11,7 @@ struct ThreadView: View {
             if let conversation = model.selectedConversation {
                 VStack(spacing: 0) {
                     header(conversation)
+                    summaryCard(conversation)
                     transcript(conversation)
                     composer
                 }
@@ -71,41 +72,54 @@ struct ThreadView: View {
                 }
                 .padding(.leading, 4)
             }
-            ToolbarItemGroup {
-                Button {
-                    model.ask("Summarize my conversation \(info.title) (chat id \(conversation.externalID)). What do I need to know or do?")
-                } label: {
-                    Label("Summarize", systemImage: "text.alignleft")
-                }
-                .help("Ask the assistant to summarize this conversation")
-                if conversation.kind != .email {
-                    Button {
-                        model.suggestReply(for: conversation)
-                    } label: {
-                        Label("Suggest reply", systemImage: "pencil.line")
+            ToolbarItem(placement: .primaryAction) {
+                HStack(spacing: 2) {
+                    UnfoldAction(title: "Summarize", icon: "text.alignleft", hint: "⇧⌘S", ai: true,
+                                 pressed: model.inlineSummaries[conversation.id] != nil) {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                            if model.inlineSummaries[conversation.id] == nil { model.summarizeInline(conversation) }
+                            else { model.inlineSummaries[conversation.id] = nil }
+                        }
                     }
-                    .help("Have the assistant draft a reply for you to approve")
-                    .disabled(model.assistant.isRunning)
-                }
-                Button {
-                    model.toggleRead()
-                } label: {
-                    Label(conversation.unreadCount > 0 ? "Mark as Read" : "Mark as Unread",
-                          systemImage: conversation.unreadCount > 0 ? "envelope.open" : "envelope.badge")
-                }
-                Button {
-                    model.toggleArchived()
-                } label: {
-                    Label(conversation.archived ? "Move to Inbox" : "Archive",
-                          systemImage: conversation.archived ? "tray.and.arrow.up" : "archivebox")
-                }
-                Button {
-                    model.toggleMuted()
-                } label: {
-                    Label(conversation.muted ? "Unmute" : "Mute",
-                          systemImage: conversation.muted ? "bell.slash" : "bell")
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    if conversation.kind != .email {
+                        UnfoldAction(title: "Suggest reply", icon: "sparkles", hint: "⇧⌘R", ai: true,
+                                     pressed: model.suggestingFor == conversation.id && model.assistant.isRunning) {
+                            model.suggestReply(for: conversation)
+                        }
+                        .keyboardShortcut("r", modifiers: [.command, .shift])
+                        .disabled(model.assistant.isRunning)
+                    }
+                    Rectangle().fill(Theme.inputBorder).frame(width: 1, height: 16).padding(.horizontal, 6)
+                    UnfoldAction(title: conversation.unreadCount > 0 ? "Mark read" : "Mark unread",
+                                 icon: conversation.unreadCount > 0 ? "checkmark" : "envelope.badge", hint: "⇧⌘U") {
+                        model.toggleRead()
+                    }
+                    UnfoldAction(title: conversation.archived ? "Move to Inbox" : "Archive",
+                                 icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: "⌘⌫") {
+                        model.toggleArchived()
+                    }
+                    UnfoldAction(title: conversation.muted ? "Unmute" : "Mute",
+                                 icon: conversation.muted ? "bell.slash" : "bell", hint: "⇧⌘M") {
+                        model.toggleMuted()
+                    }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func summaryCard(_ conversation: Conversation) -> some View {
+        if let state = model.inlineSummaries[conversation.id] {
+            InlineSummaryCard(state: state, messageCount: model.selectedMessages.count) {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) { model.inlineSummaries[conversation.id] = nil }
+            } onRetry: {
+                model.inlineSummaries[conversation.id] = nil
+                model.summarizeInline(conversation)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 
@@ -710,6 +724,122 @@ extension String {
                 || scalar.properties.isJoinControl
                 || scalar.value == 0xFE0F
                 || (scalar.properties.isEmoji && scalar.value > 0x2100)
+        }
+    }
+}
+
+struct UnfoldAction: View {
+    let title: String
+    let icon: String
+    var hint: String?
+    var ai = false
+    var pressed = false
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        let open = hovering || pressed
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.ui(size: 13, weight: .medium))
+                    .foregroundStyle(ai ? Theme.ai : (open ? Theme.textPrimary : Theme.textTertiary))
+                if open {
+                    Text(title)
+                        .font(.ui(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.textPrimary)
+                        .fixedSize()
+                        .transition(.opacity.combined(with: .move(edge: .leading)))
+                    if let hint, hovering {
+                        KeyHint(text: hint).transition(.opacity)
+                    }
+                }
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 28 * Zoom.shared.factor)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(pressed ? Theme.selected : (hovering ? Theme.hover : .clear)))
+            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(pressed ? Theme.inputBorder : .clear))
+            .contentShape(Rectangle())
+            .opacity(enabled ? 1 : 0.45)
+        }
+        .buttonStyle(.plain)
+        .help(title)
+        .onHover { hovering = $0 }
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: open)
+        .animation(.easeOut(duration: 0.15), value: hovering)
+    }
+}
+
+struct InlineSummaryCard: View {
+    let state: AppModel.InlineSummary
+    let messageCount: Int
+    let onClose: () -> Void
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkles").font(.ui(size: 12, weight: .medium)).foregroundStyle(Theme.ai)
+                ShimmerText(text: "Summary", active: state == .loading)
+                Text("· \(messageCount) messages")
+                    .font(.ui(size: 11.5)).monospacedDigit().foregroundStyle(Theme.textQuaternary)
+                Spacer(minLength: 0)
+                if case .done(let text) = state {
+                    IconButton(symbol: "doc.on.doc", help: "Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
+                }
+                IconButton(symbol: "xmark", help: "Close", action: onClose)
+            }
+            switch state {
+            case .loading:
+                Text("Reading the conversation…")
+                    .font(.ui(size: 13)).foregroundStyle(Theme.textTertiary)
+            case .done(let text):
+                Text((try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text))
+                    .font(.ui(size: 13))
+                    .lineSpacing(3)
+                    .foregroundStyle(Theme.textSecondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .failed(let message):
+                HStack(spacing: 8) {
+                    Text(message).font(.ui(size: 12.5)).foregroundStyle(Theme.destructive).lineLimit(2)
+                    Button("Try again", action: onRetry).buttonStyle(.plain)
+                        .font(.ui(size: 12.5, weight: .medium)).foregroundStyle(Theme.textPrimary)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(LinearGradient(colors: [Theme.ai.opacity(0.09), Theme.ai.opacity(0.015)], startPoint: .top, endPoint: .bottom)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.ai.opacity(0.22)))
+    }
+}
+
+struct ShimmerText: View {
+    let text: String
+    var active = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let label = Text(text).font(.ui(size: 11.5, weight: .semibold))
+        if active && !reduceMotion {
+            TimelineView(.animation(minimumInterval: 1 / 30)) { tl in
+                let phase = tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
+                label.foregroundStyle(LinearGradient(
+                    stops: [.init(color: Theme.ai, location: max(0, phase - 0.25)),
+                            .init(color: Theme.textPrimary, location: phase),
+                            .init(color: Theme.ai, location: min(1, phase + 0.25))],
+                    startPoint: .leading, endPoint: .trailing))
+            }
+        } else {
+            label.foregroundStyle(Theme.ai)
         }
     }
 }

@@ -102,6 +102,28 @@ final class AppModel {
 
     var suggestingFor: String?
 
+    enum InlineSummary: Equatable {
+        case loading
+        case done(String)
+        case failed(String)
+    }
+    var inlineSummaries: [String: InlineSummary] = [:]
+
+    func summarizeInline(_ conversation: Conversation) {
+        if case .loading = inlineSummaries[conversation.id] { return }
+        inlineSummaries[conversation.id] = .loading
+        let kind = conversation.kind == .email ? "email thread" : "chat"
+        let prompt = "Summarize my \(kind) \"\(conversation.title)\" (id \(conversation.externalID)) in two or three plain sentences: what is going on, and whether anything is waiting on me. No lists, no headings, no drafts."
+        let id = conversation.id
+        Task {
+            let result = await AssistantModel.oneShot(prompt)
+            switch result {
+            case .success(let text): inlineSummaries[id] = .done(text)
+            case .failure(let error): inlineSummaries[id] = .failed(error.localizedDescription)
+            }
+        }
+    }
+
     func ask(_ prompt: String) {
         mode = .assistant
         assistant.reset()
