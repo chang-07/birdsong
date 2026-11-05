@@ -7,12 +7,12 @@ struct AssistantView: View {
     @State private var draft = ""
     @FocusState private var focused: Bool
 
-    private let suggestions = [
-        "Who is waiting on me?",
-        "Catch me up on iMessage",
-        "Summarize mail from today",
-        "Find a file someone sent",
-        "What's on my calendar this week?",
+    private let suggestions: [(icon: String, text: String)] = [
+        ("clock", "Who is waiting on me?"),
+        ("message", "Catch me up on iMessage"),
+        ("envelope", "Summarize mail from today"),
+        ("paperclip", "Find a file someone sent"),
+        ("calendar", "What's on my calendar this week?"),
     ]
 
     private var pending: [OutboxItem] { model.outboxItems.filter { $0.status == .pending } }
@@ -37,35 +37,37 @@ struct AssistantView: View {
     // MARK: - Home
 
     private var home: some View {
-        VStack(spacing: 28 * Zoom.shared.factor) {
+        let z = Zoom.shared.factor
+        return VStack(spacing: 0) {
             Spacer(minLength: 0)
-            Text(greeting)
-                .font(.ui(size: 34, weight: .medium))
-                .tracking(-0.6)
-                .foregroundStyle(Theme.textPrimary)
-            BotComposer(text: $draft, focused: $focused, placeholder: "What do you want to know?",
-                        large: true, running: assistant.isRunning, scopes: $assistant.scopes,
-                        extra: nil, onSubmit: submit, onStop: assistant.stop)
-                .glowRing(cornerRadius: 28 * Zoom.shared.factor, active: assistant.isRunning || focused)
-                .frame(maxWidth: 760)
-            FlowPills(items: suggestions) { assistant.send($0) }
-                .frame(maxWidth: 760)
-            HStack(spacing: 10) {
-                SummaryCard(label: "Waiting on you", text: waitingNames) {
-                    assistant.send("Who is waiting on a reply from me?")
-                }
-                SummaryCard(label: "Unread", text: unreadSummary) {
-                    model.filter = .unread
-                }
-                SummaryCard(label: "Drafts to approve", text: pending.isEmpty ? "Nothing waiting" : "\(pending.count) ready to send") {
-                    model.loadOutbox(); model.showingOutbox = true
+            VStack(spacing: 8 * z) {
+                QuillMark(size: 26 * z)
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.bottom, 6 * z)
+                Text(greeting)
+                    .font(.ui(size: 30, weight: .semibold))
+                    .tracking(-1)
+                    .foregroundStyle(Theme.textPrimary)
+                Text(homeSubtitle)
+                    .font(.ui(size: 13.5))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.textSecondary.opacity(0.85))
+            }
+            .padding(.bottom, 24 * z)
+            HomeAskBox(text: $draft, focused: $focused, running: assistant.isRunning, scopes: $assistant.scopes,
+                       onSubmit: submit, onStop: assistant.stop)
+                .frame(maxWidth: 720)
+            WrapLayout(spacing: 8) {
+                ForEach(suggestions, id: \.text) { s in
+                    HomeChip(icon: s.icon, text: s.text) { assistant.send(s.text) }
                 }
             }
-            .frame(maxWidth: 760)
+            .frame(maxWidth: 720)
+            .padding(.top, 16 * z)
             Spacer(minLength: 0)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 40)
+        .padding(.horizontal, 48)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MoonriseBackground(energy: assistant.isRunning ? 1 : (focused && !draft.isEmpty ? 0.5 : 0)))
     }
@@ -75,28 +77,20 @@ struct AssistantView: View {
         let part = hour < 12 ? "morning" : (hour < 18 ? "afternoon" : "evening")
         let name = model.configuration.accounts.compactMap(\.displayName).first?
             .split(separator: " ").last.map(String.init) ?? ""
-        return name.isEmpty ? "Good \(part)." : "Good \(part), \(name)."
+        return name.isEmpty ? "Good \(part)" : "Good \(part), \(name)"
     }
 
-    private var waitingNames: String {
-        let names = model.items
-            .filter { $0.conversation.unreadCount > 0 && $0.conversation.kind != .email }
-            .prefix(3)
-            .map { SourceInfo.of($0).title.split(separator: " ").first.map(String.init) ?? "" }
-            .filter { !$0.isEmpty }
-        switch names.count {
-        case 0: return "Nobody right now"
-        case 1: return names[0]
-        case 2: return "\(names[0]) and \(names[1])"
-        default: return "\(names[0]), \(names[1]) and \(names[2])"
-        }
-    }
-
-    private var unreadSummary: String {
+    private var homeSubtitle: String {
+        var parts: [String] = []
+        if !pending.isEmpty { parts.append("\(pending.count) \(pending.count == 1 ? "draft" : "drafts") waiting") }
         let unread = model.items.filter { $0.conversation.unreadCount > 0 }
-        let apps = Set(unread.map { SourceInfo.network(of: $0) }).count
-        guard model.counts.unread > 0 else { return "All caught up" }
-        return "\(model.counts.unread) across \(apps) \(apps == 1 ? "app" : "apps")"
+        if unread.isEmpty {
+            parts.append("All caught up")
+        } else {
+            let apps = Set(unread.map { SourceInfo.network(of: $0) }).count
+            parts.append("\(model.counts.unread) unread across \(apps) \(apps == 1 ? "app" : "apps")")
+        }
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - Conversation
@@ -250,20 +244,6 @@ struct PillStyle: ButtonStyle {
     }
 }
 
-private struct FlowPills: View {
-    let items: [String]
-    let action: (String) -> Void
-
-    var body: some View {
-        WrapLayout(spacing: 10) {
-            ForEach(items, id: \.self) { item in
-                Button(item) { action(item) }
-                    .buttonStyle(PillStyle())
-            }
-        }
-    }
-}
-
 struct WrapLayout: Layout {
     var spacing: CGFloat = 8
 
@@ -301,29 +281,6 @@ struct WrapLayout: Layout {
         }
         if !current.items.isEmpty { rows.append(current) }
         return rows
-    }
-}
-
-private struct SummaryCard: View {
-    let label: String
-    let text: String
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(label).font(.ui(size: 12)).foregroundStyle(Theme.textTertiary)
-                Text(text).font(.ui(size: 14.5)).foregroundStyle(Theme.textPrimary).lineLimit(2)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14 * Zoom.shared.factor)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(hovering ? Theme.hover : Theme.raised))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.divider))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
     }
 }
 
@@ -516,5 +473,144 @@ private struct DraftCard: View {
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.raised))
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.inputBorder))
+    }
+}
+
+struct HomeAskBox: View {
+    @Binding var text: String
+    var focused: FocusState<Bool>.Binding
+    let running: Bool
+    @Binding var scopes: Set<AssistantScope>
+    let onSubmit: () -> Void
+    let onStop: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var z: CGFloat { Zoom.shared.factor }
+    private var hasText: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 18 * z, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            TextField("Ask anything about your chats, mail or calendar…", text: $text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.ui(size: 16))
+                .foregroundStyle(Theme.textPrimary)
+                .lineLimit(2...8)
+                .focused(focused)
+                .onSubmit(onSubmit)
+                .padding(.horizontal, 18 * z)
+                .padding(.top, 16 * z)
+                .padding(.bottom, 6 * z)
+            HStack(spacing: 6) {
+                ForEach(AssistantScope.allCases, id: \.self) { scope in
+                    ScopeToggle(title: scope.rawValue, on: scopes.contains(scope)) {
+                        if scopes.contains(scope) { scopes.remove(scope) } else { scopes.insert(scope) }
+                    }
+                }
+                Spacer(minLength: 0)
+                sendButton
+            }
+            .padding(.leading, 12 * z)
+            .padding(.trailing, 10 * z)
+            .padding(.bottom, 10 * z)
+        }
+        .background(shape.fill(.ultraThinMaterial))
+        .background(shape.fill(Theme.page.opacity(scheme == .dark ? 0.55 : 0.35)))
+        .overlay(shape.strokeBorder(Color.white.opacity(scheme == .dark ? 0.10 : 0.5)))
+        .overlay(alignment: .top) {
+            shape.stroke(LinearGradient(colors: [.white.opacity(0.08), .clear], startPoint: .top, endPoint: .center), lineWidth: 1)
+        }
+        .glowRing(cornerRadius: 18 * z, active: focused.wrappedValue || running, aurora: true)
+        .shadow(color: .black.opacity(scheme == .dark ? 0.55 : 0.12), radius: 30, y: 18)
+    }
+
+    private var sendButton: some View {
+        Button(action: running ? onStop : onSubmit) {
+            ZStack {
+                Image(systemName: "waveform").opacity(!running && !hasText ? 1 : 0)
+                    .scaleEffect(!running && !hasText ? 1 : 0.4)
+                    .rotationEffect(.degrees(!running && !hasText ? 0 : -30))
+                Image(systemName: "arrow.up").opacity(!running && hasText ? 1 : 0)
+                    .offset(y: !running && hasText ? 0 : 8)
+                    .scaleEffect(!running && hasText ? 1 : 0.6)
+                Image(systemName: "stop.fill").opacity(running ? 1 : 0)
+            }
+            .font(.ui(size: 14, weight: .semibold))
+            .frame(width: 34 * z, height: 34 * z)
+            .foregroundStyle(hasText && !running ? Theme.primaryForeground : Theme.textSecondary)
+            .background(Circle().fill(hasText && !running ? Theme.primary : Theme.textPrimary.opacity(0.08)))
+            .scaleEffect(hasText && !running ? 1.0 : 0.96)
+        }
+        .buttonStyle(.plain)
+        .disabled(!running && !hasText)
+        .help(running ? "Stop" : "Ask")
+        .animation(.spring(response: 0.4, dampingFraction: 0.6), value: hasText)
+        .animation(.spring(response: 0.4, dampingFraction: 0.7), value: running)
+    }
+}
+
+private struct ScopeToggle: View {
+    let title: String
+    let on: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let z = Zoom.shared.factor
+        Button(action: action) {
+            HStack(spacing: 6) {
+                ZStack {
+                    Circle().strokeBorder(Theme.textPrimary.opacity(on ? 0 : 0.28), lineWidth: 1)
+                    Circle().fill(Theme.primary).scaleEffect(on ? 1 : 0.2).opacity(on ? 1 : 0)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 7.5 * z, weight: .heavy))
+                        .foregroundStyle(Theme.primaryForeground)
+                        .scaleEffect(on ? 1 : 0.01)
+                }
+                .frame(width: 14 * z, height: 14 * z)
+                Text(title).font(.ui(size: 12.5))
+            }
+            .foregroundStyle(on || hovering ? Theme.textPrimary : Theme.textSecondary)
+            .padding(.leading, 6 * z)
+            .padding(.trailing, 10 * z)
+            .frame(height: 26 * z)
+            .background(Capsule().fill(Theme.textPrimary.opacity(on ? 0.08 : 0)))
+            .overlay(Capsule().strokeBorder(Theme.textPrimary.opacity(on ? 0.14 : (hovering ? 0.2 : 0.1))))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.spring(response: 0.35, dampingFraction: 0.55), value: on)
+        .animation(.easeOut(duration: 0.15), value: hovering)
+    }
+}
+
+private struct HomeChip: View {
+    let icon: String
+    let text: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let z = Zoom.shared.factor
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: icon).font(.ui(size: 12)).opacity(0.8)
+                Text(text).font(.ui(size: 13))
+            }
+            .foregroundStyle(hovering ? Theme.textPrimary : Theme.textSecondary)
+            .padding(.leading, 11 * z)
+            .padding(.trailing, 13 * z)
+            .frame(height: 30 * z)
+            .background(Capsule().fill(.ultraThinMaterial))
+            .background(Capsule().fill(Theme.textPrimary.opacity(hovering ? 0.08 : 0.03)))
+            .overlay(Capsule().strokeBorder(Theme.textPrimary.opacity(hovering ? 0.16 : 0.09)))
+            .shadow(color: .black.opacity(hovering ? 0.5 : 0), radius: 9, y: 8)
+            .offset(y: hovering ? -2 : 0)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.spring(response: 0.3, dampingFraction: 0.6), value: hovering)
     }
 }
