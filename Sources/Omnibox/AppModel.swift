@@ -131,6 +131,35 @@ final class AppModel {
         select(items[next].id)
     }
 
+    func cycleSection(_ offset: Int) {
+        let keys = ["new", "inbox", "drafts", "calendar"] + assistant.history.prefix(30).map { "h-\($0.id)" }
+        let current: String
+        if showingOutbox {
+            current = "drafts"
+        } else {
+            switch mode {
+            case .assistant: current = assistant.turns.isEmpty ? "new" : "h-\(assistant.currentID)"
+            case .inbox: current = "inbox"
+            case .calendar: current = "calendar"
+            }
+        }
+        let index = keys.firstIndex(of: current) ?? 0
+        let next = keys[min(max(index + offset, 0), keys.count - 1)]
+        guard next != current else { return }
+        if next != "drafts" { showingOutbox = false }
+        switch next {
+        case "new": assistant.reset(); mode = .assistant
+        case "inbox": mode = .inbox
+        case "drafts": loadOutbox(); showingOutbox = true
+        case "calendar": mode = .calendar; loadCalendar()
+        default:
+            if let session = assistant.history.first(where: { "h-\($0.id)" == next }) {
+                assistant.open(session)
+                mode = .assistant
+            }
+        }
+    }
+
     func goTo(_ tab: Tab) {
         accountFilter = nil
         filter = .all

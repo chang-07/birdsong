@@ -105,7 +105,7 @@ private struct SnapshotRoot: View {
             case .drafts:
                 OutboxView(model: model).frame(width: 560, height: 560).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .shortcuts:
-                ShortcutsView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                ShortcutsView(scrolls: false).frame(maxWidth: .infinity, maxHeight: .infinity)
             default:
                 EmptyView()
             }
@@ -144,10 +144,24 @@ enum E2E {
         if model.items.count >= 2 {
             model.select(model.items[0].id)
             model.selectAdjacent(1)
-            check("⌥↓ moves to the next conversation", model.selectedConversationID == model.items[1].id)
+            check("⇧⌘] moves to the next chat", model.selectedConversationID == model.items[1].id)
             model.selectAdjacent(-1)
-            check("⌥↑ moves back", model.selectedConversationID == model.items[0].id)
+            check("⇧⌘[ moves back", model.selectedConversationID == model.items[0].id)
         }
+
+        model.mode = .inbox
+        model.cycleSection(-1)
+        check("⌥↑ from Inbox goes to New ask", model.mode == .assistant && model.assistant.turns.isEmpty)
+        model.cycleSection(1)
+        model.cycleSection(1)
+        check("⌥↓ twice reaches Drafts to approve", model.showingOutbox)
+        model.cycleSection(1)
+        check("⌥↓ again closes Drafts and opens Calendar", !model.showingOutbox && model.mode == .calendar)
+        model.mode = .inbox
+
+        let next = ShortcutAction.nextChat.defaultBinding
+        check("next chat defaults to ⇧⌘] and maps to ⌘}", next?.display == "⇧⌘]"
+              && next?.keyboardShortcut.key == KeyEquivalent("}") && next?.keyboardShortcut.modifiers == .command)
 
         model.goTo(.mail)
         try? await Task.sleep(for: .milliseconds(300))

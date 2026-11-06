@@ -31,76 +31,71 @@ struct OmniboxApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("New Ask") { model.assistant.reset(); model.mode = .assistant }
-                    .keyboardShortcut("n", modifiers: .command)
-            }
+            BirdsongCommands(model: model)
+        }
+    }
+}
 
-            CommandMenu("Go") {
-                Button("Command Palette…") { model.showingPalette.toggle() }
-                    .keyboardShortcut("k", modifiers: .command)
-                Button("Search") { model.mode = .inbox; model.focusSearchToken += 1 }
-                    .keyboardShortcut("f", modifiers: .command)
-                Divider()
-                Button("Next Conversation") { model.selectAdjacent(1) }
-                    .keyboardShortcut(.downArrow, modifiers: .option)
-                Button("Previous Conversation") { model.selectAdjacent(-1) }
-                    .keyboardShortcut(.upArrow, modifiers: .option)
-                Button("Reply") { model.focusComposerToken += 1 }
-                    .keyboardShortcut("l", modifiers: .command)
-                Divider()
-                Button("Inbox") { model.goTo(.inbox) }
-                Button("Chats") { model.goTo(.chats) }
-                Button("Mail") { model.goTo(.mail) }
-                Divider()
-                Button("Keyboard Shortcuts") { model.showingShortcuts = true }
-                    .keyboardShortcut("/", modifiers: .command)
-            }
+struct BirdsongCommands: Commands {
+    let model: AppModel
+    private var keys: KeyBindings { KeyBindings.shared }
 
-            CommandGroup(replacing: .appSettings) {
-                Button("Accounts…") { model.showingAccounts = true }
-                    .keyboardShortcut(",", modifiers: .command)
-                Button(model.pendingOutboxCount > 0 ? "Approvals (\(model.pendingOutboxCount))…" : "Approvals…") {
-                    model.loadOutbox(); model.showingOutbox = true
-                }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-            }
+    private func item(_ title: String, _ action: ShortcutAction, _ run: @escaping () -> Void) -> some View {
+        Button(title, action: run).keyboardShortcut(keys.shortcut(action))
+    }
 
-            CommandMenu("Message") {
-                Button("Mark as Read / Unread") { model.toggleRead() }
-                    .keyboardShortcut("u", modifiers: [.command, .shift])
-                Button("Archive") { model.toggleArchived() }
-                    .keyboardShortcut("e", modifiers: .command)
-                Button("Mute") { model.toggleMuted() }
-                    .keyboardShortcut("m", modifiers: [.command, .shift])
-            }
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            item("New Ask", .newAsk) { model.assistant.reset(); model.mode = .assistant }
+        }
 
-            CommandGroup(after: .sidebar) {
-                Button(model.sidebarHidden ? "Show Sidebar" : "Hide Sidebar") {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { model.toggleSidebar() }
-                }
-                .keyboardShortcut("s", modifiers: [.command, .control])
-                Divider()
-                Button("Assistant") { model.mode = .assistant }
-                    .keyboardShortcut("1", modifiers: .command)
-                Button("Inbox") { model.filter = .all }
-                    .keyboardShortcut("2", modifiers: .command)
-                Button("Unread") { model.filter = .unread }
-                    .keyboardShortcut("3", modifiers: .command)
-                Button("Archived") { model.filter = .archived }
-                    .keyboardShortcut("4", modifiers: .command)
-                Button("Calendar") { model.mode = .calendar; model.loadCalendar() }
-                    .keyboardShortcut("5", modifiers: .command)
-                Divider()
-                Button("Zoom In") { Zoom.shared.zoomIn() }
-                    .keyboardShortcut("=", modifiers: .command)
-                Button("Zoom In") { Zoom.shared.zoomIn() }
-                    .keyboardShortcut("+", modifiers: .command)
-                Button("Zoom Out") { Zoom.shared.zoomOut() }
-                    .keyboardShortcut("-", modifiers: .command)
-                Button("Actual Size") { Zoom.shared.reset() }
-                    .keyboardShortcut("0", modifiers: .command)
+        CommandMenu("Go") {
+            item("Command Palette…", .palette) { model.showingPalette.toggle() }
+            item("Search", .search) { model.mode = .inbox; model.focusSearchToken += 1 }
+            Divider()
+            item("Next Chat", .nextChat) { model.selectAdjacent(1) }
+            item("Previous Chat", .previousChat) { model.selectAdjacent(-1) }
+            item("Next Sidebar Item", .nextSection) { model.cycleSection(1) }
+            item("Previous Sidebar Item", .previousSection) { model.cycleSection(-1) }
+            item("Reply", .reply) { model.focusComposerToken += 1 }
+            Divider()
+            Button("Inbox") { model.goTo(.inbox) }
+            Button("Chats") { model.goTo(.chats) }
+            Button("Mail") { model.goTo(.mail) }
+            Divider()
+            item("Keyboard Shortcuts…", .shortcuts) { model.showingShortcuts = true }
+        }
+
+        CommandGroup(replacing: .appSettings) {
+            item("Accounts…", .accounts) { model.showingAccounts = true }
+            item(model.pendingOutboxCount > 0 ? "Approvals (\(model.pendingOutboxCount))…" : "Approvals…", .approvals) {
+                model.loadOutbox(); model.showingOutbox = true
             }
+        }
+
+        CommandMenu("Message") {
+            item("Mark as Read / Unread", .toggleRead) { model.toggleRead() }
+            item("Archive", .archive) { model.toggleArchived() }
+            item("Mute", .mute) { model.toggleMuted() }
+        }
+
+        CommandGroup(after: .sidebar) {
+            item(model.sidebarHidden ? "Show Sidebar" : "Hide Sidebar", .toggleSidebar) {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { model.toggleSidebar() }
+            }
+            Divider()
+            item("Assistant", .assistant) { model.mode = .assistant }
+            item("Inbox", .inbox) { model.mode = .inbox; model.filter = .all }
+            item("Unread", .unread) { model.mode = .inbox; model.filter = .unread }
+            item("Archived", .archived) { model.mode = .inbox; model.filter = .archived }
+            item("Calendar", .calendar) { model.mode = .calendar; model.loadCalendar() }
+            Divider()
+            item("Zoom In", .zoomIn) { Zoom.shared.zoomIn() }
+            if keys.binding(.zoomIn) == ShortcutAction.zoomIn.defaultBinding {
+                Button("Zoom In") { Zoom.shared.zoomIn() }.keyboardShortcut("+", modifiers: .command)
+            }
+            item("Zoom Out", .zoomOut) { Zoom.shared.zoomOut() }
+            item("Actual Size", .actualSize) { Zoom.shared.reset() }
         }
     }
 }

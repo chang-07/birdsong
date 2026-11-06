@@ -97,33 +97,33 @@ struct ThreadView: View {
             .layoutPriority(1)
             Spacer(minLength: 12)
         HStack(spacing: 2) {
-            UnfoldAction(title: "Summarize", icon: "text.alignleft", hint: "⇧⌘S", ai: true,
+            UnfoldAction(title: "Summarize", icon: "text.alignleft", hint: KeyBindings.shared.hint(.summarize), ai: true,
                          pressed: model.inlineSummaries[conversation.id] != nil) {
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                     if model.inlineSummaries[conversation.id] == nil { model.summarizeInline(conversation) }
                     else { model.inlineSummaries[conversation.id] = nil }
                 }
             }
-            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .shortcut(.summarize)
             if conversation.kind != .email {
-                UnfoldAction(title: "Suggest reply", icon: "sparkles", hint: "⇧⌘R", ai: true,
+                UnfoldAction(title: "Suggest reply", icon: "sparkles", hint: KeyBindings.shared.hint(.suggestReply), ai: true,
                              pressed: model.suggestingFor == conversation.id && model.assistant.isRunning) {
                     model.suggestReply(for: conversation)
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .shortcut(.suggestReply)
                 .disabled(model.assistant.isRunning)
             }
             Rectangle().fill(Theme.inputBorder).frame(width: 1, height: 16).padding(.horizontal, 6)
             UnfoldAction(title: conversation.unreadCount > 0 ? "Mark read" : "Mark unread",
-                         icon: conversation.unreadCount > 0 ? "checkmark" : "envelope.badge", hint: "⇧⌘U") {
+                         icon: conversation.unreadCount > 0 ? "checkmark" : "envelope.badge", hint: KeyBindings.shared.hint(.toggleRead)) {
                 model.toggleRead()
             }
             UnfoldAction(title: conversation.archived ? "Move to Inbox" : "Archive",
-                         icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: "⌘E") {
+                         icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: KeyBindings.shared.hint(.archive)) {
                 model.toggleArchived()
             }
             UnfoldAction(title: conversation.muted ? "Unmute" : "Mute",
-                         icon: conversation.muted ? "bell.slash" : "bell", hint: "⇧⌘M") {
+                         icon: conversation.muted ? "bell.slash" : "bell", hint: KeyBindings.shared.hint(.mute)) {
                 model.toggleMuted()
             }
         }

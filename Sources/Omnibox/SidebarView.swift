@@ -21,20 +21,20 @@ struct SidebarView: View {
         VStack(alignment: .leading, spacing: 0) {
             brand
             VStack(spacing: 1) {
-                row("new", "New ask", icon: "square.and.pencil", hint: "⌘1") {
+                row("new", "New ask", icon: "square.and.pencil", hint: KeyBindings.shared.hint(.assistant)) {
                     assistant.reset(); model.mode = .assistant
                 } trailing: { EmptyView() }
-                row("inbox", "Inbox", icon: "tray", hint: "⌘2") {
+                row("inbox", "Inbox", icon: "tray", hint: KeyBindings.shared.hint(.inbox)) {
                     model.accountFilter = nil; model.filter = .all; model.tab = .inbox
                 } trailing: {
                     if model.inboxCount > 0 { Count(text: "\(model.inboxCount)") }
                 }
-                row("drafts", "Drafts to approve", icon: "doc.badge.ellipsis", hint: nil) {
+                row("drafts", "Drafts to approve", icon: "doc.badge.ellipsis", hint: KeyBindings.shared.hint(.approvals)) {
                     model.loadOutbox(); model.showingOutbox = true
                 } trailing: {
                     if model.pendingOutboxCount > 0 { AmberPill(count: model.pendingOutboxCount) }
                 }
-                row("calendar", "Calendar", icon: "calendar", hint: "⌘5") {
+                row("calendar", "Calendar", icon: "calendar", hint: KeyBindings.shared.hint(.calendar)) {
                     model.mode = .calendar; model.loadCalendar()
                 } trailing: {
                     if let next = nextEvent { Count(text: next) }

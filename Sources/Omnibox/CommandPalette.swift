@@ -22,46 +22,46 @@ struct CommandPalette: View {
 
     private var actions: [PaletteEntry] {
         var out: [PaletteEntry] = [
-            PaletteEntry(id: "new", title: "New ask", icon: "square.and.pencil", shortcut: "⌘N", section: "Actions") {
+            PaletteEntry(id: "new", title: "New ask", icon: "square.and.pencil", shortcut: KeyBindings.shared.hint(.newAsk), section: "Actions") {
                 model.assistant.reset(); model.mode = .assistant
             },
-            PaletteEntry(id: "inbox", title: "Go to Inbox", icon: "tray", shortcut: "⌘2", section: "Actions") { model.goTo(.inbox) },
+            PaletteEntry(id: "inbox", title: "Go to Inbox", icon: "tray", shortcut: KeyBindings.shared.hint(.inbox), section: "Actions") { model.goTo(.inbox) },
             PaletteEntry(id: "chats", title: "Go to Chats", icon: "bubble.left.and.bubble.right", section: "Actions") { model.goTo(.chats) },
             PaletteEntry(id: "mail", title: "Go to Mail", icon: "envelope", section: "Actions") { model.goTo(.mail) },
-            PaletteEntry(id: "cal", title: "Go to Calendar", icon: "calendar", shortcut: "⌘5", section: "Actions") {
+            PaletteEntry(id: "cal", title: "Go to Calendar", icon: "calendar", shortcut: KeyBindings.shared.hint(.calendar), section: "Actions") {
                 model.mode = .calendar; model.loadCalendar()
             },
             PaletteEntry(id: "drafts", title: "Drafts to approve", subtitle: model.pendingOutboxCount > 0 ? "\(model.pendingOutboxCount) waiting" : nil,
-                         icon: "doc.badge.ellipsis", shortcut: "⇧⌘E", section: "Actions") {
+                         icon: "doc.badge.ellipsis", shortcut: KeyBindings.shared.hint(.approvals), section: "Actions") {
                 model.loadOutbox(); model.showingOutbox = true
             },
-            PaletteEntry(id: "search", title: "Search messages", icon: "magnifyingglass", shortcut: "⌘F", section: "Actions") {
+            PaletteEntry(id: "search", title: "Search messages", icon: "magnifyingglass", shortcut: KeyBindings.shared.hint(.search), section: "Actions") {
                 model.mode = .inbox; model.focusSearchToken += 1
             },
-            PaletteEntry(id: "accounts", title: "Accounts", icon: "person.crop.circle", shortcut: "⌘,", section: "Actions") { model.showingAccounts = true },
+            PaletteEntry(id: "accounts", title: "Accounts", icon: "person.crop.circle", shortcut: KeyBindings.shared.hint(.accounts), section: "Actions") { model.showingAccounts = true },
             PaletteEntry(id: "connect", title: "Connect an account", subtitle: "Email, Beeper, iMessage", icon: "link", section: "Actions") {
                 model.showingOnboarding = true
             },
-            PaletteEntry(id: "zin", title: "Zoom in", icon: "plus.magnifyingglass", shortcut: "⌘+", section: "Actions") { Zoom.shared.zoomIn() },
-            PaletteEntry(id: "zout", title: "Zoom out", icon: "minus.magnifyingglass", shortcut: "⌘−", section: "Actions") { Zoom.shared.zoomOut() },
-            PaletteEntry(id: "keys", title: "Keyboard shortcuts", icon: "keyboard", shortcut: "⌘/", section: "Actions") { model.showingShortcuts = true },
+            PaletteEntry(id: "zin", title: "Zoom in", icon: "plus.magnifyingglass", shortcut: KeyBindings.shared.hint(.zoomIn), section: "Actions") { Zoom.shared.zoomIn() },
+            PaletteEntry(id: "zout", title: "Zoom out", icon: "minus.magnifyingglass", shortcut: KeyBindings.shared.hint(.zoomOut), section: "Actions") { Zoom.shared.zoomOut() },
+            PaletteEntry(id: "keys", title: "Keyboard shortcuts", icon: "keyboard", shortcut: KeyBindings.shared.hint(.shortcuts), section: "Actions") { model.showingShortcuts = true },
         ]
         if model.mode == .inbox, let c = model.selectedConversation {
             let name = SourceInfo.of(title: c.title, kind: c.kind, accountLabel: "", accountColor: "#999").title
             out.insert(contentsOf: [
-                PaletteEntry(id: "sum", title: "Summarize \(name)", icon: "text.alignleft", shortcut: "⇧⌘S", section: "This conversation") {
+                PaletteEntry(id: "sum", title: "Summarize \(name)", icon: "text.alignleft", shortcut: KeyBindings.shared.hint(.summarize), section: "This conversation") {
                     model.summarizeInline(c)
                 },
-                PaletteEntry(id: "read", title: c.unreadCount > 0 ? "Mark as read" : "Mark as unread", icon: "checkmark", shortcut: "⇧⌘U",
+                PaletteEntry(id: "read", title: c.unreadCount > 0 ? "Mark as read" : "Mark as unread", icon: "checkmark", shortcut: KeyBindings.shared.hint(.toggleRead),
                              section: "This conversation") { model.toggleRead() },
-                PaletteEntry(id: "arch", title: c.archived ? "Move to Inbox" : "Archive", icon: "archivebox", shortcut: "⌘E",
+                PaletteEntry(id: "arch", title: c.archived ? "Move to Inbox" : "Archive", icon: "archivebox", shortcut: KeyBindings.shared.hint(.archive),
                              section: "This conversation") { model.toggleArchived() },
-                PaletteEntry(id: "mute", title: c.muted ? "Unmute" : "Mute", icon: "bell.slash", shortcut: "⇧⌘M",
+                PaletteEntry(id: "mute", title: c.muted ? "Unmute" : "Mute", icon: "bell.slash", shortcut: KeyBindings.shared.hint(.mute),
                              section: "This conversation") { model.toggleMuted() },
             ], at: 0)
             if c.kind != .email {
                 out.insert(PaletteEntry(id: "suggest", title: "Suggest a reply", subtitle: "Drafts only, you approve before anything sends",
-                                        icon: "sparkles", shortcut: "⇧⌘R", section: "This conversation") {
+                                        icon: "sparkles", shortcut: KeyBindings.shared.hint(.suggestReply), section: "This conversation") {
                     model.suggestReply(for: c)
                 }, at: 1)
             }
@@ -193,49 +193,135 @@ struct CommandPalette: View {
 
 struct ShortcutsView: View {
     @Environment(\.dismiss) private var dismiss
+    var scrolls = true
+    @State private var recording: ShortcutAction?
+    @State private var monitor: Any?
+    private var keys: KeyBindings { KeyBindings.shared }
 
-    private let groups: [(String, [(String, String)])] = [
-        ("General", [("⌘K", "Command palette"), ("⌘N", "New ask"), ("⌘F", "Search"), ("⌘/", "Keyboard shortcuts"),
-                     ("⌘,", "Accounts"), ("⌘+ / ⌘− / ⌘0", "Zoom")]),
-        ("Navigate", [("⌘1", "Assistant"), ("⌘2", "Inbox"), ("⌘5", "Calendar"), ("⌥↓ / ⌥↑", "Next / previous conversation"),
-                      ("⇧⌘E", "Drafts to approve")]),
-        ("Conversation", [("⌘L", "Jump to the message box"), ("⇧⌘S", "Summarize"), ("⇧⌘R", "Suggest a reply"),
-                          ("⇧⌘U", "Mark read / unread"), ("⌘E", "Archive"), ("⇧⌘M", "Mute")]),
+    private let fixed: [(String, [(String, String)])] = [
         ("Message box", [("↵", "Send"), ("⌥↵", "New line"), (":name", "Emoji, ↑↓ then ⇥ or ↵"), ("⇥", "Accept suggested reply"),
                          ("esc", "Dismiss suggestion"), ("/", "Ask Birdsong about this chat")]),
         ("Drafts", [("→", "Send the top draft"), ("←", "Discard"), ("E", "Edit"), ("↓", "Skip")]),
     ]
 
+    private var groups: [(String, [ShortcutAction])] {
+        ["General", "Navigate", "Conversation", "View"].map { g in (g, ShortcutAction.allCases.filter { $0.group == g }) }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("Keyboard shortcuts").font(.ui(size: 15, weight: .semibold))
+                Text("Click a shortcut to change it").font(.ui(size: 12)).foregroundStyle(Theme.textQuaternary)
                 Spacer()
-                Button("Done") { dismiss() }.buttonStyle(GhostButtonStyle()).keyboardShortcut(.cancelAction)
+                if !keys.overrides.isEmpty {
+                    Button("Reset all") { keys.resetAll() }.buttonStyle(GhostButtonStyle())
+                }
+                Button("Done") { stopRecording(); dismiss() }.buttonStyle(GhostButtonStyle())
             }
             .padding(.horizontal, 22)
             .padding(.top, 18)
             .padding(.bottom, 6)
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible(), alignment: .top), GridItem(.flexible(), alignment: .top)],
-                          alignment: .leading, spacing: 22) {
-                    ForEach(groups, id: \.0) { group in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(group.0).font(.ui(size: 11, weight: .medium)).foregroundStyle(Theme.textQuaternary)
-                            ForEach(group.1, id: \.0) { key, label in
-                                HStack {
-                                    Text(label).font(.ui(size: 13)).foregroundStyle(Theme.textSecondary)
-                                    Spacer(minLength: 8)
-                                    KeyHint(text: key)
-                                }
+            if scrolls {
+                ScrollView { grid }
+            } else {
+                grid
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(width: 680, height: 560)
+        .background(Theme.page)
+        .onDisappear { stopRecording() }
+    }
+
+    private var grid: some View {
+        HStack(alignment: .top, spacing: 28) {
+            VStack(alignment: .leading, spacing: 22) {
+                ForEach(groups.prefix(2), id: \.0) { group in
+                    section(group.0) { ForEach(group.1) { action in row(action) } }
+                }
+            }
+            VStack(alignment: .leading, spacing: 22) {
+                ForEach(groups.suffix(2), id: \.0) { group in
+                    section(group.0) { ForEach(group.1) { action in row(action) } }
+                }
+                ForEach(fixed, id: \.0) { group in
+                    section(group.0) {
+                        ForEach(group.1, id: \.0) { key, label in
+                            HStack {
+                                Text(label).font(.ui(size: 13)).foregroundStyle(Theme.textSecondary)
+                                Spacer(minLength: 8)
+                                KeyHint(text: key)
                             }
                         }
                     }
                 }
-                .padding(22)
             }
         }
-        .frame(width: 640, height: 500)
-        .background(Theme.page)
+        .padding(22)
+    }
+
+    private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.ui(size: 11, weight: .medium)).foregroundStyle(Theme.textQuaternary)
+            content()
+        }
+    }
+
+    private func row(_ action: ShortcutAction) -> some View {
+        HStack(spacing: 6) {
+            Text(action.title).font(.ui(size: 13)).foregroundStyle(Theme.textSecondary).lineLimit(1)
+            Spacer(minLength: 8)
+            if keys.isCustom(action) && recording != action {
+                Button { keys.reset(action) } label: {
+                    Image(systemName: "arrow.uturn.backward").font(.ui(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.textTertiary)
+                .help("Reset to \(action.defaultBinding?.display ?? "none")")
+            }
+            Button { recording == action ? stopRecording() : startRecording(action) } label: {
+                Group {
+                    if recording == action {
+                        Text("Type shortcut…").foregroundStyle(Theme.textPrimary)
+                    } else if let hint = keys.hint(action) {
+                        Text(hint).foregroundStyle(Theme.textTertiary)
+                    } else {
+                        Text("None").foregroundStyle(Theme.textQuaternary)
+                    }
+                }
+                .font(.system(size: 10.5 * Zoom.shared.factor, weight: .medium, design: .monospaced))
+                .padding(.horizontal, 6)
+                .frame(minWidth: 44, minHeight: 19 * Zoom.shared.factor)
+                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(recording == action ? Theme.selected : Theme.sidebar))
+                .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(recording == action ? Theme.textTertiary : Theme.inputBorder))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func startRecording(_ action: ShortcutAction) {
+        stopRecording()
+        recording = action
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard let target = recording else { return event }
+            if event.keyCode == 53 { stopRecording(); return nil }
+            if event.keyCode == 51 && event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty {
+                keys.set(nil, for: target)
+                stopRecording()
+                return nil
+            }
+            guard let binding = KeyBinding(event: event) else { NSSound.beep(); return nil }
+            keys.set(binding, for: target)
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+        recording = nil
     }
 }
