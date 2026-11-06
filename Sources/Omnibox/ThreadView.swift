@@ -192,8 +192,8 @@ struct ThreadView: View {
                 }
                 .padding(.horizontal, conversation.kind == .email ? 28 : 24)
                 .padding(.vertical, 8)
-                .frame(maxWidth: conversation.kind == .email ? 960 : 920, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: conversation.kind == .email ? .center : .leading)
+                .frame(maxWidth: conversation.kind == .email ? 960 : .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
             .id(conversation.id)
             .scrollContentBackground(.hidden)
