@@ -12,7 +12,7 @@ struct AccountSetupView: View {
     @Environment(\.dismiss) private var dismiss
 
     enum Choice: String, CaseIterable, Identifiable {
-        case gmail, icloud, fastmail, outlook, otherEmail, matrix
+        case gmail, outlook, icloud, fastmail, otherEmail, beeper, imessage, matrix
         var id: String { rawValue }
 
         var title: String {
@@ -23,6 +23,8 @@ struct AccountSetupView: View {
             case .outlook: return "Outlook"
             case .otherEmail: return "Other email"
             case .matrix: return "Matrix"
+            case .beeper: return "Beeper"
+            case .imessage: return "iMessage"
             }
         }
 
@@ -31,9 +33,11 @@ struct AccountSetupView: View {
             case .gmail: return "Google Workspace or personal"
             case .icloud: return "Receive only — Apple blocks third-party sending"
             case .fastmail: return "Send and receive"
-            case .outlook: return "Receive only — Microsoft requires STARTTLS"
+            case .outlook: return "Outlook.com, Hotmail, Microsoft 365"
             case .otherEmail: return "Any IMAP provider, found automatically"
             case .matrix: return "matrix.org or your own homeserver"
+            case .beeper: return "WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal…"
+            case .imessage: return "Messages on this Mac"
             }
         }
 
@@ -43,6 +47,8 @@ struct AccountSetupView: View {
             case .icloud: return "cloud.fill"
             case .outlook: return "envelope.badge.fill"
             case .matrix: return "bubble.left.and.bubble.right.fill"
+            case .beeper: return "bubble.left.and.text.bubble.right.fill"
+            case .imessage: return "message.fill"
             }
         }
 
@@ -54,6 +60,8 @@ struct AccountSetupView: View {
             case .outlook: return "#9A6DD7"
             case .otherEmail: return "#787774"
             case .matrix: return "#4DAB6D"
+            case .beeper: return "#7B61FF"
+            case .imessage: return "#34C759"
             }
         }
 
@@ -68,6 +76,7 @@ struct AccountSetupView: View {
             case .outlook: return "you@outlook.com"
             case .otherEmail: return "you@example.com"
             case .matrix: return "@you:matrix.org"
+            case .beeper, .imessage: return ""
             }
         }
 
@@ -78,7 +87,7 @@ struct AccountSetupView: View {
             case .icloud: return URL(string: "https://account.apple.com")
             case .fastmail: return URL(string: "https://app.fastmail.com/settings/security/apppasswords")
             case .outlook: return URL(string: "https://account.microsoft.com/security")
-            case .otherEmail, .matrix: return nil
+            case .otherEmail, .matrix, .beeper, .imessage: return nil
             }
         }
 
@@ -87,6 +96,7 @@ struct AccountSetupView: View {
         }
     }
 
+    var initialChoice: Choice? = nil
     @State private var choice: Choice?
     @State private var address = ""
     @State private var password = ""
@@ -129,8 +139,9 @@ struct AccountSetupView: View {
                 footer
             }
         }
-        .frame(width: 460, height: choice == nil ? 470 : 430)
+        .frame(width: 480, height: choice == nil ? 560 : 520)
         .background(Theme.page)
+        .onAppear { if let initialChoice, choice == nil { select(initialChoice) } }
     }
 
     // MARK: - Header
@@ -167,8 +178,16 @@ struct AccountSetupView: View {
     // MARK: - Step one
 
     private var providerList: some View {
-        VStack(spacing: 3) {
+        VStack(alignment: .leading, spacing: 3) {
             ForEach(Choice.allCases) { option in
+                if option == .gmail || option == .beeper {
+                    Text(option == .gmail ? "Email" : "Chats")
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.textQuaternary)
+                        .padding(.horizontal, 10)
+                        .padding(.top, option == .gmail ? 2 : 12)
+                        .padding(.bottom, 2)
+                }
                 NotionRow(padding: EdgeInsets(top: 9, leading: 10, bottom: 9, trailing: 10)) {
                     select(option)
                 } content: {
@@ -221,7 +240,7 @@ struct AccountSetupView: View {
         case .icloud: return "icloud.com"
         case .fastmail: return "fastmail.com"
         case .outlook: return "outlook.com"
-        case .otherEmail, .matrix: return "example.com"
+        case .otherEmail, .matrix, .beeper, .imessage: return "example.com"
         }
     }
 
@@ -233,6 +252,12 @@ struct AccountSetupView: View {
 
         if option == .gmail && !useAppPassword {
             googleSignIn
+        } else if option == .beeper {
+            BeeperConnectForm(model: model) { dismiss() }
+        } else if option == .imessage {
+            IMessageConnectForm(model: model) { dismiss() }
+        } else if option == .outlook && !useAppPassword {
+            MicrosoftConnectForm(model: model) { dismiss() }
         } else {
             passwordForm(option)
         }
@@ -557,7 +582,11 @@ struct AccountSetupView: View {
     }
 
     private var showsConnectButton: Bool {
-        !(choice == .gmail && !useAppPassword)
+        switch choice {
+        case .gmail, .outlook: return useAppPassword
+        case .beeper, .imessage: return false
+        default: return true
+        }
     }
 
     /// Saves the one-time client credentials, reporting anything that goes

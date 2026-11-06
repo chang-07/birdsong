@@ -28,6 +28,12 @@ public struct IMessageItem: Sendable, Hashable {
 public final class IMessageReader: @unchecked Sendable {
     public static var defaultPath: String { NSHomeDirectory() + "/Library/Messages/chat.db" }
 
+    public static var hasAccess: Bool {
+        guard let handle = FileHandle(forReadingAtPath: defaultPath) else { return false }
+        try? handle.close()
+        return true
+    }
+
     private let path: String
     private let lock = NSLock()
     private var contacts: [String: String]?

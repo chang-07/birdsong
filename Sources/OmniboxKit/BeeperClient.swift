@@ -31,6 +31,24 @@ public struct BeeperClient: Sendable {
         return BeeperClient(config: .init(token: token))
     }
 
+    public static func saveToken(_ token: String, service: String = "beeper-desktop-api", account: String = "beeper") throws {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = Data(token.utf8)
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { throw ConnectorError("could not save the Beeper token (keychain status \(status))") }
+    }
+
+    public static func probe(token: String) async throws -> [String] {
+        let accounts = try await BeeperClient(config: .init(token: token)).accounts()
+        return accounts.compactMap(\.network)
+    }
+
     public static func keychainToken(service: String = "beeper-desktop-api", account: String = "beeper") -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

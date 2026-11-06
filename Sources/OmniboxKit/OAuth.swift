@@ -62,6 +62,18 @@ public struct OAuthTokens: Sendable {
 /// sensible to ship: an embedded secret in an open source app is not a secret,
 /// and borrowing another client's id would be using someone else's identity.
 /// So it is configured once, here, and every account added afterwards reuses it.
+public enum MicrosoftAppCredentials {
+    private static let clientIDDefault = "com.omnibox.microsoft-client-id"
+
+    public static var clientID: String? {
+        get {
+            let v = UserDefaults.standard.string(forKey: clientIDDefault)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (v?.isEmpty ?? true) ? nil : v
+        }
+        set { UserDefaults.standard.set(newValue, forKey: clientIDDefault) }
+    }
+}
+
 public enum GoogleAppCredentials {
     private static let clientIDDefault = "com.omnibox.google-client-id"
     private static let clientSecretDefault = "com.omnibox.google-client-secret"
