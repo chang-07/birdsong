@@ -118,9 +118,22 @@ public final class SyncEngine {
         )
     }
 
+    public private(set) var changedConversations: Set<String>? = nil
+    private var pendingChanges: Set<String> = []
+    private var flushTask: Task<Void, Never>?
+
     private func noteDelivery(_ conversationID: String) {
         lastDeliveredConversationID = conversationID
-        revision &+= 1
+        pendingChanges.insert(conversationID)
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self else { return }
+            changedConversations = pendingChanges
+            pendingChanges = []
+            flushTask = nil
+            revision &+= 1
+        }
     }
 
     private func setStatus(accountID: String, state: ConnectorState, detail: String?) {
@@ -131,6 +144,7 @@ public final class SyncEngine {
 
     /// Nudge every view to re-query after a local mutation.
     public func touch() {
+        changedConversations = nil
         revision &+= 1
     }
 

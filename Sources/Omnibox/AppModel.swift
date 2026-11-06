@@ -299,7 +299,9 @@ final class AppModel {
         guard let engine, engine.revision != lastRevision else { return }
         lastRevision = engine.revision
         reload()
-        loadSelection()
+        if let id = selectedConversationID, engine.changedConversations.map({ $0.contains(id) }) ?? true {
+            loadSelection()
+        }
         notifyIfNeeded()
     }
 
@@ -514,7 +516,10 @@ final class AppModel {
 
     func loadOutbox() {
         guard let engine else { return }
-        Task { outboxItems = (try? await engine.outbox.all()) ?? [] }
+        Task {
+            let fresh = (try? await engine.outbox.all()) ?? []
+            if fresh != outboxItems { outboxItems = fresh }
+        }
     }
 
     func approveOutbox(_ id: String) {

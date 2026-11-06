@@ -392,10 +392,10 @@ public final class MessageStore: @unchecked Sendable {
     public func amendMessage(accountID: String, externalID: String, body: String) throws -> String? {
         lock.lock(); defer { lock.unlock() }
         let rows = try db.query(
-            "SELECT conversation_id FROM messages WHERE account_id = ? AND external_id = ?",
+            "SELECT conversation_id, body FROM messages WHERE account_id = ? AND external_id = ?",
             [.text(accountID), .text(externalID)]
         )
-        guard let row = rows.first else { return nil }
+        guard let row = rows.first, row.string("body") != body else { return nil }
         try db.run(
             "UPDATE messages SET body = ? WHERE account_id = ? AND external_id = ?",
             [.text(body), .text(accountID), .text(externalID)]
