@@ -147,7 +147,7 @@ struct SourceSummary: Identifiable, Hashable {
 }
 
 struct MentionText {
-    nonisolated(unsafe) private static let regex = try? NSRegularExpression(pattern: "@[\\p{L}][\\p{L}\\p{N}._-]*(?: [\\p{Lu}][\\p{L}]+)?")
+    private static let regex = try? NSRegularExpression(pattern: "@[\\p{L}][\\p{L}\\p{N}._-]*(?: [\\p{Lu}][\\p{L}]+)?")
 
     static func attributed(_ text: String) -> AttributedString {
         var out = AttributedString(text)
