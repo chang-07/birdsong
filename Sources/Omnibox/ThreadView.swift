@@ -371,16 +371,23 @@ struct ThreadView: View {
                 .fill(composerFocused ? Theme.raised : Theme.field))
             .overlay(RoundedRectangle(cornerRadius: 15 * z, style: .continuous).strokeBorder(Theme.inputBorder))
             .glowRing(cornerRadius: 15 * z, active: !draft.isEmpty, aurora: true, visible: composerFocused)
-            .overlay(alignment: .topLeading) {
-                let m = emojiMatches
-                if !m.isEmpty {
-                    EmojiPopover(matches: m, query: emojiToken ?? "", selected: min(emojiIndex, m.count - 1),
-                                 onHover: { emojiIndex = $0 }, onPick: insertEmoji)
-                        .alignmentGuide(.top) { d in d[.bottom] + 8 }
-                        .padding(.leading, 40 * z)
-                        .transition(.scale(scale: 0.96, anchor: .bottomLeading).combined(with: .opacity))
-                }
+            .overlay(alignment: .top) {
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 0)
+                    .overlay(alignment: .bottomLeading) {
+                        let m = emojiMatches
+                        if !m.isEmpty {
+                            EmojiPopover(matches: m, query: emojiToken ?? "", selected: min(emojiIndex, m.count - 1),
+                                         onHover: { emojiIndex = $0 }, onPick: insertEmoji)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.bottom, 8)
+                                .padding(.leading, 40 * z)
+                                .transition(.scale(scale: 0.96, anchor: .bottomLeading).combined(with: .opacity))
+                        }
+                    }
             }
+            .zIndex(2)
             .animation(.spring(response: 0.28, dampingFraction: 0.85), value: emojiMatches.isEmpty)
             HStack(spacing: 14) {
                 if ghost != nil {
