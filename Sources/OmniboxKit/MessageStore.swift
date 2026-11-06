@@ -28,6 +28,7 @@ public final class MessageStore: @unchecked Sendable {
 
     static let schema = """
     PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
 
     CREATE TABLE IF NOT EXISTS accounts (
@@ -69,6 +70,7 @@ public final class MessageStore: @unchecked Sendable {
     );
     CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, sent_at);
     CREATE INDEX IF NOT EXISTS idx_msg_unread ON messages(read, sent_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_msg_conv_read ON messages(conversation_id, read);
 
     -- Search index, kept in sync by triggers so a message is findable the
     -- instant it lands.
@@ -243,7 +245,7 @@ public final class MessageStore: @unchecked Sendable {
 
         var clauses = [query.filter == .archived ? "c.archived = 1" : "c.archived = 0"]
         var params: [SQLValue] = []
-        if query.filter == .unread { clauses.append("COALESCE(unread.n, 0) > 0") }
+        if query.filter == .unread { clauses.append("unread_count > 0") }
         if let accountID = query.accountID {
             clauses.append("c.account_id = ?")
             params.append(.text(accountID))
@@ -253,20 +255,13 @@ public final class MessageStore: @unchecked Sendable {
         let rows = try db.query(
             """
             SELECT c.*, a.label AS account_label, a.color AS account_color,
-                   COALESCE(unread.n, 0) AS unread_count,
-                   last.body AS preview, last.sender_name AS preview_sender, COALESCE(last.outbound, 0) AS last_outbound
+                   (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0) AS unread_count,
+                   substr(l.body, 1, 600) AS preview, l.sender_name AS preview_sender, COALESCE(l.outbound, 0) AS last_outbound
             FROM conversations c
             JOIN accounts a ON a.id = c.account_id
-            LEFT JOIN (
-              SELECT conversation_id, COUNT(*) AS n FROM messages WHERE read = 0
-              GROUP BY conversation_id
-            ) unread ON unread.conversation_id = c.id
-            LEFT JOIN (
-              SELECT m.* FROM messages m
-              JOIN (SELECT conversation_id, MAX(sent_at) AS t FROM messages GROUP BY conversation_id) x
-                ON x.conversation_id = m.conversation_id AND x.t = m.sent_at
-              GROUP BY m.conversation_id
-            ) last ON last.conversation_id = c.id
+            LEFT JOIN messages l ON l.rowid = (
+              SELECT rowid FROM messages WHERE conversation_id = c.id ORDER BY sent_at DESC LIMIT 1
+            )
             WHERE \(clauses.joined(separator: " AND "))
             ORDER BY c.last_activity DESC
             LIMIT ?
@@ -605,7 +600,7 @@ public final class MessageStore: @unchecked Sendable {
     }
 
     private static func oneLine(_ text: String) -> String {
-        let collapsed = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let collapsed = text.prefix(600).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return String(collapsed.prefix(220))
     }
 

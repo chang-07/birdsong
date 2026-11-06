@@ -199,14 +199,16 @@ final class AppModel {
     }
 
     var filter: FeedFilter = .all {
-        didSet { if mode != .inbox { mode = .inbox }; scheduleReload() }
+        didSet { if mode != .inbox { mode = .inbox }; if filter != oldValue { scheduleReload() } }
     }
     var accountFilter: String? {
-        didSet { if mode != .inbox { mode = .inbox }; scheduleReload() }
+        didSet { if mode != .inbox { mode = .inbox }; if accountFilter != oldValue { scheduleReload() } }
     }
     enum Tab { case inbox, chats, mail }
     var tab: Tab = .inbox {
         didSet {
+            if mode != .inbox { mode = .inbox }
+            guard tab != oldValue else { return }
             switch tab {
             case .inbox: sourceFilter = nil
             case .chats: sourceFilter = "Chats"
@@ -218,14 +220,14 @@ final class AppModel {
     private(set) var chatsUnread = 0
     private(set) var mailUnread = 0
 
-    static func needsYou(_ item: FeedItem) -> Bool {
+    nonisolated static func needsYou(_ item: FeedItem) -> Bool {
         guard !item.lastOutbound, !item.conversation.archived, !item.conversation.muted else { return false }
         if item.conversation.kind == .email { return item.conversation.unreadCount > 0 }
         return item.conversation.lastActivity > Date().addingTimeInterval(-14 * 86400)
     }
 
     var sourceFilter: String? {
-        didSet { if mode != .inbox { mode = .inbox }; scheduleReload() }
+        didSet { if mode != .inbox { mode = .inbox }; if sourceFilter != oldValue { scheduleReload() } }
     }
     private(set) var sources: [SourceSummary] = []
     var searchText: String = "" {
@@ -312,39 +314,75 @@ final class AppModel {
         }
     }
 
+    struct FeedSnapshot: Sendable {
+        var items: [FeedItem]
+        var allItems: [FeedItem]
+        var inboxCount: Int
+        var sources: [SourceSummary]
+        var chatsUnread: Int
+        var mailUnread: Int
+        var counts: InboxCounts
+        var searchHits: [SearchHit]
+    }
+
+    nonisolated static func computeFeed(store: MessageStore, filter: FeedFilter, accountFilter: String?, sourceFilter: String?,
+                                        tab: Tab, selected: String?, search: String?) throws -> FeedSnapshot {
+        let everything = try store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
+        let feed = filter == .all && accountFilter == nil
+            ? Array(everything.prefix(300))
+            : try store.feed(FeedQuery(filter: filter, accountID: accountFilter, limit: 300))
+        var shown = sourceFilter.map { name in
+            feed.filter { name == "Chats" ? $0.conversation.kind != .email : SourceInfo.network(of: $0) == name }
+        } ?? feed
+        if tab == .inbox && filter == .all && sourceFilter == nil && accountFilter == nil {
+            shown = feed.filter(needsYou)
+            if let sel = selected, !shown.contains(where: { $0.id == sel }), let kept = feed.first(where: { $0.id == sel }) {
+                shown.append(kept)
+                shown.sort { $0.conversation.lastActivity > $1.conversation.lastActivity }
+            }
+        }
+        return FeedSnapshot(
+            items: shown,
+            allItems: everything,
+            inboxCount: feed.filter(needsYou).count,
+            sources: SourceSummary.build(from: everything),
+            chatsUnread: everything.filter { $0.conversation.kind != .email && $0.conversation.unreadCount > 0 }.count,
+            mailUnread: everything.filter { $0.conversation.kind == .email && $0.conversation.unreadCount > 0 }.count,
+            counts: try store.counts(),
+            searchHits: try search.map { try store.search($0) } ?? [])
+    }
+
+    private var reloadGeneration = 0
+
     func reload() {
         guard let engine else { return }
-        do {
-            let everything = try engine.store.feed(FeedQuery(filter: .all, accountID: nil, limit: 400))
-            let feed = filter == .all && accountFilter == nil
-                ? Array(everything.prefix(300))
-                : try engine.store.feed(FeedQuery(filter: filter, accountID: accountFilter, limit: 300))
-            var shown = sourceFilter.map { name in
-                feed.filter { name == "Chats" ? $0.conversation.kind != .email : SourceInfo.network(of: $0) == name }
-            } ?? feed
-            if tab == .inbox && filter == .all && sourceFilter == nil && accountFilter == nil {
-                shown = feed.filter(Self.needsYou)
-                if let sel = selectedConversationID, !shown.contains(where: { $0.id == sel }),
-                   let kept = feed.first(where: { $0.id == sel }) {
-                    shown.append(kept)
-                    shown.sort { $0.conversation.lastActivity > $1.conversation.lastActivity }
-                }
+        let store = engine.store
+        let filter = filter, accountFilter = accountFilter, sourceFilter = sourceFilter, tab = tab
+        let selected = selectedConversationID, search = isSearching ? searchText : nil
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try Self.computeFeed(store: store, filter: filter, accountFilter: accountFilter, sourceFilter: sourceFilter,
+                                              tab: tab, selected: selected, search: search) }
+            }.value
+            guard generation == reloadGeneration else { return }
+            switch result {
+            case .success(let snap): apply(snap)
+            case .failure(let error): errorMessage = "Could not read the inbox: \(error)"
             }
-            items = shown
-            inboxCount = feed.filter(Self.needsYou).count
-            sources = SourceSummary.build(from: everything)
-            allItems = everything
-            chatsUnread = everything.filter { $0.conversation.kind != .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
-            mailUnread = everything.filter { $0.conversation.kind == .email && $0.conversation.unreadCount > 0 && !$0.conversation.archived }.count
-            counts = try engine.store.counts()
-            if isSearching {
-                searchHits = try engine.store.search(searchText)
-            } else {
-                searchHits = []
-            }
-        } catch {
-            errorMessage = "Could not read the inbox: \(error)"
         }
+    }
+
+    private func apply(_ snap: FeedSnapshot) {
+        if items != snap.items { items = snap.items }
+        if allItems != snap.allItems { allItems = snap.allItems }
+        if inboxCount != snap.inboxCount { inboxCount = snap.inboxCount }
+        if sources != snap.sources { sources = snap.sources }
+        if chatsUnread != snap.chatsUnread { chatsUnread = snap.chatsUnread }
+        if mailUnread != snap.mailUnread { mailUnread = snap.mailUnread }
+        if counts != snap.counts { counts = snap.counts }
+        if searchHits != snap.searchHits { searchHits = snap.searchHits }
     }
 
     private func reloadSearchSoon() {
