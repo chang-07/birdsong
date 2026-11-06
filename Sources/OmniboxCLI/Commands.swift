@@ -176,6 +176,21 @@ struct Commands {
         return "queued \(item.id) [pending] email from \(acct.address) to \(env.to.joined(separator: ", "))\(cc), subject \"\(env.subject)\". Chang must approve it (omnibox approve \(item.id) or the app's Approvals view)."
     }
 
+    func markRead(chatIDs: [String], all: Bool, source: String?) throws -> String {
+        guard all || !chatIDs.isEmpty else { throw CLIError("pass chat_ids, or all: true") }
+        let kind: AccountKind? = switch source?.lowercased() {
+        case "mail", "email": .email
+        case "chats", "chat": .matrix
+        default: nil
+        }
+        let found = try store().unreadConversations(kind: kind, externalIDs: all ? nil : chatIDs)
+        guard !found.isEmpty else { return "Nothing to mark: no unread conversations matched." }
+        try ReadRequests.enqueue(found.map(\.id), in: Paths.support)
+        let names = found.prefix(12).map { "\($0.title) (\($0.unread))" }.joined(separator: ", ")
+        let more = found.count > 12 ? " and \(found.count - 12) more" : ""
+        return "Marked \(found.count) conversation\(found.count == 1 ? "" : "s") as read in Birdsong: \(names)\(more). Birdsong also sends read receipts where the network supports them."
+    }
+
     func outbox(pendingOnly: Bool) throws -> String {
         let s = try store()
         let items = pendingOnly ? try s.outbox(status: .pending) : try s.outbox()

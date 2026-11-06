@@ -347,6 +347,35 @@ public final class MessageStore: @unchecked Sendable {
         return InboxCounts(total: total.first?.int("n") ?? 0, unread: unread.first?.int("n") ?? 0)
     }
 
+    public struct UnreadConversation: Sendable {
+        public let id: String
+        public let title: String
+        public let kind: AccountKind
+        public let unread: Int
+    }
+
+    public func unreadConversations(kind: AccountKind? = nil, externalIDs: [String]? = nil) throws -> [UnreadConversation] {
+        lock.lock(); defer { lock.unlock() }
+        var sql = """
+            SELECT c.id, c.title, c.kind, COUNT(m.id) AS n FROM conversations c
+            JOIN messages m ON m.conversation_id = c.id AND m.read = 0
+            WHERE c.archived = 0
+            """
+        var params: [SQLValue] = []
+        if let kind { sql += " AND c.kind = ?"; params.append(.text(kind.rawValue)) }
+        if let externalIDs {
+            guard !externalIDs.isEmpty else { return [] }
+            let marks = Array(repeating: "?", count: externalIDs.count).joined(separator: ",")
+            sql += " AND (c.external_id IN (\(marks)) OR c.id IN (\(marks)))"
+            params += externalIDs.map { .text($0) } + externalIDs.map { .text($0) }
+        }
+        sql += " GROUP BY c.id ORDER BY c.last_activity DESC"
+        return try db.query(sql, params).map {
+            UnreadConversation(id: $0.string("id"), title: $0.string("title"),
+                               kind: AccountKind(rawValue: $0.string("kind")) ?? .email, unread: $0.int("n"))
+        }
+    }
+
     // MARK: - Mutations
 
     public func markRead(conversationID: String, read: Bool) throws {

@@ -10,6 +10,7 @@ import OmniboxKit
 @Observable
 final class AppModel {
     private(set) var engine: SyncEngine?
+    private var dataDirectory: URL?
     private(set) var startupError: String?
     private(set) var configuration = Configuration(accounts: [])
     var showingAccounts = false
@@ -289,8 +290,10 @@ final class AppModel {
             if !problems.isEmpty { startupError = problems.joined(separator: "\n") }
 
             self.engine = engine
+            dataDirectory = directory
             reload()
             Task { await engine.startAll() }
+            applyReadRequests()
             requestNotificationPermission()
         } catch {
             startupError = "Could not open the message store: \(error)"
@@ -475,6 +478,15 @@ final class AppModel {
         guard let engine, let conversation = selectedConversation, conversation.unreadCount > 0 else { return }
         Task {
             await engine.markRead(conversationID: conversationID, read: true)
+        }
+    }
+
+    func applyReadRequests() {
+        guard let engine, let dataDirectory else { return }
+        let ids = ReadRequests.drain(in: dataDirectory)
+        guard !ids.isEmpty else { return }
+        Task {
+            for id in ids { await engine.markRead(conversationID: id, read: true) }
         }
     }
 

@@ -139,6 +139,9 @@ struct RootView: View {
             model.updateBadge()
             model.loadOutbox()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.applyReadRequests()
+        }
         .sheet(isPresented: $model.showingAccounts) {
             AccountsView(model: model)
         }

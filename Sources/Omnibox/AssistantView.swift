@@ -29,7 +29,8 @@ struct AssistantView: View {
         .background(Theme.page)
         .onAppear {
             focused = true
-            assistant.onTurnFinished = { [weak model] in model?.loadOutbox() }
+            assistant.onTurnFinished = { [weak model] in model?.loadOutbox(); model?.applyReadRequests() }
+            assistant.onToolResult = { [weak model] in model?.applyReadRequests() }
             model.loadOutbox()
         }
     }
@@ -365,6 +366,7 @@ private struct TurnView: View {
         if turn.tools.contains("list_events") { parts.append("checked your calendar") }
         let drafts = turn.tools.filter { $0.hasPrefix("draft") }.count
         if drafts > 0 { parts.append("drafted \(drafts) \(drafts == 1 ? "reply" : "replies")") }
+        if turn.tools.contains("mark_read") { parts.append("marked as read") }
         var summary = parts.isEmpty ? "Looked around" : parts.joined(separator: ", ")
         summary = summary.prefix(1).uppercased() + summary.dropFirst()
         if let end = turn.finishedAt {
@@ -385,6 +387,7 @@ private struct TurnView: View {
         case "list_outbox": return "Checked drafts"
         case "list_events": return "Checked calendar"
         case "draft_message", "draft_email", "draft_email_reply": return "Drafted a reply"
+        case "mark_read": return "Marked as read"
         default: return t.replacingOccurrences(of: "_", with: " ")
         }
     }

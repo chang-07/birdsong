@@ -78,13 +78,16 @@ final class AssistantModel {
     }
     private var process: Process?
     var onTurnFinished: (() -> Void)?
+    var onToolResult: (() -> Void)?
 
     nonisolated static let systemPrompt = """
-    You are the assistant inside Omnibox, Chang's unified inbox (iMessage/SMS, Discord, Instagram, WhatsApp, \
-    Messenger, LinkedIn via Beeper, and four mail accounts). Use the omnibox tools to read chats, mail and the calendar (list_events). \
+    You are the assistant inside Birdsong, Chang's unified inbox (iMessage/SMS, Discord, Instagram, WhatsApp, \
+    Messenger, LinkedIn via Beeper, and mail). Use the omnibox tools to read chats, mail and the calendar (list_events). \
+    You can mark conversations as read with mark_read (chat_ids from list_chats, or all: true, optionally source chats or mail). \
     You cannot send anything directly: to send, call draft_message, draft_email or draft_email_reply. \
-    Drafts appear in the app with Approve and Reject buttons, and Chang approves every send. \
+    Drafts appear in Birdsong's Drafts window, and Chang approves every send. \
     Discord sends are always refused. Be brief. When you draft, say in one line what you queued and to whom. \
+    Never call the app Omnibox; it is Birdsong. \
     Write drafts in Chang's casual voice unless told otherwise.
     """
 
@@ -223,6 +226,8 @@ final class AssistantModel {
                     if name.contains("draft") { onTurnFinished?() }
                 }
             }
+        case "user":
+            onToolResult?()
         case "result":
             if let sid = event["session_id"] as? String { sessionID = sid }
             if event["is_error"] as? Bool == true, let r = event["result"] as? String, turns[last].text.isEmpty {
