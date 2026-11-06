@@ -146,6 +146,7 @@ struct ConversationListView: View {
                         ConversationRow(item: item, selected: item.id == model.selectedConversationID) {
                             model.select(item.id)
                         }
+                        .equatable()
                         .contextMenu {
                             Button(item.conversation.unreadCount > 0 ? "Mark as Read" : "Mark as Unread") {
                                 model.select(item.id)
@@ -210,11 +211,13 @@ struct ConversationListView: View {
     }
 }
 
-private struct ConversationRow: View {
+private struct ConversationRow: View, Equatable {
     let item: FeedItem
     let selected: Bool
     let action: () -> Void
     @State private var hovering = false
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.item == b.item && a.selected == b.selected }
 
     private var unread: Bool { item.conversation.unreadCount > 0 }
 

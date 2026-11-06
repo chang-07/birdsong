@@ -28,7 +28,7 @@ struct GlowRing: ViewModifier {
         if reduceMotion || snapshot {
             draw(40)
         } else {
-            TimelineView(.animation(minimumInterval: 1 / 30)) { timeline in
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: !visible)) { timeline in
                 draw(timeline.date.timeIntervalSinceReferenceDate * (active ? 90 : 16))
             }
         }

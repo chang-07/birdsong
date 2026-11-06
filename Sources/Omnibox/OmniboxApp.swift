@@ -103,7 +103,6 @@ struct OmniboxApp: App {
 
 struct RootView: View {
     @Bindable var model: AppModel
-    @State private var ticker = Date()
 
     var body: some View {
         Group {
@@ -162,10 +161,6 @@ struct RootView: View {
             }
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.86), value: model.showingPalette)
-        // Relative timestamps ("12m ago") need a nudge to stay honest.
-        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now in
-            ticker = now
-        }
         .alert("Something went wrong",
                isPresented: Binding(get: { model.errorMessage != nil },
                                     set: { if !$0 { model.errorMessage = nil } })) {

@@ -19,11 +19,11 @@ public enum MessageText {
         "hugging": "🤗", "partying_face": "🥳", "zany_face": "🤪", "yawning_face": "🥱", "heart_hands": "🫶",
     ]
 
+    nonisolated(unsafe) private static let shortcodeRegex = try? NSRegularExpression(pattern: #":([a-z0-9_+\-]{1,32}):"#)
+
     public static func emojify(_ text: String) -> String {
-        guard text.contains(":") else { return text }
+        guard text.contains(":"), let regex = shortcodeRegex else { return text }
         var out = text
-        let pattern = #":([a-z0-9_+\-]{1,32}):"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let ns = text as NSString
         for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
             let name = ns.substring(with: match.range(at: 1))

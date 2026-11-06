@@ -267,9 +267,10 @@ private struct LiveDot: View {
             .background(
                 Circle().stroke(ok ? Theme.live : Theme.destructive, lineWidth: 1)
                     .scaleEffect(pulse ? 2.4 : 1)
-                    .opacity(pulse ? 0 : 0.6)
+                    .opacity(ok ? 0 : (pulse ? 0 : 0.6))
             )
             .onAppear {
+                guard !ok else { return }
                 withAnimation(.easeOut(duration: 2.4).repeatForever(autoreverses: false)) { pulse = true }
             }
     }
