@@ -27,10 +27,16 @@ cp "$(dirname "$BINARY")/OmniboxCLI" "$APP/Contents/MacOS/OmniboxCLI"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# Ad-hoc signature: enough for the app to launch, hold a keychain-free config,
-# and register for notifications locally. Distribution needs a real identity.
-codesign --force --sign - --timestamp=none "$APP" >/dev/null 2>&1 \
-    || echo "warning: could not ad-hoc sign the bundle" >&2
+# Sign with a stable identity so macOS keeps Full Disk Access and keychain
+# grants across rebuilds; an ad-hoc signature changes every build.
+IDENTITY="${BIRDSONG_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ {print $2; exit}')}"
+if [ -n "$IDENTITY" ] && codesign --force --sign "$IDENTITY" --timestamp=none "$APP" >/dev/null 2>&1; then
+    echo "Signed with $(security find-identity -v -p codesigning | awk -v id="$IDENTITY" '$2 == id {sub(/^[^"]*"/, ""); sub(/"$/, ""); print; exit}')"
+else
+    codesign --force --sign - --timestamp=none "$APP" >/dev/null 2>&1 \
+        || echo "warning: could not sign the bundle" >&2
+    echo "warning: ad-hoc signed; Full Disk Access resets on every rebuild" >&2
+fi
 
 echo "Built $APP"
 echo "Run it with:  open $APP"
