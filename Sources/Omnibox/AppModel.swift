@@ -242,7 +242,10 @@ final class AppModel {
         didSet { loadSelection() }
     }
     private(set) var selectedConversation: Conversation?
-    private(set) var selectedMessages: [Message] = []
+    private(set) var selectedMessages: [Message] = [] {
+        didSet { selectedDays = ThreadView.days(from: selectedMessages) }
+    }
+    private(set) var selectedDays: [ThreadView.DaySection] = []
 
     var errorMessage: String?
     var isSending = false
@@ -408,7 +411,7 @@ final class AppModel {
             return
         }
         selectedConversation = found.conversation
-        selectedMessages = found.messages
+        if selectedMessages != found.messages { selectedMessages = found.messages }
     }
 
     // MARK: - Accounts

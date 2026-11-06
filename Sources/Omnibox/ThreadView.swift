@@ -179,7 +179,7 @@ struct ThreadView: View {
                             .padding(.top, 18)
                             .padding(.bottom, 6)
                     }
-                    ForEach(days(from: model.selectedMessages)) { day in
+                    ForEach(model.selectedDays) { day in
                         DayDivider(date: day.date)
                         ForEach(day.groups) { group in
                             if conversation.kind == .email {
@@ -246,37 +246,30 @@ struct ThreadView: View {
 
     /// Consecutive messages from one sender within a few minutes collapse into
     /// a group with a single header — the layout every modern chat app uses.
-    private func days(from messages: [Message]) -> [DaySection] {
+    nonisolated static func days(from messages: [Message]) -> [DaySection] {
         let calendar = Calendar.current
         var sections: [DaySection] = []
-
+        var currentDay: Date?
         for message in messages {
             let day = calendar.startOfDay(for: message.sentAt)
-
-            if var section = sections.last, calendar.isDate(section.date, inSameDayAs: day) {
-                if var group = section.groups.last,
-                   group.senderHandle == message.senderHandle,
-                   group.outbound == message.outbound,
-                   message.sentAt.timeIntervalSince(group.messages.last?.sentAt ?? .distantPast) < 420 {
-                    group.messages.append(message)
-                    section.groups[section.groups.count - 1] = group
+            if day == currentDay, let si = sections.indices.last {
+                if let gi = sections[si].groups.indices.last,
+                   sections[si].groups[gi].senderHandle == message.senderHandle,
+                   sections[si].groups[gi].outbound == message.outbound,
+                   message.sentAt.timeIntervalSince(sections[si].groups[gi].messages.last?.sentAt ?? .distantPast) < 420 {
+                    sections[si].groups[gi].messages.append(message)
                 } else {
-                    section.groups.append(MessageGroup(
-                        id: message.id, senderName: message.senderName,
-                        senderHandle: message.senderHandle, outbound: message.outbound,
-                        startedAt: message.sentAt, messages: [message]
-                    ))
+                    sections[si].groups.append(MessageGroup(
+                        id: message.id, senderName: message.senderName, senderHandle: message.senderHandle,
+                        outbound: message.outbound, startedAt: message.sentAt, messages: [message]))
                 }
-                sections[sections.count - 1] = section
             } else {
+                currentDay = day
                 sections.append(DaySection(
                     id: day.description, date: day,
                     groups: [MessageGroup(
-                        id: message.id, senderName: message.senderName,
-                        senderHandle: message.senderHandle, outbound: message.outbound,
-                        startedAt: message.sentAt, messages: [message]
-                    )]
-                ))
+                        id: message.id, senderName: message.senderName, senderHandle: message.senderHandle,
+                        outbound: message.outbound, startedAt: message.sentAt, messages: [message])]))
             }
         }
         return sections
