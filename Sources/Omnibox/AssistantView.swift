@@ -337,7 +337,8 @@ private struct TurnView: View {
                     Text(markdown(turn.text))
                         .font(.ui(size: 15))
                         .lineSpacing(5)
-                        .foregroundStyle(turn.failed ? Theme.destructive : Theme.textPrimary)
+                        .foregroundStyle(turn.failed ? Theme.destructive : (running ? Theme.textTertiary : Theme.textPrimary))
+                        .animation(.easeOut(duration: 0.4), value: running)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
