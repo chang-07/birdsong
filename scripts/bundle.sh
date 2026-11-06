@@ -29,7 +29,21 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # Sign with a stable identity so macOS keeps Full Disk Access and keychain
 # grants across rebuilds; an ad-hoc signature changes every build.
-IDENTITY="${BIRDSONG_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ {print $2; exit}')}"
+# Skip identities Apple has revoked: macOS treats apps signed with them as malware.
+pick_identity() {
+    local tmp hash
+    tmp="$(mktemp)"
+    for hash in $(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ {print $2}'); do
+        security find-certificate -a -Z -p 2>/dev/null \
+            | awk -v h="$hash" '/SHA-1 hash:/ {keep = ($3 == h)} keep && /BEGIN/ {p = 1} p && keep {print} /END CERT/ {p = 0}' > "$tmp"
+        if [ -s "$tmp" ] && security verify-cert -c "$tmp" -p codeSign -R ocsp -q >/dev/null 2>&1; then
+            echo "$hash"
+            break
+        fi
+    done
+    rm -f "$tmp"
+}
+IDENTITY="${BIRDSONG_SIGN_IDENTITY:-$(pick_identity)}"
 if [ -n "$IDENTITY" ] && codesign --force --sign "$IDENTITY" --timestamp=none "$APP" >/dev/null 2>&1; then
     echo "Signed with $(security find-identity -v -p codesigning | awk -v id="$IDENTITY" '$2 == id {sub(/^[^"]*"/, ""); sub(/"$/, ""); print; exit}')"
 else
