@@ -106,6 +106,11 @@ struct RootView: View {
     @State private var ticker = Date()
 
     var body: some View {
+        Group {
+        if model.needsOnboarding {
+            OnboardingView(model: model)
+                .transition(.opacity)
+        } else {
         NavigationSplitView {
             SidebarView(model: model)
                 .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
@@ -126,6 +131,9 @@ struct RootView: View {
             }
         }
         .toolbar(.hidden, for: .windowToolbar)
+        }
+        }
+        .animation(.easeInOut(duration: 0.35), value: model.needsOnboarding)
         .background(Theme.page)
         .onChange(of: model.engine?.revision ?? 0) { _, _ in
             model.syncIfNeeded()

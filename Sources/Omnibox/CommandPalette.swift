@@ -39,6 +39,9 @@ struct CommandPalette: View {
                 model.mode = .inbox; model.focusSearchToken += 1
             },
             PaletteEntry(id: "accounts", title: "Accounts", icon: "person.crop.circle", shortcut: "⌘,", section: "Actions") { model.showingAccounts = true },
+            PaletteEntry(id: "connect", title: "Connect an account", subtitle: "Email, Beeper, iMessage", icon: "link", section: "Actions") {
+                model.showingOnboarding = true
+            },
             PaletteEntry(id: "zin", title: "Zoom in", icon: "plus.magnifyingglass", shortcut: "⌘+", section: "Actions") { Zoom.shared.zoomIn() },
             PaletteEntry(id: "zout", title: "Zoom out", icon: "minus.magnifyingglass", shortcut: "⌘−", section: "Actions") { Zoom.shared.zoomOut() },
             PaletteEntry(id: "keys", title: "Keyboard shortcuts", icon: "keyboard", shortcut: "⌘/", section: "Actions") { model.showingShortcuts = true },

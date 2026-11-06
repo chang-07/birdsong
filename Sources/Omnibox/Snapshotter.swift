@@ -4,7 +4,7 @@ import OmniboxKit
 
 @MainActor
 enum Snapshotter {
-    enum Screen { case assistantEmpty, assistant, chat, mail, calendar, emoji, palette, drafts, shortcuts }
+    enum Screen { case assistantEmpty, assistant, chat, mail, calendar, emoji, palette, drafts, shortcuts, welcome, connect, finish }
 
     static func run(model: AppModel, directory: URL) async {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -49,6 +49,9 @@ enum Snapshotter {
             }
             render(model, .palette, dark, directory.appendingPathComponent("7-palette-\(suffix).png"))
             render(model, .drafts, dark, directory.appendingPathComponent("8-drafts-\(suffix).png"))
+            render(model, .welcome, dark, directory.appendingPathComponent("a-welcome-\(suffix).png"))
+            render(model, .connect, dark, directory.appendingPathComponent("b-connect-\(suffix).png"))
+            render(model, .finish, dark, directory.appendingPathComponent("c-finish-\(suffix).png"))
             render(model, .shortcuts, dark, directory.appendingPathComponent("9-shortcuts-\(suffix).png"))
         }
         NSApp.terminate(nil)
@@ -71,6 +74,15 @@ private struct SnapshotRoot: View {
     let screen: Snapshotter.Screen
 
     var body: some View {
+        switch screen {
+        case .welcome: OnboardingView(model: model, initialStep: 0)
+        case .connect: OnboardingView(model: model, initialStep: 1)
+        case .finish: OnboardingView(model: model, initialStep: 2)
+        default: main
+        }
+    }
+
+    private var main: some View {
         HStack(spacing: 0) {
             SidebarView(model: model).frame(width: 250)
             Rectangle().fill(Theme.divider).frame(width: 1)
@@ -94,6 +106,8 @@ private struct SnapshotRoot: View {
                 OutboxView(model: model).frame(width: 560, height: 560).frame(maxWidth: .infinity, maxHeight: .infinity)
             case .shortcuts:
                 ShortcutsView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            default:
+                EmptyView()
             }
         }
         .background(Theme.page)

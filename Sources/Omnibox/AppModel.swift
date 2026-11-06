@@ -102,6 +102,15 @@ final class AppModel {
 
     var suggestingFor: String?
     var composerDrafts: [String: String] = [:]
+    private(set) var configLoaded = false
+    var onboardingFinished = UserDefaults.standard.bool(forKey: "birdsong.onboarded") {
+        didSet { UserDefaults.standard.set(onboardingFinished, forKey: "birdsong.onboarded") }
+    }
+    var showingOnboarding = false
+    var needsOnboarding: Bool {
+        showingOnboarding || (configLoaded && configuration.accounts.isEmpty && !onboardingFinished
+            && ProcessInfo.processInfo.environment["OMNIBOX_SNAPSHOT_DIR"] == nil)
+    }
     var showingPalette = false
     var showingShortcuts = false
     var focusSearchToken = 0
@@ -266,6 +275,7 @@ final class AppModel {
                 try? configuration.write(to: configURL)
             }
             self.configuration = configuration
+            configLoaded = true
 
             var problems: [String] = []
             for account in configuration.accounts {
