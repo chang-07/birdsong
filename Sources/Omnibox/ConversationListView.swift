@@ -25,7 +25,9 @@ struct ConversationListView: View {
                 Spacer()
             }
             .padding(.horizontal, 16)
+            .padding(.leading, model.sidebarHidden ? 96 : 0)
             .padding(.top, 14)
+            .animation(.spring(response: 0.32, dampingFraction: 0.9), value: model.sidebarHidden)
             searchField
             tabs
             if model.isSearching {

@@ -11,6 +11,12 @@ import OmniboxKit
 final class AppModel {
     private(set) var engine: SyncEngine?
     private var dataDirectory: URL?
+    var sidebarVisibility: NavigationSplitViewVisibility = .all
+    var sidebarHidden: Bool { sidebarVisibility == .detailOnly }
+
+    func toggleSidebar() {
+        sidebarVisibility = sidebarHidden ? .all : .detailOnly
+    }
     private(set) var startupError: String?
     private(set) var configuration = Configuration(accounts: [])
     var showingAccounts = false

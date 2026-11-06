@@ -76,6 +76,10 @@ struct OmniboxApp: App {
             }
 
             CommandGroup(after: .sidebar) {
+                Button(model.sidebarHidden ? "Show Sidebar" : "Hide Sidebar") {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { model.toggleSidebar() }
+                }
+                .keyboardShortcut("s", modifiers: [.command, .control])
                 Divider()
                 Button("Assistant") { model.mode = .assistant }
                     .keyboardShortcut("1", modifiers: .command)
@@ -110,7 +114,7 @@ struct RootView: View {
             OnboardingView(model: model)
                 .transition(.opacity)
         } else {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $model.sidebarVisibility) {
             SidebarView(model: model)
                 .navigationSplitViewColumnWidth(min: 220 * Zoom.shared.factor, ideal: 250 * Zoom.shared.factor, max: 320 * Zoom.shared.factor)
                 .toolbar(removing: .sidebarToggle)
@@ -121,15 +125,18 @@ struct RootView: View {
             case .assistant:
                 AssistantView(model: model, assistant: model.assistant)
             case .inbox:
-                HSplitView {
-                    ConversationListView(model: model)
-                        .frame(minWidth: 320 * Zoom.shared.factor, idealWidth: 380 * Zoom.shared.factor, maxWidth: 540 * Zoom.shared.factor)
-                    ThreadView(model: model)
-                        .frame(minWidth: 420)
-                }
+                InboxSplit(model: model)
             }
         }
         .toolbar(.hidden, for: .windowToolbar)
+        .overlay(alignment: .topLeading) {
+            if model.sidebarHidden {
+                SidebarRevealButton { withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { model.toggleSidebar() } }
+                    .padding(.leading, 78)
+                    .padding(.top, 9)
+                    .transition(.opacity)
+            }
+        }
         }
         }
         .animation(.easeInOut(duration: 0.35), value: model.needsOnboarding)
@@ -171,5 +178,69 @@ struct RootView: View {
         } message: {
             Text(model.errorMessage ?? "")
         }
+    }
+}
+
+struct InboxSplit: View {
+    @Bindable var model: AppModel
+    @AppStorage("birdsong.listWidth") private var storedWidth: Double = 380
+    @State private var dragStart: Double?
+    @State private var hoveringHandle = false
+
+    private static let threadMin: CGFloat = 420
+
+    var body: some View {
+        GeometryReader { geo in
+            let z = Zoom.shared.factor
+            let lower = 280 * z
+            let upper = max(lower, min(560 * z, geo.size.width - Self.threadMin))
+            let width = min(max(CGFloat(storedWidth), lower), upper)
+            HStack(spacing: 0) {
+                ConversationListView(model: model)
+                    .frame(width: width)
+                Rectangle()
+                    .fill(hoveringHandle || dragStart != nil ? Theme.textQuaternary : Theme.divider)
+                    .frame(width: 1)
+                    .overlay {
+                        Color.clear
+                            .frame(width: 9)
+                            .contentShape(Rectangle())
+                            .onHover { inside in
+                                hoveringHandle = inside
+                                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                    .onChanged { value in
+                                        let start = dragStart ?? Double(width)
+                                        dragStart = start
+                                        storedWidth = Double(min(max(CGFloat(start) + value.translation.width, lower), upper))
+                                    }
+                                    .onEnded { _ in dragStart = nil }
+                            )
+                    }
+                    .zIndex(1)
+                ThreadView(model: model)
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
+}
+
+private struct SidebarRevealButton: View {
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "sidebar.left")
+                .font(.ui(size: 13))
+                .foregroundStyle(hovered ? Theme.textPrimary : Theme.textTertiary)
+                .frame(width: 28, height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hovered ? Theme.hover : .clear))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help("Show Sidebar (⌃⌘S)")
     }
 }
