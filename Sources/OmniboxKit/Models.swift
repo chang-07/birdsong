@@ -143,6 +143,8 @@ public struct SearchHit: Identifiable, Hashable, Sendable {
     public let conversationTitle: String
     public let accountLabel: String
     public let accountColorHex: String
+    public var conversationExternalID: String = ""
+    public var conversationKind: AccountKind = .email
 
     public var id: String { message.id }
 }

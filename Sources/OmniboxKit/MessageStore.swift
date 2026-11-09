@@ -308,7 +308,8 @@ public final class MessageStore: @unchecked Sendable {
 
         let rows = try db.query(
             """
-            SELECT m.*, c.title AS conversation_title, a.label AS account_label, a.color AS account_color
+            SELECT m.*, c.title AS conversation_title, a.label AS account_label, a.color AS account_color,
+                   c.external_id AS conversation_external_id, c.kind AS conversation_kind
             FROM messages_fts f
             JOIN messages m ON m.rowid = f.rowid
             JOIN conversations c ON c.id = m.conversation_id
@@ -325,7 +326,9 @@ public final class MessageStore: @unchecked Sendable {
                 message: Self.message(from: row),
                 conversationTitle: row.string("conversation_title"),
                 accountLabel: row.string("account_label"),
-                accountColorHex: row.string("account_color")
+                accountColorHex: row.string("account_color"),
+                conversationExternalID: row.string("conversation_external_id"),
+                conversationKind: AccountKind(rawValue: row.string("conversation_kind")) ?? .email
             )
         }
     }

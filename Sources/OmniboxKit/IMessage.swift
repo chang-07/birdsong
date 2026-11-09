@@ -39,8 +39,9 @@ public final class IMessageReader: @unchecked Sendable {
     private var contacts: [String: String]?
     private var photos: [String: Data] = [:]
 
-    public init(path: String = IMessageReader.defaultPath) {
+    public init(path: String = IMessageReader.defaultPath, contacts: [String: String]? = nil) {
         self.path = path
+        self.contacts = contacts
     }
 
     private func withDB<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
@@ -204,6 +205,51 @@ public final class IMessageReader: @unchecked Sendable {
                                         attachments: files))
             }
             return out
+        }
+    }
+
+    public func search(_ query: String, limit: Int = 20) throws -> [IMessageItem] {
+        let terms = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        guard let key = terms.max(by: { $0.count < $1.count }) else { return [] }
+        let names = contactNames()
+        let whole = ChatMatcher.normalize(query)
+        return try withDB { db in
+            var senders: [String] = []
+            try rows(db, "SELECT id FROM handle") { s in
+                let h = Self.text(s, 0)
+                let n = ChatMatcher.normalize(Self.name(for: h, in: names))
+                if n.contains(whole) || h.lowercased().contains(query.lowercased()) { senders.append(h) }
+            }
+            let capital = key.prefix(1).uppercased() + key.dropFirst()
+            let marks = senders.isEmpty ? "" : " OR h.id IN (\(Array(repeating: "?", count: senders.count).joined(separator: ",")))"
+            let sql = """
+            SELECT m.ROWID, m.guid, IFNULL(m.text,''), m.attributedBody, m.date, m.is_from_me, m.is_read,
+                   IFNULL(h.id,''), c.guid
+            FROM message m
+            JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            JOIN chat c ON c.ROWID = cmj.chat_id
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE m.associated_message_type = 0 AND (m.text LIKE ? OR instr(m.attributedBody, CAST(? AS BLOB)) > 0
+                  OR instr(m.attributedBody, CAST(? AS BLOB)) > 0 OR instr(m.attributedBody, CAST(? AS BLOB)) > 0\(marks))
+            ORDER BY m.date DESC LIMIT ?
+            """
+            var out: [IMessageItem] = []
+            let bind: [Any] = ["%\(key)%", key, capital, key.uppercased()] + senders + [limit * 5]
+            try rows(db, sql, bind) { s in
+                let handle = Self.text(s, 7)
+                let fromMe = sqlite3_column_int(s, 5) != 0
+                var body = Self.text(s, 2)
+                if body.isEmpty, let blob = Self.blob(s, 3) { body = Self.decodeAttributedBody(blob) ?? "" }
+                body = body.replacingOccurrences(of: "\u{FFFC}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let lower = body.lowercased()
+                let textHit = terms.allSatisfy { lower.contains($0) }
+                guard textHit || (!fromMe && senders.contains(handle)), !body.isEmpty else { return }
+                out.append(IMessageItem(rowID: Int(sqlite3_column_int64(s, 0)), guid: Self.text(s, 1), chatGUID: Self.text(s, 8),
+                                        sender: fromMe ? "me" : handle, senderName: fromMe ? "me" : Self.name(for: handle, in: names),
+                                        date: Self.appleDate(sqlite3_column_int64(s, 4)), text: body, fromMe: fromMe,
+                                        read: sqlite3_column_int(s, 6) != 0 || fromMe, attachments: []))
+            }
+            return Array(out.prefix(limit))
         }
     }
 

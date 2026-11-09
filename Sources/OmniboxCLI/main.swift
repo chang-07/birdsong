@@ -20,11 +20,12 @@ func parse(_ args: [String]) -> (pos: [String], flags: [String: String]) {
 let usage = """
 usage: omnibox <command>
   accounts
-  chats [--limit N] [--unread] [--source beeper|imessage]
-  read <chatID> [--limit N]
-  mail [--account SUBSTR] [--limit N]
+  chats [--limit N] [--unread] [--source beeper|imessage] [--network NAME] [--query NAME]
+  read <chat id or name> [--limit N]
+  search <words...> [--source chats|mail] [--limit N]
+  mail [--account SUBSTR] [--limit N] [--unread]
   mail-read <account> <uid>
-  draft <chatID> <body...>
+  draft <chat id or name> <body...>
   mail-draft <account> --to a@x,b@y [--cc c@z] --subject S <body...>
   mail-reply <account> <uid> [--all] <body...>
   calendar [--days N]
@@ -44,17 +45,21 @@ do {
     case "mcp": await MCPServer().run()
     case "accounts": print(try await cmd.accounts())
     case "calendar": print(try await cmd.events(days: Int(flags["days"] ?? "") ?? 7))
-    case "chats": print(try await cmd.chats(limit: Int(flags["limit"] ?? "") ?? 40, unreadOnly: flags["unread"] != nil, source: flags["source"]))
+    case "chats": print(try await cmd.chats(limit: Int(flags["limit"] ?? "") ?? 40, unreadOnly: flags["unread"] != nil, source: flags["source"],
+                                             network: flags["network"], query: flags["query"]))
     case "read":
-        guard let id = pos.first else { throw CLIError("read needs a <chatID>") }
-        print(try await cmd.read(chatID: id, limit: Int(flags["limit"] ?? "") ?? 20))
-    case "mail": print(try await cmd.mail(account: flags["account"], limit: Int(flags["limit"] ?? "") ?? 15))
+        guard !pos.isEmpty else { throw CLIError("read needs a <chat id or name>") }
+        print(try await cmd.read(chat: pos.joined(separator: " "), limit: Int(flags["limit"] ?? "") ?? 20))
+    case "search":
+        guard !pos.isEmpty else { throw CLIError("search needs <words>") }
+        print(try await cmd.search(query: pos.joined(separator: " "), source: flags["source"], limit: Int(flags["limit"] ?? "") ?? 20))
+    case "mail": print(try await cmd.mail(account: flags["account"], limit: Int(flags["limit"] ?? "") ?? 15, unreadOnly: flags["unread"] != nil))
     case "mail-read":
         guard pos.count == 2, let uid = Int(pos[1]) else { throw CLIError("mail-read needs <account> <uid>") }
-        print(try await cmd.readMail(account: pos[0], uid: uid))
+        print(try await cmd.readMail(account: pos[0], uid: uid, messageID: nil))
     case "draft":
         guard pos.count >= 2 else { throw CLIError("draft needs <chatID> <body>") }
-        print(try await cmd.draft(chatID: pos[0], body: pos.dropFirst().joined(separator: " "), createdBy: "cli"))
+        print(try await cmd.draft(chat: pos[0], body: pos.dropFirst().joined(separator: " "), createdBy: "cli"))
     case "mail-draft":
         guard pos.count >= 2, let to = flags["to"], let subject = flags["subject"] else {
             throw CLIError("mail-draft needs <account> --to … --subject … <body>")
@@ -64,7 +69,7 @@ do {
                                        body: pos.dropFirst().joined(separator: " "), createdBy: "cli"))
     case "mail-reply":
         guard pos.count >= 3, let uid = Int(pos[1]) else { throw CLIError("mail-reply needs <account> <uid> <body>") }
-        print(try await cmd.draftReply(account: pos[0], uid: uid, body: pos.dropFirst(2).joined(separator: " "),
+        print(try await cmd.draftReply(account: pos[0], uid: uid, messageID: nil, body: pos.dropFirst(2).joined(separator: " "),
                                        replyAll: flags["all"] != nil, createdBy: "cli"))
     case "outbox": print(try cmd.outbox(pendingOnly: flags["pending"] != nil))
     case "approve":
