@@ -279,7 +279,7 @@ final class AppModel {
     }
     private(set) var selectedConversation: Conversation?
     private(set) var selectedMessages: [Message] = [] {
-        didSet { selectedDays = ThreadView.days(from: selectedMessages) }
+        didSet { if selectedMessages.isEmpty { selectedDays = [] } }
     }
     private(set) var selectedDays: [ThreadView.DaySection] = []
 
@@ -387,7 +387,7 @@ final class AppModel {
         return FeedSnapshot(
             items: shown,
             allItems: everything,
-            inboxCount: feed.filter(needsYou).count,
+            inboxCount: everything.filter(needsYou).count,
             sources: SourceSummary.build(from: everything),
             chatsUnread: everything.filter { $0.conversation.kind != .email && $0.conversation.unreadCount > 0 }.count,
             mailUnread: everything.filter { $0.conversation.kind == .email && $0.conversation.unreadCount > 0 }.count,
@@ -430,26 +430,45 @@ final class AppModel {
 
     private func reloadSearchSoon() {
         searchTask?.cancel()
+        guard let engine else { return }
+        let store = engine.store
+        let query = isSearching ? searchText : nil
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
-            self?.reload()
+            let hits = await Task.detached(priority: .userInitiated) {
+                (try? query.map { try store.search($0) }) ?? []
+            }.value
+            guard !Task.isCancelled, let self, (self.isSearching ? self.searchText : nil) == query else { return }
+            if self.searchHits != hits { self.searchHits = hits }
         }
     }
 
+    private var selectionGeneration = 0
+
     private func loadSelection() {
+        selectionGeneration &+= 1
         guard let engine, let id = selectedConversationID else {
             selectedConversation = nil
             selectedMessages = []
             return
         }
-        guard let found = try? engine.store.conversation(id: id) else {
-            selectedConversation = nil
-            selectedMessages = []
-            return
+        let generation = selectionGeneration
+        let store = engine.store
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) { () -> (Conversation, [Message], [ThreadView.DaySection])? in
+                guard let found = try? store.conversation(id: id) else { return nil }
+                return (found.conversation, found.messages, ThreadView.days(from: found.messages))
+            }.value
+            guard generation == selectionGeneration else { return }
+            guard let (conversation, messages, days) = loaded else {
+                selectedConversation = nil
+                selectedMessages = []
+                return
+            }
+            if selectedConversation != conversation { selectedConversation = conversation }
+            if selectedMessages != messages { selectedMessages = messages; selectedDays = days }
         }
-        selectedConversation = found.conversation
-        if selectedMessages != found.messages { selectedMessages = found.messages }
     }
 
     // MARK: - Accounts

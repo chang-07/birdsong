@@ -286,11 +286,8 @@ public final class MessageStore: @unchecked Sendable {
 
         let rows = try db.query(
             """
-            SELECT c.*, COALESCE(unread.n, 0) AS unread_count FROM conversations c
-            LEFT JOIN (
-              SELECT conversation_id, COUNT(*) AS n FROM messages WHERE read = 0 GROUP BY conversation_id
-            ) unread ON unread.conversation_id = c.id
-            WHERE c.id = ?
+            SELECT c.*, (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0) AS unread_count
+            FROM conversations c WHERE c.id = ?
             """,
             [.text(id)]
         )
