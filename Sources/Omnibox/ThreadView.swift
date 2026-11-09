@@ -37,7 +37,6 @@ struct ThreadView: View {
         Group {
             if let conversation = model.selectedConversation {
                 VStack(spacing: 0) {
-                    header(conversation)
                     summaryCard(conversation)
                     transcript(conversation)
                     composer
@@ -74,67 +73,7 @@ struct ThreadView: View {
 
     // MARK: - Header
 
-    private func source(_ conversation: Conversation) -> SourceInfo {
-        let account = model.statuses.first { $0.account.id == conversation.accountID }?.account
-        return SourceInfo.of(title: conversation.title, kind: conversation.kind,
-                             accountLabel: account?.label ?? "", accountColor: account?.colorHex ?? "#2383E2")
-    }
-
-    private func header(_ conversation: Conversation) -> some View {
-        let info = source(conversation)
-        return HStack(spacing: 10) {
-            SourceAvatar(name: info.title, handle: conversation.externalID, info: info, size: 28)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(info.title)
-                    .font(.ui(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                Text([info.name, subtitle(for: conversation)].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.ui(size: 11.5))
-                    .foregroundStyle(Theme.textTertiary)
-                    .lineLimit(1)
-            }
-            .layoutPriority(1)
-            Spacer(minLength: 12)
-        HStack(spacing: 2) {
-            UnfoldAction(title: "Summarize", icon: "text.alignleft", hint: KeyBindings.shared.hint(.summarize), ai: true,
-                         pressed: model.inlineSummaries[conversation.id] != nil) {
-                withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
-                    if model.inlineSummaries[conversation.id] == nil { model.summarizeInline(conversation) }
-                    else { model.inlineSummaries[conversation.id] = nil }
-                }
-            }
-            .shortcut(.summarize)
-            if conversation.kind != .email {
-                UnfoldAction(title: "Suggest reply", icon: "sparkles", hint: KeyBindings.shared.hint(.suggestReply), ai: true,
-                             pressed: model.suggestingFor == conversation.id && model.assistant.isRunning) {
-                    model.suggestReply(for: conversation)
-                }
-                .shortcut(.suggestReply)
-                .disabled(model.assistant.isRunning)
-            }
-            Rectangle().fill(Theme.inputBorder).frame(width: 1, height: 16).padding(.horizontal, 6)
-            UnfoldAction(title: conversation.unreadCount > 0 ? "Mark read" : "Mark unread",
-                         icon: conversation.unreadCount > 0 ? "checkmark" : "envelope.badge", hint: KeyBindings.shared.hint(.toggleRead)) {
-                model.toggleRead()
-            }
-            UnfoldAction(title: conversation.archived ? "Move to Inbox" : "Archive",
-                         icon: conversation.archived ? "tray.and.arrow.up" : "archivebox", hint: KeyBindings.shared.hint(.archive)) {
-                model.toggleArchived()
-            }
-            UnfoldAction(title: conversation.muted ? "Unmute" : "Mute",
-                         icon: conversation.muted ? "bell.slash" : "bell", hint: KeyBindings.shared.hint(.mute)) {
-                model.toggleMuted()
-            }
-        }
-        }
-        .padding(.leading, 18)
-        .padding(.trailing, 12)
-        .frame(height: 52 * Zoom.shared.factor)
-        .background(WindowDragArea())
-        .background(Theme.page)
-        .overlay(alignment: .bottom) { Rectangle().fill(Theme.divider).frame(height: 1) }
-    }
+    private func source(_ conversation: Conversation) -> SourceInfo { model.sourceInfo(for: conversation) }
 
     @ViewBuilder
     private func summaryCard(_ conversation: Conversation) -> some View {
@@ -149,20 +88,6 @@ struct ThreadView: View {
             .padding(.top, 10)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
-    }
-
-    /// Chat rooms summarise as a head-count; mail shows who is on the thread.
-    /// Raw protocol ids are never worth a header line.
-    private func subtitle(for conversation: Conversation) -> String {
-        let me = model.statuses.first { $0.account.id == conversation.accountID }?.account.selfHandle
-        let others = conversation.participants.filter { $0 != me }
-
-        if conversation.kind == .matrix {
-            let count = max(others.count, 1)
-            return count == 1 ? "Direct message" : "\(count) participants"
-        }
-        let shown = others.prefix(3).joined(separator: ", ")
-        return others.count > 3 ? "\(shown) +\(others.count - 3) more" : shown
     }
 
     // MARK: - Transcript
@@ -197,6 +122,11 @@ struct ThreadView: View {
             }
             .id(conversation.id)
             .scrollContentBackground(.hidden)
+            .overlay(alignment: .top) {
+                LinearGradient(colors: [Theme.page, Theme.page.opacity(0)], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 18)
+                    .allowsHitTesting(false)
+            }
             .defaultScrollAnchor(.bottom)
             .onAppear { settle(proxy) }
             // scrollTo must never run inside the update transaction that

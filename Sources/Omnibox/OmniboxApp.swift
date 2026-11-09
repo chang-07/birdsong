@@ -190,35 +190,42 @@ struct InboxSplit: View {
             let lower = 280 * z
             let upper = max(lower, min(560 * z, geo.size.width - Self.threadMin))
             let width = min(max(CGFloat(storedWidth), lower), upper)
-            HStack(spacing: 0) {
-                ConversationListView(model: model)
-                    .frame(width: width)
-                Rectangle()
-                    .fill(hoveringHandle || dragStart != nil ? Theme.textQuaternary : Theme.divider)
-                    .frame(width: 1)
-                    .overlay {
-                        Color.clear
-                            .frame(width: 9)
-                            .contentShape(Rectangle())
-                            .onHover { inside in
-                                hoveringHandle = inside
-                                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-                            }
-                            .gesture(
-                                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                                    .onChanged { value in
-                                        let start = dragStart ?? Double(width)
-                                        dragStart = start
-                                        storedWidth = Double(min(max(CGFloat(start) + value.translation.width, lower), upper))
-                                    }
-                                    .onEnded { _ in dragStart = nil }
-                            )
-                    }
-                    .zIndex(1)
-                ThreadView(model: model)
-                    .frame(maxWidth: .infinity)
+            VStack(spacing: 0) {
+                InboxToolbar(model: model, listWidth: width, threadWidth: geo.size.width - width - 1)
+                HStack(spacing: 0) {
+                    ConversationListView(model: model)
+                        .frame(width: width)
+                    handle(width: width, lower: lower, upper: upper)
+                    ThreadView(model: model)
+                        .frame(maxWidth: .infinity)
+                }
             }
         }
+    }
+
+    private func handle(width: CGFloat, lower: CGFloat, upper: CGFloat) -> some View {
+        Rectangle()
+            .fill(hoveringHandle || dragStart != nil ? Theme.textQuaternary : Theme.divider)
+            .frame(width: 1)
+            .overlay {
+                Color.clear
+                    .frame(width: 9)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        hoveringHandle = inside
+                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let start = dragStart ?? Double(width)
+                                dragStart = start
+                                storedWidth = Double(min(max(CGFloat(start) + value.translation.width, lower), upper))
+                            }
+                            .onEnded { _ in dragStart = nil }
+                    )
+            }
+            .zIndex(1)
     }
 }
 
@@ -236,6 +243,6 @@ private struct SidebarRevealButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-        .help("Show Sidebar (⌃⌘S)")
+        .help(KeyBindings.shared.hint(.toggleSidebar).map { "Show Sidebar (\($0))" } ?? "Show Sidebar")
     }
 }

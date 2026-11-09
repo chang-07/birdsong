@@ -4,31 +4,10 @@ import OmniboxKit
 /// The unified list: every conversation from every account, newest first.
 struct ConversationListView: View {
     @Bindable var model: AppModel
-    @FocusState private var searchFocused: Bool
-
     @Namespace private var tabSlide
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(heading)
-                    .font(.ui(size: 15, weight: .semibold))
-                    .tracking(-0.2)
-                    .foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1)
-                if model.tab == .inbox, model.inboxCount > 0 {
-                    Text("\(model.inboxCount) waiting")
-                        .font(.ui(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.textQuaternary)
-                }
-                Spacer()
-            }
-            .padding(.horizontal, 16)
-            .padding(.leading, model.sidebarHidden ? 96 : 0)
-            .padding(.top, 14)
-            .animation(.spring(response: 0.32, dampingFraction: 0.9), value: model.sidebarHidden)
-            searchField
             tabs
             if model.isSearching {
                 searchResults
@@ -36,20 +15,19 @@ struct ConversationListView: View {
                 conversations
             }
         }
-        .background(Theme.list)
-        .onChange(of: model.focusSearchToken) { _, _ in searchFocused = true }
+        .background(Theme.page)
     }
 
     private var tabs: some View {
         HStack(spacing: 18) {
-            tab("Inbox", count: model.inboxCount, on: model.filter == .all && model.tab == .inbox && model.accountFilter == nil) {
-                model.accountFilter = nil; model.filter = .all; model.tab = .inbox
+            tab("Inbox", count: model.inboxCount, on: model.tab == .inbox && model.accountFilter == nil) {
+                model.accountFilter = nil; model.tab = .inbox
             }
-            tab("Chats", count: model.chatsUnread, on: model.filter == .all && model.tab == .chats) {
-                model.accountFilter = nil; model.filter = .all; model.tab = .chats
+            tab("Chats", count: model.chatsUnread, on: model.tab == .chats && model.accountFilter == nil) {
+                model.accountFilter = nil; model.tab = .chats
             }
-            tab("Mail", count: model.mailUnread, on: model.filter == .all && model.tab == .mail) {
-                model.accountFilter = nil; model.filter = .all; model.tab = .mail
+            tab("Mail", count: model.mailUnread, on: model.tab == .mail && model.accountFilter == nil) {
+                model.accountFilter = nil; model.tab = .mail
             }
             Spacer(minLength: 0)
         }
@@ -80,58 +58,6 @@ struct ConversationListView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    private var heading: String {
-        if let id = model.accountFilter, let account = model.statuses.first(where: { $0.account.id == id })?.account {
-            return account.label
-        }
-        if model.filter == .archived { return "Archive" }
-        switch model.tab {
-        case .inbox: return "Inbox"
-        case .chats: return "Chats"
-        case .mail: return "Mail"
-        }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.ui(size: 13))
-                .foregroundStyle(Theme.textTertiary)
-            TextField("Search or ask", text: $model.searchText)
-                .textFieldStyle(.plain)
-                .font(.ui(size: 14))
-                .foregroundStyle(Theme.textPrimary)
-                .focused($searchFocused)
-                .onSubmit {
-                    let q = model.searchText.trimmingCharacters(in: .whitespaces)
-                    if q.hasSuffix("?") || q.split(separator: " ").count > 4 {
-                        model.searchText = ""
-                        model.mode = .assistant
-                        model.assistant.reset()
-                        model.assistant.send(q)
-                    }
-                }
-            if !model.searchText.isEmpty {
-                Button {
-                    model.searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.ui(size: 12))
-                        .foregroundStyle(Theme.textTertiary)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 30 * Zoom.shared.factor)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Theme.field))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .strokeBorder(searchFocused ? Theme.textQuaternary : Theme.inputBorder))
-        .padding(.horizontal, 12)
-        .padding(.top, 10)
-        .padding(.bottom, 6)
     }
 
     @ViewBuilder

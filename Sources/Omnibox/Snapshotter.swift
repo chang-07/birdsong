@@ -35,14 +35,17 @@ enum Snapshotter {
             render(model, .calendar, dark, directory.appendingPathComponent("5-calendar-\(suffix).png"))
             if let chat = model.items.first(where: { $0.conversation.kind != .email }) {
                 model.select(chat.id)
+                try? await Task.sleep(for: .milliseconds(250))
                 render(model, .chat, dark, directory.appendingPathComponent("3-chat-\(suffix).png"))
             }
             if let mail = model.items.first(where: { $0.conversation.kind == .email }) {
                 model.select(mail.id)
+                try? await Task.sleep(for: .milliseconds(250))
                 render(model, .mail, dark, directory.appendingPathComponent("4-mail-\(suffix).png"))
             }
             if let chat = model.items.first(where: { $0.conversation.kind != .email }) {
                 model.select(chat.id)
+                try? await Task.sleep(for: .milliseconds(250))
                 model.composerDrafts[chat.id] = "that was so sad :sob"
                 render(model, .emoji, dark, directory.appendingPathComponent("6-emoji-\(suffix).png"))
                 model.composerDrafts[chat.id] = nil
@@ -92,15 +95,11 @@ private struct SnapshotRoot: View {
             case .calendar:
                 CalendarView(model: model)
             case .chat, .mail, .emoji:
-                ConversationListView(model: model).frame(width: 400)
-                Rectangle().fill(Theme.divider).frame(width: 1)
-                ThreadView(model: model)
+                InboxSplit(model: model)
             case .palette:
-                ConversationListView(model: model).frame(width: 400)
-                Rectangle().fill(Theme.divider).frame(width: 1)
-                ThreadView(model: model)
+                InboxSplit(model: model)
                     .overlay(alignment: .top) {
-                        CommandPalette(model: model, initialQuery: "").padding(.top, 90).offset(x: -200)
+                        CommandPalette(model: model, initialQuery: "").padding(.top, 90)
                     }
             case .drafts:
                 OutboxView(model: model).frame(width: 560, height: 560).frame(maxWidth: .infinity, maxHeight: .infinity)
