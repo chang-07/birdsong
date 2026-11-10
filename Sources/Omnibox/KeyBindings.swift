@@ -93,7 +93,7 @@ struct KeyBinding: Hashable, Codable {
         self.modifiers = Int(modifiers.intersection([.command, .shift, .option, .control]).rawValue)
     }
 
-    var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: UInt(modifiers)) }
+    var flags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: UInt(truncatingIfNeeded: modifiers)) }
 
     var display: String {
         var s = ""
@@ -132,7 +132,7 @@ struct KeyBinding: Hashable, Codable {
         case Self.space: .space
         case Self.delete: .delete
         case Self.escape: .escape
-        default: KeyEquivalent(Character(key))
+        default: KeyEquivalent(key.first ?? " ")
         }
     }
 

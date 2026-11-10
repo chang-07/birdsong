@@ -45,15 +45,15 @@ do {
     case "mcp": await MCPServer().run()
     case "accounts": print(try await cmd.accounts())
     case "calendar": print(try await cmd.events(days: Int(flags["days"] ?? "") ?? 7))
-    case "chats": print(try await cmd.chats(limit: Int(flags["limit"] ?? "") ?? 40, unreadOnly: flags["unread"] != nil, source: flags["source"],
+    case "chats": print(try await cmd.chats(limit: max(1, Int(flags["limit"] ?? "") ?? 40), unreadOnly: flags["unread"] != nil, source: flags["source"],
                                              network: flags["network"], query: flags["query"]))
     case "read":
         guard !pos.isEmpty else { throw CLIError("read needs a <chat id or name>") }
-        print(try await cmd.read(chat: pos.joined(separator: " "), limit: Int(flags["limit"] ?? "") ?? 20))
+        print(try await cmd.read(chat: pos.joined(separator: " "), limit: max(1, Int(flags["limit"] ?? "") ?? 20)))
     case "search":
         guard !pos.isEmpty else { throw CLIError("search needs <words>") }
-        print(try await cmd.search(query: pos.joined(separator: " "), source: flags["source"], limit: Int(flags["limit"] ?? "") ?? 20))
-    case "mail": print(try await cmd.mail(account: flags["account"], limit: Int(flags["limit"] ?? "") ?? 15, unreadOnly: flags["unread"] != nil))
+        print(try await cmd.search(query: pos.joined(separator: " "), source: flags["source"], limit: max(1, Int(flags["limit"] ?? "") ?? 20)))
+    case "mail": print(try await cmd.mail(account: flags["account"], limit: max(1, Int(flags["limit"] ?? "") ?? 15), unreadOnly: flags["unread"] != nil))
     case "mail-read":
         guard pos.count == 2, let uid = Int(pos[1]) else { throw CLIError("mail-read needs <account> <uid>") }
         print(try await cmd.readMail(account: pos[0], uid: uid, messageID: nil))

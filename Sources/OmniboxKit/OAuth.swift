@@ -294,6 +294,7 @@ actor LoopbackListener {
     private var listener: NWListener?
     private var continuation: CheckedContinuation<String, Error>?
     private var finished = false
+    private var early: Result<String, Error>?
 
     func start() async throws -> UInt16 {
         let parameters = NWParameters.tcp
@@ -305,17 +306,20 @@ actor LoopbackListener {
             Task { await self?.handle(connection) }
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            listener.stateUpdateHandler = { state in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
+            let box = ContinuationBox(continuation)
+            listener.stateUpdateHandler = { [weak listener] state in
                 switch state {
                 case .ready:
-                    if let port = listener.port?.rawValue {
-                        continuation.resume(returning: port)
+                    if let port = listener?.port?.rawValue {
+                        box.resume(returning: port)
                     } else {
-                        continuation.resume(throwing: OAuthError("listener has no port"))
+                        box.resume(throwing: OAuthError("listener has no port"))
                     }
                 case .failed(let error):
-                    continuation.resume(throwing: error)
+                    box.resume(throwing: error)
+                case .cancelled:
+                    box.resume(throwing: OAuthError("listener cancelled"))
                 default:
                     break
                 }
@@ -325,7 +329,11 @@ actor LoopbackListener {
     }
 
     func awaitCode() async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+        if let early, !finished {
+            finished = true
+            return try early.get()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             // Nobody should sit at a consent screen for more than five minutes.
             Task { [weak self] in
@@ -373,7 +381,11 @@ actor LoopbackListener {
     }
 
     private func finish(_ result: Result<String, Error>) {
-        guard !finished, let continuation else { return }
+        guard !finished else { return }
+        guard let continuation else {
+            if early == nil { early = result }
+            return
+        }
         finished = true
         self.continuation = nil
         continuation.resume(with: result)

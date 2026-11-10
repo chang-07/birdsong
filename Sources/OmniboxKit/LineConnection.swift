@@ -3,7 +3,7 @@ import Network
 
 /// A one-shot box so a continuation can be resumed by whichever of several
 /// callbacks fires first, without ever being resumed twice.
-private final class ContinuationBox<T: Sendable>: @unchecked Sendable {
+final class ContinuationBox<T: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<T, Error>?
 
@@ -112,6 +112,7 @@ public actor LineConnection {
 
     /// Read exactly `count` bytes — how IMAP literals are consumed.
     public func read(count: Int) async throws -> Data {
+        guard count > 0 else { return Data() }
         while buffer.count < count {
             if atEnd { throw NetworkError("connection closed mid-literal") }
             try await fill()

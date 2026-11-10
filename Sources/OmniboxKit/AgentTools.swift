@@ -22,7 +22,7 @@ public struct ToolArgs {
         switch v {
         case let x as String: s = x
         case let x as Int: s = String(x)
-        case let x as Double: s = x == x.rounded() ? String(Int(x)) : String(x)
+        case let x as Double: s = Int(exactly: x).map(String.init) ?? String(x)
         case let x as NSNumber: s = x.stringValue
         default: return nil
         }
@@ -34,11 +34,11 @@ public struct ToolArgs {
         guard let v = value(keys) else { return nil }
         switch v {
         case let x as Int: return x
-        case let x as Double: return x.isFinite ? Int(x) : nil
+        case let x as Double: return Int(exactly: x.rounded(.towardZero))
         case let x as NSNumber: return x.intValue
         case let x as String:
             let t = x.trimmingCharacters(in: .whitespacesAndNewlines)
-            return Int(t) ?? Double(t).flatMap { $0.isFinite ? Int($0) : nil }
+            return Int(t) ?? Double(t).flatMap { Int(exactly: $0.rounded(.towardZero)) }
         default: return nil
         }
     }

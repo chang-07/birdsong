@@ -135,7 +135,7 @@ public struct Row: Sendable {
     public func int(_ column: String) -> Int {
         switch values[column] ?? .null {
         case .int(let value): return Int(value)
-        case .double(let value): return Int(value)
+        case .double(let value): return Int(exactly: value.rounded(.towardZero)) ?? 0
         case .text(let value): return Int(value) ?? 0
         case .null: return 0
         }
@@ -151,6 +151,6 @@ public struct Row: Sendable {
 }
 
 extension Date {
-    var millis: Int64 { Int64((timeIntervalSince1970 * 1000).rounded()) }
+    var millis: Int64 { Int64(exactly: (timeIntervalSince1970 * 1000).rounded()) ?? 0 }
     init(millis: Int) { self = Date(timeIntervalSince1970: Double(millis) / 1000) }
 }

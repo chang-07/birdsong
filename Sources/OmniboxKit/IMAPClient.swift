@@ -230,7 +230,8 @@ public actor IMAPClient {
         var digits = String(line[line.index(after: brace)..<line.index(before: line.endIndex)])
         // "{123+}" is the non-synchronising literal form.
         if digits.hasSuffix("+") { digits.removeLast() }
-        return Int(digits)
+        guard let size = Int(digits), size >= 0 else { return nil }
+        return size
     }
 
     static func quote(_ value: String) -> String {

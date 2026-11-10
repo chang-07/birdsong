@@ -69,7 +69,7 @@ public actor IMAPConnector: Connector {
         context.status(.connecting)
 
         let auth = try await credentials.imapAuth()
-        let client = IMAPClient(host: imap.host, port: UInt16(imap.port ?? 993), useTLS: true)
+        let client = IMAPClient(host: imap.host, port: UInt16(exactly: imap.port ?? 993) ?? 993, useTLS: true)
         try await client.connect()
         switch auth.secret {
         case .password(let password):
@@ -183,7 +183,7 @@ public actor IMAPConnector: Connector {
         )
 
         let auth = try await credentials.smtpAuth()
-        let client = SMTPClient(host: smtp.host, port: UInt16(smtp.port ?? 465))
+        let client = SMTPClient(host: smtp.host, port: UInt16(exactly: smtp.port ?? 465) ?? 465)
         switch auth.secret {
         case .password(let password):
             try await client.open(user: auth.username, password: password)

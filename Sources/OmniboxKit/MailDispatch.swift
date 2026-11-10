@@ -23,7 +23,7 @@ public enum MailDispatch {
             inReplyTo: env.inReplyTo, references: env.references
         )
         let auth = try await CredentialResolver(config: acct).smtpAuth()
-        let client = SMTPClient(host: smtp.host, port: UInt16(smtp.port ?? 465))
+        let client = SMTPClient(host: smtp.host, port: UInt16(exactly: smtp.port ?? 465) ?? 465)
         switch auth.secret {
         case .password(let p): try await client.open(user: auth.username, password: p)
         case .accessToken(let t): try await client.open(user: auth.username, accessToken: t)

@@ -89,7 +89,7 @@ public actor MatrixCrypto {
             _ = try machine.receiveSyncChanges(
                 events: normalizedEvents,
                 deviceChanges: DeviceLists(changed: changed, left: left),
-                keyCounts: otkCounts.mapValues { Int32($0) },
+                keyCounts: otkCounts.mapValues { Int32(clamping: $0) },
                 unusedFallbackKeys: fallback,
                 nextBatchToken: nextBatch,
                 decryptionSettings: DecryptionSettings(senderDeviceTrustRequirement: .untrusted)
@@ -127,7 +127,7 @@ public actor MatrixCrypto {
                     // Device and key state ride once, on the first slice.
                     deviceChanges: DeviceLists(changed: index == 0 ? changed : [],
                                                left: index == 0 ? left : []),
-                    keyCounts: index == 0 ? otkCounts.mapValues { Int32($0) } : [:],
+                    keyCounts: index == 0 ? otkCounts.mapValues { Int32(clamping: $0) } : [:],
                     unusedFallbackKeys: index == 0 ? fallback : nil,
                     nextBatchToken: nextBatch,
                     decryptionSettings: DecryptionSettings(senderDeviceTrustRequirement: .untrusted)
@@ -218,7 +218,7 @@ public actor MatrixCrypto {
                 )
 
             case .keysQuery(let requestId, let users):
-                let payload = ["device_keys": Dictionary(uniqueKeysWithValues: users.map { ($0, [String]()) })]
+                let payload = ["device_keys": Dictionary(users.map { ($0, [String]()) }, uniquingKeysWith: { a, _ in a })]
                 let body = Self.encode(payload)
                 let response = try await perform("POST", "/_matrix/client/v3/keys/query", body)
                 try machine.markRequestAsSent(

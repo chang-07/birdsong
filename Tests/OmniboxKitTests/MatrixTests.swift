@@ -727,3 +727,24 @@ struct MediaTests {
         #expect(!Attachment(filename: "y.png", mimeType: "image/png", size: 1, url: "https://y").isEncrypted)
     }
 }
+
+@Suite("Hostile URL input")
+struct MatrixHostileURLTests {
+
+    @Test("Malformed mxc avatars never reach the percent-encoded path setter raw")
+    func malformedAvatars() throws {
+        let homeserver = try #require(URL(string: "https://matrix.example.org"))
+        for mxc in ["mxc://example.org/a b", "mxc://example.org/%zz", "mxc://example.org/é#x?y", "mxc://ex ample/id"] {
+            let url = try #require(MatrixConnector.thumbnailURL(for: mxc, homeserver: homeserver))
+            #expect(url.absoluteString.contains("/_matrix/client/v1/media/thumbnail/"))
+        }
+    }
+
+    @Test("A raw path with invalid characters yields nil instead of trapping")
+    func invalidPath() throws {
+        let homeserver = try #require(URL(string: "https://matrix.example.org"))
+        #expect(MatrixConnector.buildURL(homeserver: homeserver, encodedPath: "/a b/%zz", query: [:]) == nil)
+        #expect(MatrixConnector.buildURL(homeserver: homeserver, encodedPath: "/a#b", query: [:]) == nil)
+        #expect(MatrixConnector.buildURL(homeserver: homeserver, encodedPath: "/ok/%41", query: [:]) != nil)
+    }
+}

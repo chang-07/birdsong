@@ -175,8 +175,15 @@ final class AssistantModel {
             let data = h.availableData
             if data.isEmpty { h.readabilityHandler = nil } else { reader.feed(data) }
         }
+        let errSink = DataSink()
+        err.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil } else { errSink.append(data) }
+        }
         p.terminationHandler = { [weak self] proc in
-            let errText = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            err.fileHandleForReading.readabilityHandler = nil
+            errSink.append(err.fileHandleForReading.readDataToEndOfFile())
+            let errText = String(decoding: errSink.data, as: UTF8.self)
             let status = proc.terminationStatus
             Task { @MainActor in
                 guard let self else { return }
@@ -269,10 +276,17 @@ extension AssistantModel {
             let out = Pipe(), err = Pipe()
             p.standardOutput = out
             p.standardError = err
+            let errSink = DataSink()
+            err.fileHandleForReading.readabilityHandler = { h in
+                let data = h.availableData
+                if data.isEmpty { h.readabilityHandler = nil } else { errSink.append(data) }
+            }
             do { try p.run() } catch { return .failure(error) }
             let data = out.fileHandleForReading.readDataToEndOfFile()
-            let errData = err.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
+            err.fileHandleForReading.readabilityHandler = nil
+            errSink.append(err.fileHandleForReading.readDataToEndOfFile())
+            let errData = errSink.data
             let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             if p.terminationStatus != 0 || text.isEmpty {
                 let msg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -286,6 +300,21 @@ extension AssistantModel {
 struct OneShotError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+}
+
+final class DataSink: @unchecked Sendable {
+    private var buffer = Data()
+    private let lock = NSLock()
+
+    func append(_ data: Data) {
+        lock.lock(); defer { lock.unlock() }
+        if buffer.count < 1 << 20 { buffer.append(data) }
+    }
+
+    var data: Data {
+        lock.lock(); defer { lock.unlock() }
+        return buffer
+    }
 }
 
 final class LineReader: @unchecked Sendable {

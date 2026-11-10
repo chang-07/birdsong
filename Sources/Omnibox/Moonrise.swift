@@ -84,7 +84,7 @@ final class MoonriseSky: @unchecked Sendable {
     private var energy = 0.0
 
     func render(size: CGSize, time t: Double, energy target: Double, dark: Bool) -> Frame? {
-        guard size.width > 10, size.height > 10 else { return nil }
+        guard size.width > 10, size.height > 10, size.width.isFinite, size.height.isFinite else { return nil }
         let cell = max(2, size.width / 460)
         let c = Int((size.width / cell).rounded(.up)), r = Int((size.height / cell).rounded(.up))
         if c != cols || r != rows { resize(c, r) }

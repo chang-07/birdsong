@@ -759,7 +759,7 @@ public actor MatrixConnector: Connector {
         guard parts.count == 2 else { return nil }
         return buildURL(
             homeserver: homeserver,
-            encodedPath: "/_matrix/client/v1/media/thumbnail/\(parts[0])/\(parts[1])",
+            encodedPath: "/_matrix/client/v1/media/thumbnail/\(segment(parts[0]))/\(segment(parts[1]))",
             query: ["width": "96", "height": "96", "method": "crop"]
         )
     }
@@ -1231,6 +1231,10 @@ public actor MatrixConnector: Connector {
         value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? value
     }
 
+    static func segment(_ value: Substring) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%;"))) ?? escape(String(value))
+    }
+
     /// Assemble a URL from an already-percent-encoded path without encoding it
     /// a second time.
     static func buildURL(homeserver: URL, encodedPath: String, query: [String: String]) -> URL? {
@@ -1240,8 +1244,9 @@ public actor MatrixConnector: Connector {
         let prefix = components.percentEncodedPath.hasSuffix("/")
             ? String(components.percentEncodedPath.dropLast())
             : components.percentEncodedPath
-        let path = encodedPath.hasPrefix("/") ? encodedPath : "/" + encodedPath
-        components.percentEncodedPath = prefix + path
+        let path = prefix + (encodedPath.hasPrefix("/") ? encodedPath : "/" + encodedPath)
+        guard URLComponents(string: "http://h" + path)?.percentEncodedPath == path else { return nil }
+        components.percentEncodedPath = path
         if !query.isEmpty {
             components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
         }

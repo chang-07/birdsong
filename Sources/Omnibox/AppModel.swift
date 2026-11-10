@@ -619,7 +619,7 @@ final class AppModel {
     private func requestNotificationPermission() {
         // Only meaningful in a signed .app bundle; harmless otherwise.
         guard Bundle.main.bundleIdentifier != nil else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { @Sendable _, _ in }
     }
 
     private func notifyIfNeeded() {

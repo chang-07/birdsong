@@ -406,7 +406,7 @@ struct Commands {
     private func open(_ acct: AccountConfig) async throws -> IMAPClient {
         guard let imap = acct.imap else { throw CLIError("\(acct.address) has no IMAP settings") }
         let auth = try await CredentialResolver(config: acct).imapAuth()
-        let c = IMAPClient(host: imap.host, port: UInt16(imap.port ?? 993))
+        let c = IMAPClient(host: imap.host, port: UInt16(exactly: imap.port ?? 993) ?? 993)
         try await c.connect()
         switch auth.secret {
         case .accessToken(let t): try await c.authenticateOAuth(user: auth.username, accessToken: t)

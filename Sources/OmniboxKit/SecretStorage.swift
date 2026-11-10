@@ -53,9 +53,9 @@ public enum SecretStorage {
             saltBytes.withUnsafeBufferPointer { salt in
                 _ = CCKeyDerivationPBKDF(
                     CCPBKDFAlgorithm(kCCPBKDF2),
-                    UnsafeRawPointer(pass.baseAddress!).assumingMemoryBound(to: Int8.self), pass.count,
-                    salt.baseAddress!, salt.count,
-                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), UInt32(iterations),
+                    pass.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: Int8.self) }, pass.count,
+                    salt.baseAddress, salt.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA512), UInt32(clamping: iterations),
                     &derived, derived.count
                 )
             }

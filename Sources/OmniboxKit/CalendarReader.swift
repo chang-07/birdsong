@@ -43,7 +43,7 @@ public final class CalendarReader: @unchecked Sendable {
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
         return store.events(matching: predicate).map { e in
             CalendarEvent(
-                id: e.eventIdentifier ?? UUID().uuidString,
+                id: "\(e.eventIdentifier ?? UUID().uuidString)@\(e.startDate.map { Int64($0.timeIntervalSince1970) } ?? 0)",
                 title: e.title ?? "(untitled)",
                 start: e.startDate, end: e.endDate, allDay: e.isAllDay,
                 calendar: e.calendar?.title ?? "",

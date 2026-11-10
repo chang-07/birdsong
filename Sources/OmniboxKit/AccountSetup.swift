@@ -24,7 +24,7 @@ public enum AccountSetup {
     ) async -> TestResult {
         var result = TestResult(canReceive: false, canSend: false)
 
-        let client = IMAPClient(host: imap.host, port: UInt16(imap.port ?? 993), useTLS: true)
+        let client = IMAPClient(host: imap.host, port: UInt16(exactly: imap.port ?? 993) ?? 993, useTLS: true)
         do {
             try await client.connect()
             switch secret {
@@ -45,7 +45,7 @@ public enum AccountSetup {
 
         guard let smtp else { return result }
 
-        let sender = SMTPClient(host: smtp.host, port: UInt16(smtp.port ?? 465))
+        let sender = SMTPClient(host: smtp.host, port: UInt16(exactly: smtp.port ?? 465) ?? 465)
         do {
             switch secret {
             case .password(let password):

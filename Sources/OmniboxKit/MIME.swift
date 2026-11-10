@@ -131,7 +131,7 @@ public enum MIMEParser {
     ) -> String {
         let type = contentType.lowercased()
 
-        if type.hasPrefix("multipart/"), let boundary = parameter("boundary", in: contentType) {
+        if type.hasPrefix("multipart/"), let boundary = parameter("boundary", in: contentType), !boundary.isEmpty {
             let parts = splitMultipart(body, boundary: boundary)
             var alternatives: [(type: String, text: String)] = []
 
