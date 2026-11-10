@@ -16,6 +16,7 @@ struct CommandPalette: View {
     var initialQuery = ""
     @State private var query = ""
     @State private var index = 0
+    @State private var keyboardMove = false
     @FocusState private var focused: Bool
 
     private var z: CGFloat { Zoom.shared.factor }
@@ -100,8 +101,8 @@ struct CommandPalette: View {
                     .font(.ui(size: 16))
                     .focused($focused)
                     .onSubmit { run(list) }
-                    .onKeyPress(.downArrow) { index = min(index + 1, list.count - 1); return .handled }
-                    .onKeyPress(.upArrow) { index = max(index - 1, 0); return .handled }
+                    .onKeyPress(.downArrow) { keyboardMove = true; index = min(index + 1, list.count - 1); return .handled }
+                    .onKeyPress(.upArrow) { keyboardMove = true; index = max(index - 1, 0); return .handled }
                     .onKeyPress(.escape) { model.showingPalette = false; return .handled }
                 KeyHint(text: "esc")
             }
@@ -122,7 +123,7 @@ struct CommandPalette: View {
                             }
                             row(entry, selected: i == min(index, list.count - 1))
                                 .id(entry.id)
-                                .onHover { if $0 { index = i } }
+                                .onHover { if $0, index != i { keyboardMove = false; index = i } }
                                 .onTapGesture { run(list, at: i) }
                         }
                     }
@@ -130,7 +131,9 @@ struct CommandPalette: View {
                 }
                 .frame(maxHeight: 380 * z)
                 .onChange(of: index) { _, i in
-                    if list.indices.contains(i) { proxy.scrollTo(list[i].id) }
+                    guard keyboardMove, list.indices.contains(i) else { return }
+                    keyboardMove = false
+                    proxy.scrollTo(list[i].id)
                 }
             }
             Rectangle().fill(Theme.divider).frame(height: 1)
