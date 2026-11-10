@@ -53,4 +53,9 @@ else
 fi
 
 echo "Built $APP"
-echo "Run it with:  open $APP"
+if [ "${BIRDSONG_INSTALL:-1}" = 1 ]; then
+    rm -rf /Applications/Birdsong.app && ditto "$APP" /Applications/Birdsong.app \
+        && echo "Installed to /Applications/Birdsong.app" \
+        || echo "warning: could not copy to /Applications" >&2
+fi
+echo "Run it with:  open /Applications/Birdsong.app"
