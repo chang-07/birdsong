@@ -71,7 +71,7 @@ private struct ListHeading: View {
     @Bindable var model: AppModel
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
+        HStack(alignment: .center, spacing: 7) {
             Text(model.listHeading)
                 .font(.ui(size: 15, weight: .semibold))
                 .tracking(-0.2)
@@ -86,7 +86,6 @@ private struct ListHeading: View {
             }
             Spacer(minLength: 4)
             FilterMenu(model: model)
-                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
         }
         .padding(.leading, 18)
         .padding(.trailing, 10)
@@ -96,30 +95,61 @@ private struct ListHeading: View {
 private struct FilterMenu: View {
     @Bindable var model: AppModel
     @State private var hovering = false
+    @State private var open = false
+
+    private static let options: [(FeedFilter, String)] = [(.all, "Everything"), (.unread, "Unread only"), (.archived, "Archived")]
 
     var body: some View {
-        Menu {
-            Picker("Show", selection: $model.filter) {
-                Text("Everything").tag(FeedFilter.all)
-                Text("Unread only").tag(FeedFilter.unread)
-                Text("Archived").tag(FeedFilter.archived)
-            }
-            .pickerStyle(.inline)
-        } label: {
-            Image(systemName: model.filter == .all
-                  ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+        let active = model.filter != .all
+        Button { open.toggle() } label: {
+            Image(systemName: active ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
                 .font(.ui(size: 13, weight: .medium))
-                .foregroundStyle(model.filter == .all ? (hovering ? Theme.textPrimary : Theme.textTertiary) : Theme.textPrimary)
+                .foregroundStyle(active || hovering || open ? Theme.textPrimary : Theme.textTertiary)
                 .frame(width: 28, height: 26)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(hovering ? Theme.hover : .clear))
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(hovering || open ? Theme.hover : .clear))
                 .contentShape(Rectangle())
         }
-        .menuStyle(.button)
         .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .fixedSize()
         .onHover { hovering = $0 }
         .help("Filter")
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Self.options, id: \.0) { option in
+                    FilterOption(title: option.1, on: model.filter == option.0) {
+                        model.filter = option.0
+                        open = false
+                    }
+                }
+            }
+            .padding(6)
+            .frame(width: 180)
+        }
+    }
+}
+
+private struct FilterOption: View {
+    let title: String
+    let on: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.ui(size: 11, weight: .semibold))
+                    .opacity(on ? 1 : 0)
+                Text(title).font(.ui(size: 13))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Theme.textPrimary)
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hovering ? Theme.hover : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
