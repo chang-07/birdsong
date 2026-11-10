@@ -269,10 +269,16 @@ private struct LiveDot: View {
                     .scaleEffect(pulse ? 2.4 : 1)
                     .opacity(ok ? 0 : (pulse ? 0 : 0.6))
             )
-            .onAppear {
-                guard !ok else { return }
-                withAnimation(.easeOut(duration: 2.4).repeatForever(autoreverses: false)) { pulse = true }
-            }
+            .onAppear { animate(!ok) }
+            .onChange(of: ok) { _, ok in animate(!ok) }
+    }
+
+    private func animate(_ on: Bool) {
+        if on {
+            withAnimation(.easeOut(duration: 2.4).repeatForever(autoreverses: false)) { pulse = true }
+        } else {
+            withAnimation(.linear(duration: 0)) { pulse = false }
+        }
     }
 }
 

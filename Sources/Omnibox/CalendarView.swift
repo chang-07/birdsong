@@ -355,9 +355,8 @@ private struct AgendaRow: View {
                 Text(subtitle).font(.ui(size: 12.5)).foregroundStyle(Theme.textTertiary).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if hovering {
-                Image(systemName: "magnifyingglass").font(.ui(size: 11)).foregroundStyle(Theme.textTertiary).padding(.top, 4)
-            }
+            Image(systemName: "magnifyingglass").font(.ui(size: 11)).foregroundStyle(Theme.textTertiary).padding(.top, 4)
+                .opacity(hovering ? 1 : 0)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

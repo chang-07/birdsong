@@ -5,6 +5,7 @@ struct ThreadView: View {
     @Bindable var model: AppModel
     @State private var emojiIndex = 0
     @State private var dismissedToken: String?
+    @State private var settleTask: Task<Void, Never>?
 
     private var draft: String {
         get { model.selectedConversationID.flatMap { model.composerDrafts[$0] } ?? "" }
@@ -140,9 +141,11 @@ struct ThreadView: View {
     }
 
     private func settle(_ proxy: ScrollViewProxy) {
-        Task { @MainActor in
+        settleTask?.cancel()
+        settleTask = Task { @MainActor in
             for delay in [30, 120, 300] {
                 try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled else { return }
                 scrollToEnd(proxy, animated: false)
             }
         }
@@ -679,10 +682,7 @@ private struct InlineImage: View {
                     )
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .onTapGesture { ImageInspector.shared.present(image, attachment: attachment) }
-                    .onHover { inside in
-                        hovering = inside
-                        if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
-                    }
+                    .hoverCursor(.pointingHand) { hovering = $0 }
                     .contextMenu {
                         Button("Copy Image") { copyImage(image) }
                         Button("Open in Preview") { openInPreview(attachment) }

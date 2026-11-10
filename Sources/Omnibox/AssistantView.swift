@@ -123,10 +123,12 @@ struct AssistantView: View {
                 .scrollContentBackground(.hidden)
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: assistant.turns.last?.text) { _, _ in
-                    withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(assistant.turns.last?.id, anchor: .bottom) }
+                    guard let id = assistant.turns.last?.id else { return }
+                    Task { @MainActor in proxy.scrollTo(id, anchor: .bottom) }
                 }
                 .onChange(of: pending.count) { _, n in
-                    if n > 0 { withAnimation { proxy.scrollTo("pending", anchor: .bottom) } }
+                    guard n > 0 else { return }
+                    Task { @MainActor in withAnimation { proxy.scrollTo("pending", anchor: .bottom) } }
                 }
             }
             BotComposer(text: $draft, focused: $focused, placeholder: "Ask a follow-up",

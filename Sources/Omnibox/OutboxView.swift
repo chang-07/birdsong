@@ -89,6 +89,7 @@ struct OutboxView: View {
         }
         .frame(width: 440 * z)
         .padding(.bottom, fanned ? 60 : 24)
+        .contentShape(Rectangle())
         .onHover { h in withAnimation(.spring(response: 0.45, dampingFraction: 0.8)) { fanned = h } }
         .animation(.spring(response: 0.45, dampingFraction: 0.82), value: deck.map(\.id))
     }

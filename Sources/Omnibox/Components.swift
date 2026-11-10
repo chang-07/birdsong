@@ -224,3 +224,27 @@ struct WindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView { DragView() }
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
+
+private struct HoverCursor: ViewModifier {
+    let cursor: NSCursor
+    let onChange: (Bool) -> Void
+    @State private var pushed = false
+
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                onChange(inside)
+                if inside, !pushed { cursor.push(); pushed = true }
+                else if !inside, pushed { NSCursor.pop(); pushed = false }
+            }
+            .onDisappear {
+                if pushed { NSCursor.pop(); pushed = false }
+            }
+    }
+}
+
+extension View {
+    func hoverCursor(_ cursor: NSCursor, onChange: @escaping (Bool) -> Void = { _ in }) -> some View {
+        modifier(HoverCursor(cursor: cursor, onChange: onChange))
+    }
+}

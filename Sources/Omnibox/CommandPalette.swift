@@ -133,7 +133,8 @@ struct CommandPalette: View {
                 .onChange(of: index) { _, i in
                     guard keyboardMove, list.indices.contains(i) else { return }
                     keyboardMove = false
-                    proxy.scrollTo(list[i].id)
+                    let id = list[i].id
+                    Task { @MainActor in proxy.scrollTo(id) }
                 }
             }
             Rectangle().fill(Theme.divider).frame(height: 1)
