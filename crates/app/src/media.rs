@@ -35,6 +35,10 @@ static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static STATES: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
 pub fn runtime() -> Option<&'static tokio::runtime::Handle> {
     RUNTIME.get()
 }
@@ -61,7 +65,7 @@ pub fn install(rt: tokio::runtime::Handle, cx: &mut App) {
             if ticks.is_multiple_of(20) {
                 crate::avatar::expire_misses();
             }
-            let now = (GENERATION.load(Ordering::Relaxed), crate::avatar::generation());
+            let now = (GENERATION.load(Ordering::Relaxed) ^ crate::embeds::generation().rotate_left(32), crate::avatar::generation());
             if now != last {
                 last = now;
                 cx.update(|cx| cx.refresh_windows());

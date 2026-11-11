@@ -26,7 +26,7 @@ pub enum Tab {
 
 #[derive(Clone, Debug)]
 pub enum ModelEvent {
-    SelectionChanged,
+    SelectionChanged { auto: bool },
     Toast(String),
 }
 
@@ -159,20 +159,24 @@ impl Model {
         if first_load && self.selected.is_none()
             && let Some(id) = self.items.first().map(|i| i.conversation.id.clone())
         {
-            self.select(&id, cx);
+            self.select_with(&id, true, cx);
         } else if self.selected.is_some() {
             self.load_selection(cx);
         }
     }
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.select_with(id, false, cx);
+    }
+
+    fn select_with(&mut self, id: &str, auto: bool, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(id) && self.thread.is_some() {
             return;
         }
         self.selected = Some(id.to_string());
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
         self.load_selection(cx);
-        cx.emit(ModelEvent::SelectionChanged);
+        cx.emit(ModelEvent::SelectionChanged { auto });
         cx.notify();
     }
 

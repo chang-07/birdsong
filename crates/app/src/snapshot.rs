@@ -198,6 +198,21 @@ async fn media_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &En
         let base = msgs.iter().rev().find(|x| !x.outbound).or(msgs.last())?.clone();
         let photo = crate::fixtures::photo_message(&base, &image)?;
         msgs.push(photo.clone());
+        let mut link = base.clone();
+        link.id = format!("{}-link", base.id);
+        link.sent_at = photo.sent_at + 1;
+        link.attachments.clear();
+        link.body = "Recap is up: https://example.com/blog/offsite-recap".into();
+        crate::embeds::seed(crate::embeds::Preview {
+            url: "https://example.com/blog/offsite-recap".into(),
+            site: "Example Blog".into(),
+            title: "What we learned at the autumn offsite".into(),
+            description: "Three days, two whiteboards and one very long list of things the sync engine should never do again.".into(),
+            image_url: Some("https://example.com/card.png".into()),
+            image: Some(image.clone()),
+            direct_image: false,
+        });
+        msgs.push(link);
         cx.notify();
         photo.attachments.first().cloned()
     });

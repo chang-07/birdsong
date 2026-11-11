@@ -58,6 +58,8 @@ pub struct Workspace {
     search: Entity<InputState>,
     composer: Entity<TextareaState>,
     pub(crate) outbox_edit: Option<(String, Entity<TextareaState>)>,
+    keyboard_nav: bool,
+    content_gen: std::cell::Cell<(u64, u64)>,
     thread_list: ListState,
     thread_key: Option<(String, usize)>,
     list_scroll: UniformListScrollHandle,
@@ -93,9 +95,14 @@ impl Workspace {
             }
         }));
         subs.push(cx.subscribe_in(&model, window, |this, _, ev: &ModelEvent, window, cx| match ev {
-            ModelEvent::SelectionChanged => {
+            ModelEvent::SelectionChanged { auto } => {
                 this.reveal_selection(cx);
                 this.composer.update(cx, |s, cx| s.set_value("", window, cx));
+                let from_keys = std::mem::take(&mut this.keyboard_nav) && this.list_focus.is_focused(window);
+                let m = this.model.read(cx);
+                if !auto && !from_keys && m.selected.is_some() && m.mode == Mode::Inbox {
+                    this.composer.update(cx, |s, cx| s.focus(window, cx));
+                }
             }
             ModelEvent::Toast(t) => this.show_toast(t.clone(), cx),
         }));
@@ -120,6 +127,8 @@ impl Workspace {
             search,
             composer,
             outbox_edit: None,
+            keyboard_nav: false,
+            content_gen: std::cell::Cell::new((0, 0)),
             thread_list: ListState::new(0, ListAlignment::Bottom, px(800.)),
             thread_key: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -232,7 +241,7 @@ impl Workspace {
                     m.mode = Mode::Inbox;
                     m.select(&id, cx);
                 });
-                window.focus(&self.list_focus, cx);
+                self.composer.update(cx, |s, cx| s.focus(window, cx));
             }
             Command::Tab(t) => self.model.update(cx, |m, cx| m.set_tab(t, cx)),
             Command::Filter(f) => self.model.update(cx, |m, cx| m.set_filter(f, cx)),
@@ -331,8 +340,14 @@ impl Render for Workspace {
                 });
                 this.search.update(cx, |s, cx| s.focus(w, cx));
             }))
-            .on_action(cx.listener(|this, _: &NextChat, _, cx| this.model.update(cx, |m, cx| m.select_adjacent(1, cx))))
-            .on_action(cx.listener(|this, _: &PrevChat, _, cx| this.model.update(cx, |m, cx| m.select_adjacent(-1, cx))))
+            .on_action(cx.listener(|this, _: &NextChat, _, cx| {
+                this.keyboard_nav = true;
+                this.model.update(cx, |m, cx| m.select_adjacent(1, cx))
+            }))
+            .on_action(cx.listener(|this, _: &PrevChat, _, cx| {
+                this.keyboard_nav = true;
+                this.model.update(cx, |m, cx| m.select_adjacent(-1, cx))
+            }))
             .on_action(cx.listener(|this, _: &Archive, _, cx| this.model.update(cx, |m, cx| m.toggle_archived(cx))))
             .on_action(cx.listener(|this, _: &ToggleRead, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx))))
             .on_action(cx.listener(|this, _: &Mute, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx))))
@@ -810,6 +825,10 @@ impl Workspace {
     }
 
     fn render_thread(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = (crate::media::generation(), crate::embeds::generation());
+        if self.content_gen.replace(content) != content {
+            self.thread_list.remeasure();
+        }
         let m = self.model.read(cx);
         let Some((conv, _)) = m.thread.as_ref() else {
             return div()
@@ -1198,6 +1217,7 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
     let reactions = msg.reactions.join(" ");
     let show_body = crate::media::shows_body(&rest, &msg.attachments);
     let media = crate::media::attachments(t, &msg.id, &msg.attachments, false);
+    let embed = crate::embeds::card(t, &msg.id, &rest, out);
     let face = (group && !out).then(|| {
         if last_of_run {
             avatar(t, &msg.sender_name, &msg.sender_handle, 26., None).into_any_element()
@@ -1268,7 +1288,8 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                     .gap(px(4.))
                     .when(out, |d| d.items_end())
                     .children(media)
-                    .children(bubble),
+                    .children(bubble)
+                    .children(embed),
             ),
         )
         .when(!reactions.is_empty(), |d| {

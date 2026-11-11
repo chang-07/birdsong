@@ -3,6 +3,7 @@ mod assistant;
 mod avatar;
 mod calendar;
 mod components;
+mod embeds;
 #[cfg(feature = "snapshot")]
 mod fixtures;
 mod format;
