@@ -80,6 +80,7 @@ pub struct Workspace {
     toast_gen: u64,
     list_width: f32,
     drag_origin: Option<(f32, f32)>,
+    assistant_view: Entity<crate::assistant::AssistantView>,
     _subs: Vec<Subscription>,
 }
 
@@ -117,11 +118,9 @@ impl Workspace {
         let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
         subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe(&calendar, |this, _, ev: &CalendarViewEvent, cx| match ev {
-            CalendarViewEvent::Ask(_prompt) => this.model.update(cx, |m, cx| {
-                m.mode = Mode::Assistant;
-                cx.notify();
-            }),
+            CalendarViewEvent::Ask(prompt) => crate::assistant::ask(&this.model, prompt, cx),
         }));
+        let assistant_view = cx.new(|cx| crate::assistant::AssistantView::new(model.clone(), window, cx));
         let list_focus = cx.focus_handle();
         window.focus(&list_focus, cx);
         Self {
@@ -139,6 +138,7 @@ impl Workspace {
             toast_gen: 0,
             list_width: 380.,
             drag_origin: None,
+            assistant_view,
             _subs: subs,
         }
     }
@@ -196,6 +196,9 @@ impl Workspace {
             return;
         }
         self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+        if crate::assistant::ask_from_composer(&self.model, &body, cx) {
+            return;
+        }
         self.model.update(cx, |m, cx| m.send(body, cx));
     }
 
@@ -299,14 +302,7 @@ impl Render for Workspace {
         let body = match m.mode {
             Mode::Inbox => self.render_inbox(&t, window, cx).into_any_element(),
             Mode::Calendar => self.calendar.clone().into_any_element(),
-            Mode::Assistant => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(t.text3)
-                .child("Coming in the Rust build soon")
-                .into_any_element(),
+            Mode::Assistant => self.assistant_view.clone().into_any_element(),
         };
         div()
             .id("workspace")
@@ -342,6 +338,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowArchived, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &GoCalendar, _, cx| this.open_calendar(cx)))
+            .map(|d| crate::assistant::on_actions(d, self.model.clone()))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             .child(div().flex_1().h_full().min_w_0().child(body))
             .when(outbox_open, |d| d.child(self.render_outbox(&t, cx)))
@@ -438,6 +435,7 @@ impl Workspace {
                     .child(div().size(px(15.)).rounded_full().bg(t.text))
                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Birdsong")),
             )
+            .child(crate::assistant::sidebar_new_ask(&self.model, t, cx))
             .child(
                 row("nav-inbox", "Inbox", inbox_on, (m.inbox_count > 0).then(|| count(m.inbox_count)))
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Tab(Tab::Inbox), w, cx))),
@@ -474,6 +472,7 @@ impl Workspace {
                 row("nav-archive", "Archive", m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx))),
             )
+            .child(crate::assistant::sidebar_history(&self.model, t, cx))
             .child(
                 row(
                     "nav-calendar",
@@ -628,6 +627,12 @@ impl Workspace {
                                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                                     .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(subtitle)),
                             )
+                            .child(tool_button(t, "tb-summarize", "Summarize", cx.listener(
+                                |this, _, _, cx| crate::assistant::toggle_summary(&this.model, cx),
+                            )))
+                            .when(info.glyph != "@", |d| d.child(tool_button(t, "tb-suggest", "Suggest reply", cx.listener(
+                                |this, _, _, cx| crate::assistant::suggest_reply(&this.model, cx),
+                            ))))
                             .child(tool_button(t, "tb-read", if unread { "Mark read" } else { "Mark unread" }, cx.listener(
                                 |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx)),
                             )))
@@ -824,6 +829,7 @@ impl Workspace {
             .h_full()
             .flex()
             .flex_col()
+            .child(crate::assistant::summary_card(&self.model, t, cx))
             .child(thread)
             .child(
                 div()
@@ -833,6 +839,7 @@ impl Workspace {
                     .px(px(18.))
                     .pb(px(16.))
                     .pt(px(6.))
+                    .when(!blocked, |d| d.child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx)))
                     .child(if blocked {
                         div()
                             .px(px(12.))
