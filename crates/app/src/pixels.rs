@@ -134,7 +134,7 @@ pub fn field(v: Variant, p: Pattern, c: &Cell) -> f32 {
         Variant::Dots => match p {
             Pattern::Sidebar => 0.,
             _ => {
-                if c.x % 8 == 0 && c.y % 8 == 0 {
+                if c.x.is_multiple_of(8) && c.y.is_multiple_of(8) {
                     1.
                 } else {
                     0.
@@ -182,6 +182,7 @@ fn rgb(c: Hsla, over: [f32; 3]) -> [f32; 3] {
     [c.r * 255. * a + over[0] * (1. - a), c.g * 255. * a + over[1] * (1. - a), c.b * 255. * a + over[2] * (1. - a)]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render(v: Variant, p: Pattern, w: usize, h: usize, k: usize, pt: f32, bg: [f32; 3], ink: [f32; 3]) -> Option<Arc<RenderImage>> {
     let cols = w.div_ceil(k);
     let rows = h.div_ceil(k);
