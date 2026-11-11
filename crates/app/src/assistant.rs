@@ -186,7 +186,7 @@ pub fn claude_path() -> Option<PathBuf> {
 }
 
 pub fn omnibox_path() -> Option<PathBuf> {
-    let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("omnibox")));
+    let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("OmniboxCLI")));
     bundled.into_iter().chain([home().join(".local/bin/omnibox")]).find(|p| executable(p))
 }
 
@@ -605,6 +605,7 @@ impl Assistant {
         }
         self.turns.push(Turn::new(Role::User, text));
         self.turns.push(Turn::new(Role::Assistant, ""));
+        self.save_current();
         cx.notify();
         let scoped = format!("{}{text}", scope_note(&self.scopes));
         let Some(claude) = claude_path() else {
