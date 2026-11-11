@@ -14,7 +14,7 @@ use crate::accounts::{AccountsEvent, AccountsUi, OpenAccounts, ShowOnboarding};
 use crate::avatar::avatar;
 use crate::format;
 use crate::model::{Mode, Model, ModelEvent, Tab};
-use crate::palette::{Command, Palette, PaletteEvent};
+use crate::palette::{Command, Palette, PaletteEvent, Scope};
 use crate::sources::SourceInfo;
 use crate::theme::{Theme, hex, sender_color, tint};
 
@@ -39,6 +39,8 @@ actions!(
         Dismiss,
         SendMessage,
         GoCalendar,
+        ChatSwitcher,
+        AgentSwitcher,
     ]
 );
 
@@ -215,13 +217,16 @@ impl Workspace {
         self.model.update(cx, |m, cx| m.send(body, cx));
     }
 
-    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.is_some() {
+    fn open_palette(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &self.palette {
+            let same = open.read(cx).scope() == scope;
             self.close_palette(window, cx);
-            return;
+            if same {
+                return;
+            }
         }
         let model = self.model.clone();
-        let palette = cx.new(|cx| Palette::new(model, window, cx));
+        let palette = cx.new(|cx| Palette::new(model, scope, window, cx));
         self._subs.push(cx.subscribe_in(&palette, window, |this, _, ev: &PaletteEvent, window, cx| match ev {
             PaletteEvent::Dismiss => this.close_palette(window, cx),
             PaletteEvent::Run(cmd) => {
@@ -235,7 +240,7 @@ impl Workspace {
 
     #[cfg(feature = "snapshot")]
     pub fn toggle_palette_for_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_palette(window, cx);
+        self.open_palette(Scope::All, window, cx);
     }
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -253,6 +258,19 @@ impl Workspace {
                 });
                 self.composer.update(cx, |s, cx| s.focus(window, cx));
             }
+            Command::OpenChat(id) => {
+                self.model.update(cx, |m, cx| {
+                    if !m.items.iter().any(|i| i.conversation.id == id) {
+                        m.account_filter = None;
+                        m.filter = FeedFilter::All;
+                        m.set_tab(Tab::Chats, cx);
+                    }
+                    m.mode = Mode::Inbox;
+                    m.select(&id, cx);
+                });
+                self.composer.update(cx, |s, cx| s.focus(window, cx));
+            }
+            Command::OpenSession(id) => crate::assistant::open_session(&self.model, &id, cx),
             Command::Tab(t) => self.model.update(cx, |m, cx| m.set_tab(t, cx)),
             Command::Filter(f) => self.model.update(cx, |m, cx| m.set_filter(f, cx)),
             Command::Approvals => self.model.update(cx, |m, cx| {
@@ -372,7 +390,9 @@ impl Render for Workspace {
             .text_color(t.text)
             .font_family(".SystemUIFont")
             .text_size(px(13.))
-            .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(Scope::All, w, cx)))
+            .on_action(cx.listener(|this, _: &ChatSwitcher, w, cx| this.open_palette(Scope::Chats, w, cx)))
+            .on_action(cx.listener(|this, _: &AgentSwitcher, w, cx| this.open_palette(Scope::Agent, w, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, w, cx| {
                 this.model.update(cx, |m, cx| {
                     m.mode = Mode::Inbox;

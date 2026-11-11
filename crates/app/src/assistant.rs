@@ -1018,7 +1018,7 @@ pub fn sidebar_new_ask(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
         .into_any_element()
 }
 
-fn short_time(d: DateTime<Utc>) -> String {
+pub fn short_time(d: DateTime<Utc>) -> String {
     let local = d.with_timezone(&Local);
     let now = Local::now();
     if local.date_naive() == now.date_naive() {

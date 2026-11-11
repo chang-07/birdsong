@@ -41,6 +41,8 @@ const DEFAULTS_KEY: &str = "birdsong.keyBindings";
 pub enum ShortcutAction {
     NewAsk,
     Palette,
+    ChatSwitcher,
+    AgentSwitcher,
     Search,
     Shortcuts,
     Accounts,
@@ -68,9 +70,11 @@ pub enum ShortcutAction {
 
 use ShortcutAction as S;
 
-pub const ALL: [ShortcutAction; 25] = [
+pub const ALL: [ShortcutAction; 27] = [
     S::NewAsk,
     S::Palette,
+    S::ChatSwitcher,
+    S::AgentSwitcher,
     S::Search,
     S::Shortcuts,
     S::Accounts,
@@ -103,6 +107,8 @@ impl ShortcutAction {
         match self {
             S::NewAsk => "newAsk",
             S::Palette => "palette",
+            S::ChatSwitcher => "chatSwitcher",
+            S::AgentSwitcher => "agentSwitcher",
             S::Search => "search",
             S::Shortcuts => "shortcuts",
             S::Accounts => "accounts",
@@ -133,6 +139,8 @@ impl ShortcutAction {
         match self {
             S::NewAsk => "New ask",
             S::Palette => "Command palette",
+            S::ChatSwitcher => "Jump to a chat",
+            S::AgentSwitcher => "Jump to an assistant chat",
             S::Search => "Search",
             S::Shortcuts => "Keyboard shortcuts",
             S::Accounts => "Accounts",
@@ -161,7 +169,7 @@ impl ShortcutAction {
 
     pub fn group(self) -> &'static str {
         match self {
-            S::NewAsk | S::Palette | S::Search | S::Shortcuts | S::Accounts | S::Approvals => "General",
+            S::NewAsk | S::Palette | S::ChatSwitcher | S::AgentSwitcher | S::Search | S::Shortcuts | S::Accounts | S::Approvals => "General",
             S::NextChat
             | S::PreviousChat
             | S::NextSection
@@ -182,6 +190,8 @@ impl ShortcutAction {
         match self {
             S::NewAsk => b("n", COMMAND),
             S::Palette => b("k", COMMAND),
+            S::ChatSwitcher => b("l", COMMAND),
+            S::AgentSwitcher => b("p", COMMAND),
             S::Search => b("f", COMMAND),
             S::Shortcuts => b("/", COMMAND),
             S::Accounts => b(",", COMMAND),
@@ -196,7 +206,7 @@ impl ShortcutAction {
             S::Unread => b("3", COMMAND),
             S::Archived => b("4", COMMAND),
             S::Calendar => b("5", COMMAND),
-            S::Reply => b("l", COMMAND),
+            S::Reply => b("j", COMMAND),
             S::Summarize => b("s", COMMAND | SHIFT),
             S::SuggestReply => b("r", COMMAND | SHIFT),
             S::ToggleRead => b("u", COMMAND | SHIFT),
@@ -212,6 +222,8 @@ impl ShortcutAction {
         match self {
             S::NewAsk => Box::new(crate::assistant::NewAsk),
             S::Palette => Box::new(ws::OpenPalette),
+            S::ChatSwitcher => Box::new(ws::ChatSwitcher),
+            S::AgentSwitcher => Box::new(ws::AgentSwitcher),
             S::Search => Box::new(ws::FocusSearch),
             S::Shortcuts => Box::new(ShowShortcuts),
             S::Accounts => Box::new(crate::accounts::OpenAccounts),

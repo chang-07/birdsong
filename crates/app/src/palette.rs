@@ -24,9 +24,18 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    All,
+    Chats,
+    Agent,
+}
+
 #[derive(Clone, Debug)]
 pub enum Command {
     Open(String),
+    OpenChat(String),
+    OpenSession(String),
     Tab(Tab),
     Filter(FeedFilter),
     Approvals,
@@ -60,6 +69,8 @@ struct Entry {
 
 pub struct Palette {
     model: Entity<Model>,
+    scope: Scope,
+    chats: Vec<(String, String, String)>,
     input: Entity<InputState>,
     entries: Vec<Entry>,
     index: usize,
@@ -110,6 +121,29 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
     out
 }
 
+fn ranked(q: &str, entries: impl Iterator<Item = Entry>) -> Vec<Entry> {
+    let mut scored: Vec<(i64, usize, Entry)> =
+        entries.enumerate().filter_map(|(i, e)| fuzzy(q, &e.title).map(|s| (s, i, e))).collect();
+    if !q.is_empty() {
+        scored.sort_by_key(|(s, i, _)| (std::cmp::Reverse(*s), *i));
+    }
+    scored.into_iter().take(80).map(|(_, _, e)| e).collect()
+}
+
+fn all_chats(store: &birdsong_core::Store) -> Vec<(String, String, String)> {
+    let q = birdsong_core::FeedQuery { limit: 600, ..Default::default() };
+    store
+        .feed(&q)
+        .unwrap_or_default()
+        .iter()
+        .filter(|i| i.conversation.kind != AccountKind::Email)
+        .map(|i| {
+            let info = SourceInfo::of_item(i);
+            (i.conversation.id.clone(), info.title, info.name)
+        })
+        .collect()
+}
+
 pub fn fuzzy(query: &str, text: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
@@ -130,27 +164,73 @@ pub fn fuzzy(query: &str, text: &str) -> Option<i64> {
 }
 
 impl Palette {
-    pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Jump to a conversation or run a command"));
+    pub fn new(model: Entity<Model>, scope: Scope, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let placeholder = match scope {
+            Scope::All => "Jump to a conversation or run a command",
+            Scope::Chats => "Jump to a chat",
+            Scope::Agent => "Jump to an assistant chat, or ask something new",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         input.update(cx, |s, cx| s.focus(window, cx));
         let subs = vec![cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.refilter(cx);
             }
         })];
-        let mut p = Self { model, input, entries: vec![], index: 0, scroll: UniformListScrollHandle::new(), _subs: subs };
+        let chats = if scope == Scope::Chats { all_chats(&model.read(cx).store) } else { vec![] };
+        let mut p =
+            Self { model, scope, chats, input, entries: vec![], index: 0, scroll: UniformListScrollHandle::new(), _subs: subs };
         p.refilter(cx);
         p
     }
 
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let q = self.input.read(cx).value().trim().to_lowercase();
+        let raw = self.input.read(cx).value().trim().to_string();
+        self.entries = match self.scope {
+            Scope::All => self.all_entries(&q, &raw, cx),
+            Scope::Chats => ranked(&q, self.chats.iter().map(|(id, title, net)| Entry {
+                title: title.clone(),
+                detail: net.clone(),
+                command: Command::OpenChat(id.clone()),
+            })),
+            Scope::Agent => self.agent_entries(&q, &raw, cx),
+        };
+        self.index = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn agent_entries(&self, q: &str, raw: &str, cx: &App) -> Vec<Entry> {
+        let m = self.model.read(cx);
+        let a = m.assistant.read(cx);
+        let mut out = ranked(
+            q,
+            a.history.iter().map(|s| Entry {
+                title: s.title.clone(),
+                detail: crate::assistant::short_time(s.updated_at),
+                command: Command::OpenSession(s.id.clone()),
+            }),
+        );
+        if raw.is_empty() {
+            out.insert(0, Entry { title: "New ask".into(), detail: hint(cx, ShortcutAction::NewAsk), command: Command::NewAsk });
+        } else {
+            out.push(Entry { title: format!("Ask: {raw}"), detail: "↵".into(), command: Command::Ask(raw.to_string()) });
+        }
+        out
+    }
+
+    fn all_entries(&self, q: &str, raw: &str, cx: &App) -> Vec<Entry> {
         let m = self.model.read(cx);
         let mut scored: Vec<(i64, Entry)> =
-            actions(m, cx).into_iter().filter_map(|e| fuzzy(&q, &e.title).map(|s| (s + 50, e))).collect();
+            actions(m, cx).into_iter().filter_map(|e| fuzzy(q, &e.title).map(|s| (s + 50, e))).collect();
         for item in m.items.iter().take(400) {
             let info = SourceInfo::of_item(item);
-            if let Some(s) = fuzzy(&q, &info.title) {
+            if let Some(s) = fuzzy(q, &info.title) {
                 scored.push((s, Entry { title: info.title, detail: info.name, command: Command::Open(item.conversation.id.clone()) }));
             }
         }
@@ -160,14 +240,11 @@ impl Palette {
             scored.sort_by_key(|e| std::cmp::Reverse(e.0));
         }
         scored.truncate(60);
-        self.entries = scored.into_iter().map(|(_, e)| e).collect();
-        let raw = self.input.read(cx).value().trim().to_string();
+        let mut out: Vec<Entry> = scored.into_iter().map(|(_, e)| e).collect();
         if !raw.is_empty() {
-            self.entries.push(Entry { title: format!("Ask Birdsong: {raw}"), detail: "↵".into(), command: Command::Ask(raw) });
+            out.push(Entry { title: format!("Ask Birdsong: {raw}"), detail: "↵".into(), command: Command::Ask(raw.to_string()) });
         }
-        self.index = 0;
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        cx.notify();
+        out
     }
 
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
