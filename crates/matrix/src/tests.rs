@@ -1,0 +1,905 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Once};
+
+use birdsong_core::secrets::{self, Purpose};
+use birdsong_core::{Account, AccountKind, Connector, Context, Conversation, EngineEvent, Store};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use url::Url;
+
+use crate::matrix::{self, MatrixConnector, keys};
+use crate::naming::*;
+use crate::{beeper, crypto, dispatch, media, setup, ssss, transport};
+
+static HOME: Once = Once::new();
+
+fn home() -> PathBuf {
+    HOME.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("birdsong-matrix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        unsafe { std::env::set_var("BIRDSONG_HOME", &dir) };
+    });
+    PathBuf::from(std::env::var("BIRDSONG_HOME").unwrap())
+}
+
+const ME: &str = "@me:example.org";
+
+fn account(id: &str) -> Account {
+    Account {
+        id: id.into(),
+        kind: AccountKind::Matrix,
+        label: "Test".into(),
+        self_handle: ME.into(),
+        color_hex: "#4DAB6D".into(),
+    }
+}
+
+fn context(id: &str) -> (Context, Arc<Store>, UnboundedReceiver<EngineEvent>) {
+    let store = Arc::new(Store::in_memory().unwrap());
+    let acct = account(id);
+    store.upsert_account(&acct).unwrap();
+    let (tx, rx) = unbounded_channel();
+    (Context::new(store.clone(), &acct, tx), store, rx)
+}
+
+fn connector(id: &str, homeserver: &str) -> MatrixConnector {
+    home();
+    let dir = home().join("crypto-tests").join(id);
+    MatrixConnector::with_crypto_dir(account(id), Url::parse(homeserver).unwrap(), id, dir)
+}
+
+fn messages(store: &Store, account: &str, room: &str) -> Vec<birdsong_core::Message> {
+    let conv = store.conversation_by_external(account, room).unwrap().expect("conversation");
+    store.conversation(&conv.id).unwrap().unwrap().1
+}
+
+#[derive(Debug, Clone)]
+struct Req {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Req {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+}
+
+type Handler = Arc<dyn Fn(&Req) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync>;
+
+struct Mock {
+    base: String,
+    log: Arc<Mutex<Vec<Req>>>,
+}
+
+async fn mock(handler: Handler) -> Mock {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: Arc<Mutex<Vec<Req>>> = Arc::default();
+    let l = log.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let h = handler.clone();
+            let l = l.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let head_end = loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break p + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.split("\r\n");
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split(' ');
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut headers = HashMap::new();
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+                    }
+                }
+                let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut body = buf[head_end..].to_vec();
+                while body.len() < len {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                let req = Req { method, path, headers, body };
+                let (status, extra, out) = h(&req);
+                l.lock().push(req);
+                let mut resp = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n", out.len());
+                for (k, v) in extra {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&out).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Mock { base: format!("http://{addr}"), log }
+}
+
+fn ok(v: Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&v).unwrap())
+}
+
+fn status(code: u16, v: Value) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    (code, vec![], serde_json::to_vec(&v).unwrap())
+}
+
+#[test]
+fn pinned_state_keys_and_paths() {
+    home();
+    assert_eq!(keys::SINCE, "since");
+    assert_eq!(keys::OLM_RESET, "olmreset1");
+    assert_eq!(keys::SELF_SIGNED, "selfsigned1");
+    assert_eq!(keys::BACKUP_BODY_FIX, "backupbodyfix1");
+    assert_eq!(keys::BACKUP_VERSION, "backup_version");
+    assert_eq!(keys::encrypted("!r:x"), "enc.!r:x");
+    assert_eq!(keys::share_fix("!r:x"), "sharefix1.!r:x");
+    assert_eq!(keys::device_default("matrix-a-b"), "matrix.device.matrix-a-b");
+    assert_eq!(keys::PREFS_DOMAIN, "com.omnibox.app");
+    assert_eq!(keys::BACKUP_CREDENTIALS_FILE, "backup-credentials.json");
+    assert_eq!(crypto::STORE_FILE, "matrix-sdk-crypto.sqlite3");
+    assert_eq!(secrets::key("acct", Purpose::MatrixToken), "acct.matrix-token");
+    assert_eq!(secrets::key("acct", Purpose::Matrix), "acct.matrix");
+    assert_eq!(secrets::key("acct", Purpose::BackupKey), "acct.backup-key");
+    assert_eq!(beeper::KEYCHAIN_SERVICE, "beeper-desktop-api");
+    assert_eq!(beeper::KEYCHAIN_ACCOUNT, "beeper");
+    assert_eq!(beeper::DEFAULT_BASE_URL, "http://localhost:23373");
+    assert_eq!(INITIAL_SYNC_FILTER, r#"{"room":{"timeline":{"limit":40},"state":{"lazy_load_members":true}}}"#);
+    let dir = matrix::crypto_dir("matrix-changg-beeper-com");
+    assert!(dir.ends_with("crypto/matrix-changg-beeper-com"));
+    assert_eq!(dispatch::BLOCKED_NETWORKS, &["discord"]);
+}
+
+#[test]
+fn naming_helpers() {
+    home();
+    assert_eq!(localpart("@alice:example.org"), "alice");
+    assert_eq!(localpart("alice"), "alice");
+    assert_eq!(localpart("@nocolon"), "@nocolon");
+    assert_eq!(localpart("@:x"), "");
+    let mut names = HashMap::new();
+    names.insert("@a:x".to_string(), "Ann".to_string());
+    let ids = |n: usize| (0..n).map(|i| if i == 0 { "@a:x".to_string() } else { format!("@u{i}:x") }).collect::<Vec<_>>();
+    assert_eq!(describe_members(&ids(1), &names), "Ann");
+    assert_eq!(describe_members(&ids(2), &names), "Ann and u1");
+    assert_eq!(describe_members(&ids(3), &names), "Ann, u1 and u2");
+    assert_eq!(describe_members(&ids(6), &names), "Ann, u1 and 4 others");
+    assert_eq!(describe_members(&[], &names), "");
+    assert_eq!(fallback_title("!r:x", &["@me:x".into()], "@me:x"), "!r:x");
+    assert_eq!(strip_reply_fallback("> <@a:x> hi\n> there\n\nreply"), "reply");
+    assert_eq!(strip_reply_fallback("> only quotes"), "> only quotes");
+    assert_eq!(strip_reply_fallback("plain"), "plain");
+    assert_eq!(strip_reply_fallback(""), "");
+    assert_eq!(render(Some("m.emote"), "waves", Some("@a:x"), Some(&names)), "* Ann waves");
+    assert_eq!(render(Some("m.emote"), "waves", Some("@b:x"), None), "* b waves");
+    assert_eq!(render(Some("m.emote"), "waves", None, None), "* someone waves");
+    assert_eq!(render(Some("m.text"), "hi", None, None), "hi");
+    assert_eq!(timestamp(&json!({"origin_server_ts": 1_700_000_000_000_i64})), 1_700_000_000_000);
+    assert_eq!(timestamp(&json!({"origin_server_ts": 1.5e12})), 1_500_000_000_000);
+    assert!(timestamp(&json!({"origin_server_ts": "soon"})) > 0);
+}
+
+#[test]
+fn media_urls() {
+    home();
+    let hs = Url::parse("https://matrix.example.org").unwrap();
+    assert_eq!(
+        transport::download_url("mxc://example.org/abcDEF123", &hs).unwrap().as_str(),
+        "https://matrix.example.org/_matrix/client/v1/media/download/example.org/abcDEF123"
+    );
+    assert_eq!(
+        transport::thumbnail_url("mxc://example.org/abc", &hs).unwrap().as_str(),
+        "https://matrix.example.org/_matrix/client/v1/media/thumbnail/example.org/abc?width=96&height=96&method=crop"
+    );
+    let slash = Url::parse("https://matrix.example.org/").unwrap();
+    assert_eq!(
+        transport::download_url("mxc://s/id", &slash).unwrap().as_str(),
+        "https://matrix.example.org/_matrix/client/v1/media/download/s/id"
+    );
+    for bad in ["", "mxc://", "mxc://server", "mxc://server/", "mxc:///id", "https://x/y", "mxc:/x/y"] {
+        assert!(transport::download_url(bad, &hs).is_none(), "{bad}");
+        assert!(transport::thumbnail_url(bad, &hs).is_none(), "{bad}");
+    }
+    let odd = transport::download_url("mxc://s/a b?c#d", &hs).unwrap();
+    assert!(!odd.as_str().contains(' ') && odd.query().is_none() && odd.fragment().is_none());
+    assert!(transport::build_url(&hs, "/a?b", &[]).is_none());
+    assert_eq!(transport::escape("!room:example.org"), "%21room%3Aexample%2Eorg");
+    let q = transport::build_url(&hs, "/_matrix/client/v3/sync", &[("filter", INITIAL_SYNC_FILTER)]).unwrap();
+    assert_eq!(q.query_pairs().next().unwrap().1, INITIAL_SYNC_FILTER);
+    assert_eq!(media::cache_key("https://x/y", "image/png", "a.png").len(), 44);
+    assert!(media::cache_key("u", "image/x-odd", "").ends_with(".img"));
+    assert!(media::cache_key("u", "application/pdf", "doc.PDF").ends_with(".pdf"));
+    assert!(media::cache_key("u", "application/pdf", "../../etc").ends_with(".bin"));
+}
+
+#[test]
+fn recovery_keys_and_secret_storage() {
+    home();
+    let key: Vec<u8> = (0u8..32).collect();
+    let encoded = ssss::encode_recovery_key(&key);
+    let spaced: String = encoded.chars().collect::<Vec<_>>().chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ");
+    assert_eq!(ssss::decode_recovery_key(&spaced).unwrap(), key);
+    assert!(ssss::decode_recovery_key("").is_err());
+    assert!(ssss::decode_recovery_key("0OIl").is_err());
+    assert!(ssss::decode_recovery_key("abc").is_err());
+    let mut tampered: Vec<char> = encoded.chars().collect();
+    tampered[10] = if tampered[10] == 'a' { 'b' } else { 'a' };
+    assert!(ssss::decode_recovery_key(&tampered.into_iter().collect::<String>()).is_err());
+    let mut bad_header = vec![0x8C, 0x01];
+    bad_header.extend_from_slice(&key);
+    let p = bad_header.iter().fold(0u8, |a, b| a ^ b);
+    bad_header.push(p);
+    assert!(ssss::decode_recovery_key(&ssss::base58_encode(&bad_header)).is_err());
+    assert!(ssss::decode_recovery_key(&"z".repeat(5000)).is_err());
+
+    assert_eq!(ssss::base58_decode(&ssss::base58_encode(&[0, 0, 1, 2, 255])).unwrap(), vec![0, 0, 1, 2, 255]);
+
+    let secret = ssss::encrypt_secret(b"backup-seed", "m.megolm_backup.v1", &key, [7u8; 16]);
+    assert_eq!(ssss::decrypt_secret(&secret, "m.megolm_backup.v1", &key).unwrap(), b"backup-seed");
+    assert!(ssss::decrypt_secret(&secret, "m.cross_signing.master", &key).is_err());
+    assert!(ssss::decrypt_secret(&secret, "m.megolm_backup.v1", &[1u8; 32]).is_err());
+
+    let (aes, mac_key) = ssss::derive_keys(&key, "m.megolm_backup.v1");
+    let ct = ssss::aes_ctr(b"legacy", &aes, &[3u8; 16]).unwrap();
+    let ct_b64 = ssss::encode_base64(&ct);
+    use hmac::Mac;
+    let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&mac_key).unwrap();
+    m.update(ct_b64.as_bytes());
+    let legacy = ssss::EncryptedSecret {
+        iv: ssss::encode_base64(&[3u8; 16]),
+        ciphertext: ct_b64,
+        mac: ssss::encode_base64(&m.finalize().into_bytes()),
+    };
+    assert_eq!(ssss::decrypt_secret(&legacy, "m.megolm_backup.v1", &key).unwrap(), b"legacy");
+
+    let check = ssss::encrypt_secret(&[0u8; 32], "", &key, [9u8; 16]);
+    assert!(ssss::verify_key(&key, &check.iv, &check.mac));
+    assert!(!ssss::verify_key(&[2u8; 32], &check.iv, &check.mac));
+    assert!(!ssss::verify_key(&key, "!!", &check.mac));
+    assert!(!ssss::verify_key(&key, &check.iv, "short"));
+
+    let bad = ssss::EncryptedSecret { iv: "AAAA".into(), ciphertext: "%%%".into(), mac: "x".into() };
+    assert!(ssss::decrypt_secret(&bad, "n", &key).is_err());
+    assert!(ssss::EncryptedSecret::from_json(&json!({"iv": 1})).is_none());
+}
+
+#[test]
+fn crypto_primitives_match_known_vectors() {
+    home();
+    let key = hex::decode("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4").unwrap();
+    let iv = hex::decode("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff").unwrap();
+    let pt = hex::decode("6bc1bee22e409f96e93d7e117393172a").unwrap();
+    assert_eq!(hex::encode(ssss::aes_ctr(&pt, &key, &iv).unwrap()), "601ec313775789a5b7a7f504bbf3d228");
+    assert!(ssss::aes_ctr(&pt, &key[..5], &iv).is_err());
+    assert_eq!(
+        hex::encode(ssss::key_from_passphrase("password", "salt", 1)),
+        "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252"
+    );
+    assert_eq!(ssss::decode_base64("-_8"), ssss::decode_base64("+/8="));
+    assert_eq!(ssss::decode_base64("aGk"), Some(b"hi".to_vec()));
+    assert_eq!(ssss::decode_base64("not base64!"), None);
+    assert!(media::decrypt_if_needed(b"x", Some("short"), Some("AAAAAAAAAAAAAAAAAAAAAA")).is_none());
+    assert!(media::decrypt_if_needed(b"x", None, None).is_none());
+}
+
+fn fixture_sync() -> Value {
+    json!({
+        "next_batch": "s2",
+        "account_data": { "events": [
+            { "type": "m.direct", "content": { "@bob:example.org": ["!dm:example.org"], "@bad:x": "notalist" } },
+            "garbage"
+        ]},
+        "rooms": {
+            "join": {
+                "!team:example.org": {
+                    "summary": { "m.heroes": ["@ann:example.org"] },
+                    "state": { "events": [
+                        { "type": "m.room.name", "content": { "name": "Team Room" } },
+                        { "type": "m.room.member", "state_key": "@ann:example.org", "content": { "membership": "join", "displayname": "Ann Example", "avatar_url": "mxc://example.org/ann" } },
+                        { "type": "m.room.member", "state_key": ME, "content": { "membership": "join" } },
+                        { "type": "m.room.member", "content": { "membership": "join" } },
+                        { "type": 7 },
+                        42
+                    ]},
+                    "timeline": { "events": [
+                        { "type": "m.room.message", "event_id": "$m1", "sender": "@ann:example.org", "origin_server_ts": 1000, "content": { "msgtype": "m.text", "body": "hello team" } },
+                        { "type": "m.room.message", "event_id": "$m2", "sender": "@ann:example.org", "origin_server_ts": 2000, "content": { "msgtype": "m.emote", "body": "waves" } },
+                        { "type": "m.room.message", "event_id": "$m3", "sender": ME, "origin_server_ts": 3000, "content": { "msgtype": "m.text", "body": "> <@ann:example.org> hello team\n\nhi Ann", "m.relates_to": { "m.in_reply_to": { "event_id": "$m1" } } } },
+                        { "type": "m.room.message", "event_id": "$m4", "sender": "@ann:example.org", "origin_server_ts": 4000, "content": { "msgtype": "m.image", "body": "cat.png", "url": "mxc://example.org/cat", "info": { "mimetype": "image/png", "size": 1234 } } },
+                        { "type": "m.room.message", "event_id": "$m5", "sender": "@ann:example.org", "origin_server_ts": 5000, "content": { "msgtype": "m.file", "body": "doc.pdf", "file": { "url": "mxc://example.org/doc", "key": { "k": "a2V5" }, "iv": "aXY" }, "info": { "size": "big" } } },
+                        { "type": "m.room.message", "event_id": "$m6", "sender": "@ann:example.org", "origin_server_ts": 6000, "content": { "msgtype": "m.text", "body": "* hello everyone", "m.new_content": { "msgtype": "m.text", "body": "hello everyone" }, "m.relates_to": { "rel_type": "m.replace", "event_id": "$m1" } } },
+                        { "type": "m.reaction", "event_id": "$r1", "sender": ME, "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$m1", "key": "👍" } } },
+                        { "type": "m.reaction", "event_id": "$r2", "sender": "@ann:example.org", "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$m1", "key": "🎉" } } },
+                        { "type": "m.room.redaction", "event_id": "$x1", "sender": "@ann:example.org", "redacts": "$r2", "content": {} },
+                        { "type": "m.room.message", "event_id": "$m7", "sender": "@ann:example.org", "origin_server_ts": 7000, "content": { "msgtype": "m.text", "body": "oops" } },
+                        { "type": "m.room.redaction", "event_id": "$x2", "sender": "@ann:example.org", "content": { "redacts": "$m7" } },
+                        { "type": "m.room.message", "event_id": "$m8", "sender": "@ann:example.org", "content": { "body": "" } },
+                        { "type": "m.room.message", "event_id": "$m9", "sender": "@ann:example.org", "content": { "body": "gone" }, "unsigned": { "redacted_because": {} } },
+                        { "type": "m.room.message", "sender": "@ann:example.org", "content": { "body": "no id" } },
+                        { "type": "m.room.message", "event_id": "$m10", "sender": "@ann:example.org", "content": "not an object" },
+                        { "type": "m.room.encrypted", "event_id": "$e1", "sender": "@ann:example.org", "origin_server_ts": 8000, "content": { "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AAAA", "session_id": "S", "sender_key": "K" } },
+                        { "type": "m.room.encryption", "state_key": "", "content": { "algorithm": "m.megolm.v1.aes-sha2" } }
+                    ], "limited": false }
+                },
+                "!dm:example.org": {
+                    "timeline": { "events": [
+                        { "type": "m.room.message", "event_id": "$d1", "sender": "@bob:example.org", "origin_server_ts": 100, "content": { "msgtype": "m.text", "body": "hey" } }
+                    ]}
+                },
+                "!weird:example.org": "not an object",
+                "!empty:example.org": { "timeline": { "events": "nope" }, "state": [] }
+            },
+            "leave": { "!gone:example.org": {} }
+        }
+    })
+}
+
+#[tokio::test]
+async fn sync_processing_maps_events_like_the_swift_connector() {
+    home();
+    let (ctx, store, _rx) = context("acct-sync");
+    let c = connector("acct-sync", "https://matrix.example.org");
+    c.process_sync(&ctx, &fixture_sync()).await;
+
+    let msgs = messages(&store, "acct-sync", "!team:example.org");
+    let by_id: HashMap<&str, &birdsong_core::Message> = msgs.iter().map(|m| (m.external_id.as_str(), m)).collect();
+    assert_eq!(by_id["$m1"].body, "hello everyone");
+    assert_eq!(by_id["$m1"].sender_name, "Ann Example");
+    assert_eq!(by_id["$m1"].reactions, vec!["👍".to_string()]);
+    assert_eq!(by_id["$m2"].body, "* Ann Example waves");
+    assert_eq!(by_id["$m3"].body, "hi Ann");
+    assert!(by_id["$m3"].outbound);
+    let img = &by_id["$m4"].attachments[0];
+    assert_eq!(img.url.as_deref(), Some("https://matrix.example.org/_matrix/client/v1/media/download/example.org/cat"));
+    assert_eq!((img.mime_type.as_str(), img.size, img.filename.as_str()), ("image/png", 1234, "cat.png"));
+    let doc = &by_id["$m5"].attachments[0];
+    assert_eq!((doc.key.as_deref(), doc.iv.as_deref(), doc.size), (Some("a2V5"), Some("aXY"), 0));
+    assert_eq!(doc.mime_type, "application/octet-stream");
+    assert!(!by_id.contains_key("$m6"));
+    assert!(!by_id.contains_key("$m7"));
+    for absent in ["$m8", "$m9", "$m10"] {
+        assert!(!by_id.contains_key(absent), "{absent}");
+    }
+    assert_eq!(by_id["$e1"].body, ENCRYPTED_PLACEHOLDER);
+    assert_eq!(by_id["$m1"].sent_at, 1000);
+
+    let conv = store.conversation_by_external("acct-sync", "!team:example.org").unwrap().unwrap();
+    assert_eq!(conv.title, "Team Room");
+    assert_eq!(ctx.cursor("enc.!team:example.org").as_deref(), Some("1"));
+    assert!(c.room("!team:example.org").unwrap().is_encrypted);
+    assert_eq!(c.last_event_id("!team:example.org").as_deref(), Some("$m7"));
+    assert!(crate::avatars::source("@ann:example.org").unwrap().url.contains("/media/thumbnail/example.org/ann"));
+
+    let dm = store.conversation_by_external("acct-sync", "!dm:example.org").unwrap().unwrap();
+    assert_eq!(dm.title, "bob");
+    assert!(store.conversation_by_external("acct-sync", "!weird:example.org").unwrap().is_none());
+
+    c.process_sync(&ctx, &fixture_sync()).await;
+    assert_eq!(messages(&store, "acct-sync", "!team:example.org").len(), msgs.len());
+}
+
+#[tokio::test]
+async fn hostile_sync_payloads_never_panic() {
+    home();
+    let (ctx, _store, _rx) = context("acct-hostile");
+    let c = connector("acct-hostile", "https://matrix.example.org");
+    let mut deep = json!("x");
+    for _ in 0..100 {
+        deep = json!([deep]);
+    }
+    let payloads = vec![
+        json!(null),
+        json!([]),
+        json!({"rooms": []}),
+        json!({"rooms": {"join": []}}),
+        json!({"rooms": {"join": {"!a:x": {"timeline": {"events": [null, 1, "s", [], {"type": null}]}}}}}),
+        json!({"rooms": {"join": {"!a:x": {"summary": {"m.heroes": [1, null, "@h:x"]}, "timeline": {"events": [
+            {"type": "m.room.message", "event_id": 5, "sender": [], "content": {"body": {}}},
+            {"type": "m.room.message", "event_id": "$1", "sender": "@s:x", "origin_server_ts": "NaN", "content": {"body": "ok", "msgtype": 3, "url": 9, "info": []}},
+            {"type": "m.room.message", "event_id": "$2", "sender": "@s:x", "content": {"body": "ok", "msgtype": "m.image", "url": "mxc://%%%/\u{0}", "info": {"size": 1e300}}},
+            {"type": "m.room.message", "event_id": "$3", "sender": "@s:x", "content": {"body": "x", "m.relates_to": {"rel_type": "m.replace", "event_id": 4}}},
+            {"type": "m.room.redaction", "redacts": 5},
+            {"type": "m.reaction", "event_id": "$r", "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$1", "key": "k".repeat(1000)}}},
+            {"type": "m.room.encrypted", "event_id": "$e"},
+            {"type": "m.room.member", "state_key": "@s:x", "content": {"membership": "join", "displayname": 5}}
+        ]}}}}}),
+        json!({"account_data": {"events": {"type": "m.direct"}}, "rooms": {"leave": []}}),
+        json!({"account_data": {"events": [{"type": "m.direct", "content": []}]}}),
+        json!({"rooms": {"join": {"!deep:x": {"timeline": {"events": [{"type": "m.room.message", "event_id": "$d", "sender": "@s:x", "content": {"body": "deep", "extra": deep}}]}}}}}),
+    ];
+    for p in &payloads {
+        c.process_sync(&ctx, p).await;
+    }
+    let slice = crypto::SyncSlice::from_sync(&json!({"to_device": {"events": "x"}, "device_lists": {"changed": [1, "@a:x"]}, "device_one_time_keys_count": {"signed_curve25519": "fifty", "x": 3}}));
+    assert_eq!(slice.changed_devices, vec!["@a:x".to_string()]);
+    assert_eq!(slice.one_time_key_counts.len(), 1);
+    assert!(slice.to_device_events.is_empty());
+    assert!(serde_json::from_str::<Value>(&"[".repeat(10_000)).is_err());
+}
+
+#[tokio::test]
+async fn sends_reads_and_resolves_names_through_the_client_server_api() {
+    home();
+    let handler: Handler = Arc::new(|r: &Req| {
+        if r.path.contains("/state/m.room.encryption") {
+            return status(404, json!({"errcode": "M_NOT_FOUND", "error": "no"}));
+        }
+        if r.path.starts_with("/_matrix/client/v3/profile/%40zed") {
+            return ok(json!({"displayname": "Zed Person", "avatar_url": "mxc://example.org/zed"}));
+        }
+        if r.path.starts_with("/_matrix/client/v3/profile/") {
+            return status(404, json!({"errcode": "M_NOT_FOUND"}));
+        }
+        if r.path.contains("/state/m.room.name") {
+            return ok(json!({"name": "Fetched Name"}));
+        }
+        ok(json!({"event_id": "$sent"}))
+    });
+    let m = mock(handler).await;
+    let (ctx, store, _rx) = context("acct-net");
+    let c = connector("acct-net", &m.base);
+    c.process_sync(
+        &ctx,
+        &json!({"rooms": {"join": {"!plain:example.org": {"timeline": {"events": [
+            {"type": "m.room.message", "event_id": "$p1", "sender": "@zed:example.org", "origin_server_ts": 1, "content": {"body": "yo"}}
+        ]}}}}}),
+    )
+    .await;
+    let conv = store.conversation_by_external("acct-net", "!plain:example.org").unwrap().unwrap();
+    c.send(&conv, "hello there", None).await.unwrap();
+    c.mark_read(&conv).await.unwrap();
+
+    let log = m.log.lock().clone();
+    let put = log.iter().find(|r| r.method == "PUT").expect("send request");
+    assert!(put.path.starts_with("/_matrix/client/v3/rooms/%21plain%3Aexample%2Eorg/send/m.room.message/omnibox-"));
+    assert_eq!(put.json(), json!({"msgtype": "m.text", "body": "hello there"}));
+    let receipt = log.iter().find(|r| r.path.contains("/receipt/m.read/")).expect("receipt");
+    assert!(receipt.path.ends_with("/receipt/m.read/%24p1"));
+    assert_eq!(ctx.cursor("enc.!plain:example.org").as_deref(), Some("0"));
+
+    let inner_names = {
+        let msgs = messages(&store, "acct-net", "!plain:example.org");
+        msgs[0].sender_name.clone()
+    };
+    assert_eq!(inner_names, "zed");
+}
+
+#[tokio::test]
+async fn encrypted_rooms_never_receive_plaintext() {
+    home();
+    let m = mock(Arc::new(|_r: &Req| ok(json!({})))).await;
+    let (ctx, store, _rx) = context("acct-enc");
+    let c = connector("acct-enc", &m.base);
+    c.process_sync(&ctx, &json!({"rooms": {"join": {"!sec:example.org": {
+        "state": {"events": [{"type": "m.room.encryption", "state_key": "", "content": {}}]},
+        "timeline": {"events": [{"type": "m.room.message", "event_id": "$s", "sender": "@a:example.org", "content": {"body": "x"}}]}
+    }}}}))
+    .await;
+    let conv = store.conversation_by_external("acct-enc", "!sec:example.org").unwrap().unwrap();
+    let err = c.send(&conv, "secret", None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("encrypt"));
+    assert!(m.log.lock().iter().all(|r| r.method != "PUT"));
+
+    let failing = mock(Arc::new(|_r: &Req| status(500, json!({"error": "down"})))).await;
+    let c2 = connector("acct-enc2", &failing.base);
+    let fake = Conversation {
+        id: "x".into(),
+        account_id: "acct-enc2".into(),
+        kind: AccountKind::Matrix,
+        external_id: "!unknown:example.org".into(),
+        title: String::new(),
+        participants: vec![],
+        last_activity: 0,
+        unread_count: 0,
+        archived: false,
+        muted: false,
+    };
+    assert!(c2.send(&fake, "secret", None).await.is_err());
+    assert!(failing.log.lock().iter().all(|r| r.method != "PUT"));
+}
+
+#[tokio::test]
+async fn sender_and_room_names_resolve_via_profiles() {
+    home();
+    let handler: Handler = Arc::new(|r: &Req| {
+        if r.path.starts_with("/_matrix/client/v3/profile/%40ghost") {
+            return ok(json!({"displayname": "Ghost Bridge User"}));
+        }
+        if r.path.contains("/sync") {
+            return ok(json!({"next_batch": "n1", "rooms": {"join": {"!g:example.org": {"summary": {"m.heroes": ["@ghost:example.org", ME]}, "timeline": {"events": [
+                {"type": "m.room.message", "event_id": "$g1", "sender": "@ghost:example.org", "content": {"body": "boo"}}
+            ]}}}}}));
+        }
+        status(404, json!({}))
+    });
+    let m = mock(handler).await;
+    let (ctx, store, _rx) = context("acct-names");
+    secrets::set(&secrets::key("acct-names", Purpose::MatrixToken), "tok").unwrap();
+    let c = Arc::new(connector("acct-names", &m.base));
+    std::fs::create_dir_all(c.crypto_directory()).unwrap();
+    std::fs::write(c.crypto_directory().join(keys::DEVICE_ID_FILE), "DEV1").unwrap();
+    ctx.set_cursor(keys::OLM_RESET, "1");
+    let runner = c.clone();
+    let rctx = ctx.clone();
+    let task = tokio::spawn(async move { runner.run(rctx).await });
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        if let Ok(Some(conv)) = store.conversation_by_external("acct-names", "!g:example.org")
+            && conv.title == "Ghost Bridge User"
+        {
+            break;
+        }
+    }
+    task.abort();
+    let conv = store.conversation_by_external("acct-names", "!g:example.org").unwrap().unwrap();
+    assert_eq!(conv.title, "Ghost Bridge User");
+    assert_eq!(messages(&store, "acct-names", "!g:example.org")[0].sender_name, "Ghost Bridge User");
+    assert_eq!(ctx.cursor("since").as_deref(), Some("n1"));
+    let log = m.log.lock().clone();
+    let first_sync = log.iter().find(|r| r.path.contains("/sync")).unwrap();
+    assert!(first_sync.path.contains("filter="));
+    assert_eq!(first_sync.headers.get("authorization").map(String::as_str), Some("Bearer tok"));
+    assert!(log.iter().any(|r| r.path.contains("/keys/upload")), "crypto machine uploaded device keys");
+    assert!(c.encryption_running());
+    secrets::delete(&secrets::key("acct-names", Purpose::MatrixToken));
+}
+
+fn megolm_fixture(room: &str) -> (String, Value, Value) {
+    use matrix_sdk_crypto::vodozemac::megolm::{GroupSession, InboundGroupSession, SessionConfig};
+    use matrix_sdk_crypto::vodozemac::{Curve25519SecretKey, Ed25519SecretKey};
+    let mut outbound = GroupSession::new(SessionConfig::version_1());
+    let mut inbound = InboundGroupSession::new(&outbound.session_key(), SessionConfig::version_1());
+    let sender_key = matrix_sdk_crypto::vodozemac::Curve25519PublicKey::from(&Curve25519SecretKey::new()).to_base64();
+    let ed = Ed25519SecretKey::new().public_key().to_base64();
+    let export = json!({
+        "algorithm": "m.megolm.v1.aes-sha2",
+        "room_id": room,
+        "sender_key": sender_key,
+        "session_id": outbound.session_id(),
+        "session_key": inbound.export_at(0).unwrap().to_base64(),
+        "sender_claimed_keys": { "ed25519": ed },
+        "forwarding_curve25519_key_chain": []
+    });
+    let plaintext = json!({"type": "m.room.message", "room_id": room, "content": {"msgtype": "m.text", "body": "> quoted\n\nsecret hello", "m.relates_to": {"m.in_reply_to": {"event_id": "$q"}}}});
+    let ciphertext = outbound.encrypt(plaintext.to_string()).to_base64();
+    let event = json!({
+        "type": "m.room.encrypted",
+        "event_id": "$enc1",
+        "sender": "@ann:example.org",
+        "origin_server_ts": 9000,
+        "room_id": room,
+        "content": {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "sender_key": sender_key,
+            "ciphertext": ciphertext,
+            "session_id": outbound.session_id(),
+            "device_id": "ANNDEVICE"
+        }
+    });
+    (outbound.session_id(), export, event)
+}
+
+#[tokio::test]
+async fn room_key_import_unlocks_pending_messages() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path.contains("/keys/upload") {
+            return ok(json!({"one_time_key_counts": {"signed_curve25519": 50}}));
+        }
+        ok(json!({}))
+    }))
+    .await;
+    let (ctx, store, _rx) = context("acct-keys");
+    let room = "!locked:example.org";
+    let (_sid, export, event) = megolm_fixture(room);
+    secrets::set(&secrets::key("acct-keys", Purpose::MatrixToken), "tok").unwrap();
+    let c = Arc::new(connector("acct-keys", &m.base));
+    std::fs::create_dir_all(c.crypto_directory()).unwrap();
+    std::fs::write(c.crypto_directory().join(keys::DEVICE_ID_FILE), "KEYDEV").unwrap();
+    ctx.set_cursor(keys::OLM_RESET, "1");
+    let runner = c.clone();
+    let rctx = ctx.clone();
+    let task = tokio::spawn(async move { runner.run(rctx).await });
+    for _ in 0..200 {
+        if c.encryption_running() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    task.abort();
+    assert!(c.encryption_running());
+
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [event]}}}}})).await;
+    assert_eq!(messages(&store, "acct-keys", room)[0].body, ENCRYPTED_PLACEHOLDER);
+    assert_eq!(store.pending_decryption_count("acct-keys").unwrap(), 1);
+
+    let key: matrix_sdk_crypto::olm::ExportedRoomKey = serde_json::from_value(export).unwrap();
+    let file = matrix_sdk_crypto::encrypt_room_key_export(&[key], "pass phrase", 10).unwrap();
+    assert!(c.import_room_keys(file.clone(), "wrong".into()).await.is_err());
+    let r = c.import_room_keys(file, "pass phrase".into()).await.unwrap();
+    assert_eq!((r.imported, r.total), (1, 1));
+    assert_eq!(messages(&store, "acct-keys", room)[0].body, "secret hello");
+    assert_eq!(store.pending_decryption_count("acct-keys").unwrap(), 0);
+    assert!(c.import_room_keys("garbage".into(), "x".into()).await.is_err());
+    secrets::delete(&secrets::key("acct-keys", Purpose::MatrixToken));
+}
+
+#[test]
+fn backup_helpers_tolerate_malformed_input() {
+    home();
+    let seed = {
+        let k = matrix_sdk_crypto::store::types::BackupDecryptionKey::new();
+        k.to_base64()
+    };
+    assert!(crypto::backup_public_key(&seed).is_some());
+    assert!(crypto::backup_public_key("not a seed").is_none());
+    let (keys, total) = crypto::decrypt_backup(
+        &seed,
+        &json!({"rooms": {"!r:x": {"sessions": {"s1": {"session_data": {"ephemeral": "x", "mac": "y", "ciphertext": "z"}}, "s2": {}, "s3": 5}}, "!q:x": []}}),
+    )
+    .unwrap();
+    assert_eq!((keys.len(), total), (0, 3));
+    assert_eq!(crypto::decrypt_backup(&seed, &json!({"nope": 1})).unwrap().1, 0);
+    assert!(crypto::decrypt_backup("bad", &json!({})).is_err());
+    assert!(matrix::decrypt_secret(&json!({"encrypted": {}}), "n", "k", &[0u8; 32]).is_err());
+}
+
+#[tokio::test]
+async fn setup_login_discovery_and_probe() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path == "/_matrix/client/v3/login" {
+            let body = r.json();
+            if body["password"] == "right" && body["identifier"]["user"] == "@me:example.org" {
+                return ok(json!({"access_token": "T1", "device_id": "D1"}));
+            }
+            return status(403, json!({"errcode": "M_FORBIDDEN", "error": "Invalid password"}));
+        }
+        if r.path == "/_matrix/client/versions" {
+            return ok(json!({"versions": ["v1.11"]}));
+        }
+        if r.path == "/.well-known/matrix/client" {
+            return ok(json!({"m.homeserver": {"base_url": "https://matrix.example.org/"}}));
+        }
+        status(404, json!({}))
+    }))
+    .await;
+    let l = setup::login(&m.base, "@me:example.org", "right").await.unwrap();
+    assert_eq!(l, setup::Login { access_token: "T1".into(), device_id: Some("D1".into()) });
+    assert_eq!(setup::login(&m.base, "@me:example.org", "wrong").await.unwrap_err(), "Invalid password");
+    assert!(setup::login("not a url", "@me:x", "p").await.is_err());
+    let body = setup::login_body("@u:x", "p", None);
+    assert_eq!(body["initial_device_display_name"], "Omnibox");
+    assert_eq!(body["type"], "m.login.password");
+    assert!(body.get("device_id").is_none());
+    assert_eq!(setup::login_body("@u:x", "p", Some("D")).get("device_id"), Some(&json!("D")));
+    assert!(setup::probe_homeserver(&m.base).await);
+    assert!(!setup::probe_homeserver("ftp://x").await);
+    let host = m.base.trim_start_matches("http://");
+    assert_eq!(setup::discover_with(&format!("@me:{host}"), "http").await.as_deref(), Some("https://matrix.example.org"));
+    assert_eq!(setup::server_name("@a:beeper.com"), Some("beeper.com"));
+    assert_eq!(setup::server_name("nocolon"), None);
+}
+
+#[tokio::test]
+async fn media_fetch_strips_auth_on_redirect_and_decrypts() {
+    home();
+    home();
+    let key = [5u8; 32];
+    let iv = [0u8; 16];
+    let plaintext = b"\x89PNG fake image bytes".to_vec();
+    let encrypted = ssss::aes_ctr(&plaintext, &key, &iv).unwrap();
+    let enc_body = encrypted.clone();
+    let m = mock(Arc::new(move |r: &Req| {
+        if r.path.starts_with("/_matrix/client/v1/media/download/") {
+            return (307, vec![("Location".into(), "/signed/blob".into())], vec![]);
+        }
+        if r.path == "/signed/blob" {
+            return (200, vec![], enc_body.clone());
+        }
+        (404, vec![], vec![])
+    }))
+    .await;
+    let hs = Url::parse(&m.base).unwrap();
+    let att = birdsong_core::Attachment {
+        filename: "pic.png".into(),
+        mime_type: "image/png".into(),
+        size: 0,
+        url: transport::download_url("mxc://example.org/pic", &hs).map(|u| u.to_string()),
+        key: Some(ssss::encode_base64(&key)),
+        iv: Some(ssss::encode_base64(&iv)),
+    };
+    media::set_token(hs.host_str().unwrap(), "media-token");
+    let path = media::fetch(&att).await.unwrap();
+    assert!(path.starts_with(home().join("media")));
+    assert_eq!(std::fs::read(&path).unwrap(), plaintext);
+    assert_eq!(media::cached_path(&att), Some(path));
+    let log = m.log.lock().clone();
+    assert_eq!(log[0].headers.get("authorization").map(String::as_str), Some("Bearer media-token"));
+    assert!(!log[1].headers.contains_key("authorization"));
+
+    let missing = birdsong_core::Attachment { url: Some(format!("{}/nothing", m.base)), ..Default::default() };
+    assert!(media::fetch(&missing).await.is_err());
+    assert!(media::fetch(&birdsong_core::Attachment::default()).await.is_err());
+    let weird = birdsong_core::Attachment { url: Some("javascript:alert(1)".into()), ..Default::default() };
+    assert!(media::fetch(&weird).await.is_err());
+}
+
+fn beeper_handler(network: &'static str) -> Handler {
+    Arc::new(move |r: &Req| {
+        if r.path.starts_with("/v1/chats?") {
+            return ok(json!({"items": [
+                {"id": "!c1:beeper.local", "network": network, "title": "Friends", "type": "group", "lastActivity": "2026-01-01T00:00:00Z", "unreadCount": 1,
+                 "participants": {"items": [{"id": "@p:beeper", "fullName": "Pat", "imgURL": "/tmp/pat.png"}, 5]}},
+                {"id": 5},
+                {"title": "no id"}
+            ], "hasMore": false}));
+        }
+        if r.path.starts_with("/v1/chats/!c1:beeper.local/messages") && r.method == "GET" {
+            return ok(json!({"items": [
+                {"id": "b1", "senderID": "@p:beeper", "senderName": "Pat", "timestamp": "2026-01-01T00:00:00.123Z", "text": "hi <b>there</b> :smile:", "isUnread": true,
+                 "reactions": [{"reactionKey": "👍", "emoji": true}, {"reactionKey": "party", "emoji": false}, {"reactionKey": ""}]},
+                {"id": "b2", "senderID": "@me", "senderName": "Me", "timestamp": "2026-01-01T00:01:00Z", "text": "reply", "isSender": true, "linkedMessageID": "b1"},
+                {"id": "b3", "text": "", "attachments": [{"fileName": "a.jpg", "mimeType": "image/jpeg", "srcURL": "file:///tmp/a.jpg", "fileSize": 12.0}]},
+                {"id": "b4", "text": ""},
+                {"text": "missing id"},
+                {"id": "b5", "timestamp": 12, "text": 7}
+            ]}));
+        }
+        if r.path.starts_with("/v1/chats/!c1:beeper.local/messages") && r.method == "POST" {
+            return ok(json!({"chatID": "!c1:beeper.local", "pendingMessageID": "pm1"}));
+        }
+        if r.path == "/v1/chats/!c1:beeper.local" {
+            return ok(json!({"id": "!c1:beeper.local", "network": network, "title": "Friends"}));
+        }
+        if r.path.ends_with("/read") {
+            return ok(json!({}));
+        }
+        if r.path == "/v1/accounts" {
+            return ok(json!([{"accountID": "a1", "network": "whatsapp"}, {"network": "x"}]));
+        }
+        status(404, json!({}))
+    })
+}
+
+#[tokio::test]
+async fn beeper_backfill_maps_chats_messages_and_reactions() {
+    home();
+    let m = mock(beeper_handler("whatsapp")).await;
+    let (ctx, store, _rx) = context("beeper");
+    let acct = Account { id: "beeper".into(), kind: AccountKind::Matrix, label: "Beeper".into(), self_handle: "beeper".into(), color_hex: "#000".into() };
+    let client = beeper::BeeperClient::new(&m.base, "btok");
+    let c = beeper::BeeperConnector::with_options(acct, client.clone(), std::time::Duration::ZERO, 50);
+    c.run(ctx.clone()).await.unwrap();
+    let msgs = messages(&store, "beeper", "!c1:beeper.local");
+    let by_id: HashMap<&str, &birdsong_core::Message> = msgs.iter().map(|m| (m.external_id.as_str(), m)).collect();
+    assert_eq!(by_id.len(), 3);
+    assert_eq!(by_id["b1"].body, "hi there 😄");
+    assert!(!by_id["b1"].read);
+    assert_eq!(by_id["b1"].reactions, vec!["👍".to_string(), ":party:".to_string()]);
+    assert_eq!(by_id["b1"].sent_at, 1_767_225_600_123);
+    let (quote, rest) = birdsong_core::text::split_reply(&by_id["b2"].body);
+    assert!(quote.unwrap().starts_with("Pat: hi"));
+    assert_eq!(rest, "reply");
+    assert!(by_id["b2"].outbound);
+    assert_eq!(by_id["b3"].attachments[0].size, 12);
+    assert_eq!(by_id["b3"].sender_name, "Unknown");
+    let conv = store.conversation_by_external("beeper", "!c1:beeper.local").unwrap().unwrap();
+    assert_eq!(conv.title, "Whatsapp · Friends");
+    assert_eq!(crate::avatars::source("@p:beeper").unwrap().url, "file:///tmp/pat.png");
+
+    assert_eq!(beeper::BeeperClient::new(&m.base, "btok").accounts().await.unwrap().len(), 1);
+    let log = m.log.lock().clone();
+    assert!(log.iter().all(|r| r.headers.get("authorization").map(String::as_str) == Some("Bearer btok")));
+
+    c.send(&conv, "hello", None).await.unwrap();
+    let posted = m.log.lock().iter().filter(|r| r.method == "POST" && r.path.ends_with("/messages")).count();
+    assert_eq!(posted, 1);
+    c.mark_read(&conv).await.unwrap();
+    assert!(m.log.lock().iter().any(|r| r.path == "/v1/chats/!c1:beeper.local/read"));
+}
+
+#[tokio::test]
+async fn discord_sends_are_blocked() {
+    home();
+    let m = mock(beeper_handler("Discord")).await;
+    let client = beeper::BeeperClient::new(&m.base, "btok");
+    let err = client.send("!c1:beeper.local", "nope", None).await.unwrap_err();
+    assert!(format!("{err}").contains("discord"));
+    let item = birdsong_core::OutboxItem {
+        id: "o1".into(),
+        account_id: "beeper".into(),
+        conversation_id: "c".into(),
+        conversation_external_id: "!c1:beeper.local".into(),
+        conversation_title: "Discord · x".into(),
+        network: Some("whatsapp".into()),
+        body: "nope".into(),
+        status: birdsong_core::OutboxStatus::Approved,
+        created_by: "agent".into(),
+        created_at: 0,
+        approved_at: None,
+        sent_at: None,
+        error: None,
+        envelope: None,
+    };
+    assert!(dispatch::dispatch(&item, Some(&client)).await.is_err());
+    let discord_item = birdsong_core::OutboxItem { network: Some("DISCORD".into()), ..item.clone() };
+    assert!(dispatch::dispatch(&discord_item, Some(&client)).await.is_err());
+    assert!(dispatch::dispatch(&item, None).await.is_err());
+    assert!(m.log.lock().iter().all(|r| r.method != "POST"), "no message was posted");
+    assert_eq!(dispatch::blocked(Some(" Discord ")), Some("discord".into()));
+    assert_eq!(dispatch::blocked(Some("whatsapp")), None);
+    assert_eq!(dispatch::blocked(None), None);
+}
+
+#[test]
+fn beeper_helpers() {
+    home();
+    assert_eq!(beeper::capitalized("whatsapp"), "Whatsapp");
+    assert_eq!(beeper::capitalized("LinkedIn messages"), "Linkedin Messages");
+    assert_eq!(beeper::parse_time(Some("2026-01-01T00:00:00Z")), Some(1_767_225_600_000));
+    assert_eq!(beeper::parse_time(Some("yesterday")), None);
+    assert_eq!(beeper::encode_id("!a:b/c?d#e"), "!a:b%2Fc%3Fd%23e");
+    assert_eq!(beeper::avatar_url(Some("/x/y z.png")).as_deref(), Some("file:///x/y%20z.png"));
+    assert_eq!(beeper::avatar_url(Some("")), None);
+    assert!(beeper::BeeperChat::from_json(&json!({"id": ""})).is_none());
+    assert!(beeper::BeeperMessage::from_json(&json!([])).is_none());
+}
+
+#[test]
+fn factory_validates_configs() {
+    home();
+    let mut cfg: birdsong_core::AccountConfig = serde_json::from_value(json!({
+        "id": "matrix-me-example-org", "kind": "matrix", "label": "example.org", "address": ME, "homeserver": "https://matrix.example.org"
+    }))
+    .unwrap();
+    home();
+    let c = crate::connector(&cfg).unwrap();
+    assert!(crate::as_matrix(c.as_ref()).is_some());
+    assert_eq!(c.account().self_handle, ME);
+    for bad in [None, Some("not a url"), Some("mailto:x@y"), Some("ftp://x")] {
+        cfg.homeserver = bad.map(str::to_string);
+        assert!(crate::connector(&cfg).is_err());
+    }
+    cfg.kind = birdsong_core::ConfigKind::Imap;
+    assert!(crate::connector(&cfg).is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs BIRDSONG_STORE_COPY pointing at a copy of an existing crypto store"]
+async fn existing_crypto_store_opens() {
+    home();
+    let dir = PathBuf::from(std::env::var("BIRDSONG_STORE_COPY").unwrap());
+    let user = std::env::var("BIRDSONG_STORE_USER").unwrap();
+    let device = crypto::store_device_id(&dir).await.expect("store has an account");
+    println!("store device id: {device}");
+    let http = Arc::new(transport::Http::new(Url::parse("http://127.0.0.1:9").unwrap(), None));
+    let c = crypto::Crypto::open(&user, &device, &dir, http).await.unwrap();
+    assert_eq!(c.device_id(), device);
+    println!("room keys in store: {:?}", c.room_key_count().await);
+    println!("backup enabled: {}", c.backup_enabled().await);
+}

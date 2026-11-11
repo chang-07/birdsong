@@ -1,0 +1,101 @@
+mod format;
+mod model;
+mod palette;
+#[cfg(feature = "snapshot")]
+mod snapshot;
+mod sources;
+mod theme;
+mod workspace;
+
+use std::sync::Arc;
+
+use birdsong_core::{AccountConfig, ConfigKind, Configuration, Connector, Engine, Store, paths};
+use gpui_kit::*;
+
+use crate::model::Model;
+use crate::theme::Theme;
+use crate::workspace::Workspace;
+
+fn factory(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
+    match config.kind {
+        ConfigKind::Imap => birdsong_mail::connector(config),
+        ConfigKind::Imessage | ConfigKind::Demo => birdsong_local::connector(config),
+        ConfigKind::Matrix | ConfigKind::Beeper => birdsong_matrix::connector(config),
+    }
+}
+
+fn boot() -> anyhow::Result<(Arc<Engine>, tokio::sync::mpsc::UnboundedReceiver<birdsong_core::EngineEvent>, tokio::runtime::Runtime)> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("birdsong-sync").build()?;
+    std::fs::create_dir_all(paths::support_dir())?;
+    let store = Arc::new(Store::open(paths::database())?);
+    let config = Configuration::load(&paths::config())?;
+    let (engine, events) = Engine::new(store, rt.handle().clone(), Box::new(factory));
+    for account in &config.accounts {
+        if let Err(e) = engine.register(account) {
+            tracing::warn!("skipping {}: {e:#}", account.label);
+        }
+    }
+    engine.start_all();
+    Ok((engine, events, rt))
+}
+
+fn main() {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    let (engine, events, rt) = match boot() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Birdsong couldn't start: {e:#}");
+            std::process::exit(1);
+        }
+    };
+    let app_engine = engine.clone();
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        workspace::bind_keys(cx);
+        palette::bind_keys(cx);
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.set_menus(vec![Menu { name: "Birdsong".into(), items: vec![MenuItem::action("Quit Birdsong", Quit)], disabled: false }]);
+        let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Birdsong".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(14.), px(16.))),
+            }),
+            window_min_size: Some(size(px(860.), px(520.))),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, |window, cx| {
+            apply_theme(Theme::for_appearance(window.appearance()), window, cx);
+            window.observe_window_appearance(|window, cx| {
+                apply_theme(Theme::for_appearance(window.appearance()), window, cx);
+                window.refresh();
+            })
+            .detach();
+            let view = cx.new(|cx| Workspace::new(model.clone(), window, cx));
+            #[cfg(feature = "snapshot")]
+            if let Ok(dir) = std::env::var("BIRDSONG_SNAPSHOT_DIR") {
+                snapshot::run(dir.into(), window.window_handle(), view.clone(), model.clone(), cx);
+            }
+            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+        });
+        if let Err(e) = opened {
+            eprintln!("Birdsong couldn't open its window: {e:#}");
+            cx.quit();
+        }
+        cx.activate(true);
+    });
+    engine.stop_all();
+    drop(rt);
+}
+
+actions!(birdsong_app, [Quit]);
+
+pub fn apply_theme(theme: Theme, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::theme::{Theme as Kit, ThemeMode};
+    Kit::change(if theme.dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+    cx.set_global(theme);
+}

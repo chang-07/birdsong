@@ -1,0 +1,43 @@
+[package]
+name = "birdsong-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "birdsong"
+path = "src/main.rs"
+
+[dependencies]
+birdsong-core.workspace = true
+birdsong-mail = { path = "../mail" }
+birdsong-local = { path = "../local" }
+birdsong-matrix = { path = "../matrix" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+gpui-kit = "0.9.1"
+anyhow.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+snapshot = ["dep:gpui-pre", "dep:gpui-pre-macos", "dep:image"]
+
+[dependencies.image]
+version = "0.25"
+optional = true
+default-features = false
+features = ["png"]
+
+[dependencies.gpui-pre]
+version = "=0.3.12"
+optional = true
+features = ["test-support"]
+
+[dependencies.gpui-pre-macos]
+version = "=0.3.12"
+optional = true
+features = ["test-support"]

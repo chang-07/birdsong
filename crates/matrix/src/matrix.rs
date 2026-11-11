@@ -1,0 +1,1278 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use birdsong_core::secrets::{self, Purpose};
+use birdsong_core::{Account, Attachment, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope};
+use parking_lot::Mutex;
+use reqwest::Method;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::crypto::{self, Crypto, ImportResult, SyncSlice};
+use crate::naming::{self, ENCRYPTED_PLACEHOLDER, INITIAL_SYNC_FILTER, localpart, str_field};
+use crate::transport::{Http, MatrixError, escape, is_not_found, matrix_error};
+use crate::{avatars, cryptolog, media, ssss};
+
+pub mod keys {
+    pub const SINCE: &str = "since";
+    pub const OLM_RESET: &str = "olmreset1";
+    pub const SELF_SIGNED: &str = "selfsigned1";
+    pub const BACKUP_BODY_FIX: &str = "backupbodyfix1";
+    pub const BACKUP_VERSION: &str = "backup_version";
+    pub const BACKUP_CREDENTIALS_FILE: &str = "backup-credentials.json";
+    pub const DEVICE_ID_FILE: &str = "device-id";
+    pub const PREFS_DOMAIN: &str = "com.omnibox.app";
+
+    pub fn encrypted(room_id: &str) -> String {
+        format!("enc.{room_id}")
+    }
+
+    pub fn share_fix(room_id: &str) -> String {
+        format!("sharefix1.{room_id}")
+    }
+
+    pub fn device_default(account_id: &str) -> String {
+        format!("matrix.device.{account_id}")
+    }
+}
+
+pub fn crypto_dir(account_id: &str) -> PathBuf {
+    birdsong_core::paths::support_dir().join("crypto").join(account_id)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoomState {
+    pub name: Option<String>,
+    pub canonical_alias: Option<String>,
+    pub members: HashMap<String, String>,
+    pub member_avatars: HashMap<String, String>,
+    pub heroes: Vec<String>,
+    pub is_encrypted: bool,
+    pub last_event_id: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct Directory {
+    direct_rooms: HashSet<String>,
+    direct_partners: HashMap<String, String>,
+    resolved_profiles: HashMap<String, String>,
+    profiles_fetched: HashSet<String>,
+    unresolved: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Reaction {
+    event_id: Option<String>,
+    key: String,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    rooms: HashMap<String, RoomState>,
+    dir: Directory,
+    room_name_attempted: HashMap<String, Instant>,
+    backup_fetch_attempted: HashMap<String, Instant>,
+    reactions: HashMap<String, Vec<Reaction>>,
+    reaction_targets: HashMap<String, String>,
+}
+
+impl Directory {
+    fn title(&mut self, me: &str, room_id: &str, room: &RoomState) -> String {
+        if let Some(n) = room.name.as_deref().filter(|n| !n.is_empty()) {
+            return n.to_string();
+        }
+        if let Some(a) = room.canonical_alias.as_deref().filter(|a| !a.is_empty()) {
+            return a.to_string();
+        }
+        let mut others: Vec<String> = if room.heroes.is_empty() {
+            room.members.keys().filter(|m| *m != me).cloned().collect()
+        } else {
+            room.heroes.iter().filter(|m| *m != me).cloned().collect()
+        };
+        others.sort();
+        if others.is_empty()
+            && let Some(p) = self.direct_partners.get(room_id)
+        {
+            others = vec![p.clone()];
+        }
+        if others.is_empty() {
+            return if self.direct_rooms.contains(room_id) { "Empty conversation".into() } else { room_id.into() };
+        }
+        let mut names = HashMap::new();
+        for u in &others {
+            match room.members.get(u).or_else(|| self.resolved_profiles.get(u)) {
+                Some(n) => {
+                    names.insert(u.clone(), n.clone());
+                }
+                None if !self.profiles_fetched.contains(u) => {
+                    self.unresolved.insert(u.clone());
+                }
+                None => {}
+            }
+        }
+        naming::describe_members(&others, &names)
+    }
+}
+
+enum Effect {
+    Cursor(String, String),
+    Avatar(String, String),
+}
+
+fn absorb(event: &Value, room: &mut RoomState, room_id: &str, effects: &mut Vec<Effect>) {
+    let Some(kind) = str_field(event, "type") else { return };
+    let empty = json!({});
+    let content = event.get("content").filter(|c| c.is_object()).unwrap_or(&empty);
+    match kind {
+        "m.room.name" => {
+            room.name = str_field(content, "name").filter(|n| !n.is_empty()).map(str::to_string);
+        }
+        "m.room.canonical_alias" => room.canonical_alias = str_field(content, "alias").map(str::to_string),
+        "m.room.encryption" => {
+            room.is_encrypted = true;
+            effects.push(Effect::Cursor(keys::encrypted(room_id), "1".into()));
+        }
+        "m.room.avatar" => {
+            if let Some(u) = str_field(content, "url") {
+                effects.push(Effect::Avatar(room_id.to_string(), u.to_string()));
+            }
+        }
+        "m.room.member" => {
+            let Some(user) = str_field(event, "state_key") else { return };
+            if str_field(content, "membership") == Some("join") {
+                let name = str_field(content, "displayname").map_or_else(|| localpart(user).to_string(), str::to_string);
+                room.members.insert(user.to_string(), name);
+                if let Some(a) = str_field(content, "avatar_url") {
+                    room.member_avatars.insert(user.to_string(), a.to_string());
+                    effects.push(Effect::Avatar(user.to_string(), a.to_string()));
+                }
+            } else {
+                room.members.remove(user);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Sink<'a> {
+    ctx: &'a Context,
+    batch: Vec<IncomingMessage>,
+}
+
+impl<'a> Sink<'a> {
+    fn new(ctx: &'a Context) -> Self {
+        Self { ctx, batch: Vec::new() }
+    }
+
+    fn deliver(&mut self, m: IncomingMessage) {
+        self.batch.push(m);
+        if self.batch.len() >= 200 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.batch.is_empty() {
+            self.ctx.deliver_batch(&self.batch);
+            self.batch.clear();
+        }
+    }
+
+    fn amend(&mut self, id: &str, body: &str) {
+        self.flush();
+        self.ctx.amend(id, body);
+    }
+
+    fn redact(&mut self, id: &str) {
+        self.flush();
+        self.ctx.redact(id);
+    }
+
+    fn react(&mut self, id: &str, keys: &[String]) {
+        self.flush();
+        self.ctx.react(id, keys);
+    }
+
+    fn rename(&mut self, room: &str, title: &str) {
+        self.flush();
+        self.ctx.rename(room, title);
+    }
+}
+
+impl Drop for Sink<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupCredentials {
+    pub seed: String,
+    pub version: String,
+}
+
+pub struct MatrixConnector {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    account: Account,
+    account_id: String,
+    http: Arc<Http>,
+    crypto_dir: PathBuf,
+    state: Mutex<State>,
+    crypto: Mutex<Option<Arc<Crypto>>>,
+    ctx: Mutex<Option<Context>>,
+    device_id: Mutex<Option<String>>,
+    resyncs: AtomicU64,
+}
+
+impl MatrixConnector {
+    pub fn new(account: Account, homeserver: Url, account_id: &str) -> Self {
+        Self::with_crypto_dir(account, homeserver, account_id, crypto_dir(account_id))
+    }
+
+    pub fn with_crypto_dir(account: Account, homeserver: Url, account_id: &str, dir: PathBuf) -> Self {
+        let token = secrets::get_for(account_id, Purpose::MatrixToken);
+        Self {
+            inner: Arc::new(Inner {
+                account,
+                account_id: account_id.to_string(),
+                http: Arc::new(Http::new(homeserver, token)),
+                crypto_dir: dir,
+                state: Mutex::new(State::default()),
+                crypto: Mutex::new(None),
+                ctx: Mutex::new(None),
+                device_id: Mutex::new(None),
+                resyncs: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn homeserver(&self) -> &Url {
+        &self.inner.http.homeserver
+    }
+
+    pub fn crypto_directory(&self) -> &Path {
+        &self.inner.crypto_dir
+    }
+
+    pub fn encryption_running(&self) -> bool {
+        self.inner.crypto.lock().is_some()
+    }
+
+    pub async fn import_room_keys(&self, file_contents: String, passphrase: String) -> anyhow::Result<ImportResult> {
+        let crypto = self.inner.crypto().ok_or_else(|| MatrixError::new("encryption is not running for this account"))?;
+        let r = crypto.import_room_keys(file_contents, passphrase).await?;
+        cryptolog::write(&format!("imported {}/{} room keys", r.imported, r.total));
+        self.inner.unlock_or_resync().await;
+        Ok(r)
+    }
+
+    pub async fn restore_from_recovery(&self, input: &str) -> anyhow::Result<ImportResult> {
+        self.inner.restore_from_recovery(input).await
+    }
+
+    pub async fn retry_pending_decryption(&self) -> usize {
+        self.inner.retry_pending_decryption().await
+    }
+
+    pub async fn media_path(&self, attachment: &Attachment) -> anyhow::Result<PathBuf> {
+        let token = self.inner.http.token();
+        media::fetch_with(attachment, token.as_deref()).await
+    }
+
+    pub fn last_event_id(&self, room_id: &str) -> Option<String> {
+        self.inner.state.lock().rooms.get(room_id).and_then(|r| r.last_event_id.clone())
+    }
+
+    pub fn room(&self, room_id: &str) -> Option<RoomState> {
+        self.inner.state.lock().rooms.get(room_id).cloned()
+    }
+
+    pub async fn process_sync(&self, ctx: &Context, json: &Value) {
+        self.inner.set_ctx(ctx);
+        self.inner.absorb_account_data(json);
+        self.inner.process(ctx, json).await;
+    }
+}
+
+#[async_trait]
+impl birdsong_core::Connector for MatrixConnector {
+    fn account(&self) -> &Account {
+        &self.inner.account
+    }
+
+    async fn run(&self, ctx: Context) -> anyhow::Result<()> {
+        self.inner.set_ctx(&ctx);
+        let mut attempt: u32 = 0;
+        loop {
+            let Err(e) = self.inner.session(&ctx, &mut attempt).await else { continue };
+            if let Some(wait) = matrix_error(&e).and_then(|m| m.retry_after_ms) {
+                tokio::time::sleep(Duration::from_millis(wait.min(300_000))).await;
+                continue;
+            }
+            ctx.status(ConnectorState::Error, Some(describe(&e)));
+            attempt = attempt.saturating_add(1);
+            if matrix_error(&e).is_some_and(MatrixError::is_auth_failure) && self.inner.stored_password().is_some() {
+                secrets::delete(&secrets::key(&self.inner.account_id, Purpose::MatrixToken));
+                self.inner.http.set_token(None);
+            }
+            let delay = 2u64.pow(attempt.min(6)).min(60);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+    }
+
+    async fn send(&self, conversation: &Conversation, body: &str, _envelope: Option<&MailEnvelope>) -> anyhow::Result<()> {
+        self.inner.send(&conversation.external_id, body).await
+    }
+
+    async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
+        let room = &conversation.external_id;
+        let Some(event) = self.last_event_id(room) else { return Ok(()) };
+        let path = format!("/_matrix/client/v3/rooms/{}/receipt/m.read/{}", escape(room), escape(&event));
+        let _ = self.inner.http.request(Method::POST, &path, &[], Some(&json!({}))).await;
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn describe(e: &anyhow::Error) -> String {
+    matrix_error(e).map_or_else(|| format!("{e:#}"), |m| m.message.clone())
+}
+
+fn read_prefs_device(account_id: &str) -> Option<String> {
+    let path = dirs::home_dir()?.join("Library/Preferences").join(format!("{}.plist", keys::PREFS_DOMAIN));
+    let value = plist::Value::from_file(path).ok()?;
+    value
+        .as_dictionary()?
+        .get(&keys::device_default(account_id))?
+        .as_string()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn load_backup_credentials_file(dir: &Path) -> Option<BackupCredentials> {
+    let data = std::fs::read(dir.join(keys::BACKUP_CREDENTIALS_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&data).ok()?;
+    Some(BackupCredentials { seed: str_field(&v, "seed")?.to_string(), version: str_field(&v, "version")?.to_string() })
+}
+
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+impl Inner {
+    fn me(&self) -> &str {
+        &self.account.self_handle
+    }
+
+    fn set_ctx(&self, ctx: &Context) {
+        *self.ctx.lock() = Some(ctx.clone());
+    }
+
+    fn ctx(&self) -> Option<Context> {
+        self.ctx.lock().clone()
+    }
+
+    fn crypto(&self) -> Option<Arc<Crypto>> {
+        self.crypto.lock().clone()
+    }
+
+    fn cursor(&self, key: &str) -> Option<String> {
+        self.ctx().and_then(|c| c.cursor(key))
+    }
+
+    fn set_cursor(&self, key: &str, value: &str) {
+        if let Some(c) = self.ctx() {
+            c.set_cursor(key, value);
+        }
+    }
+
+    fn stored_password(&self) -> Option<String> {
+        secrets::get_for(&self.account_id, Purpose::Matrix)
+    }
+
+    fn register_avatar(&self, handle: &str, mxc: &str) {
+        if let Some(u) = crate::transport::thumbnail_url(mxc, &self.http.homeserver) {
+            avatars::register(handle, u.as_str(), self.http.token().as_deref());
+        }
+    }
+
+    fn apply(&self, effects: Vec<Effect>) {
+        for e in effects {
+            match e {
+                Effect::Cursor(k, v) => self.set_cursor(&k, &v),
+                Effect::Avatar(h, m) => self.register_avatar(&h, &m),
+            }
+        }
+    }
+
+    async fn session(&self, ctx: &Context, attempt: &mut u32) -> anyhow::Result<()> {
+        ctx.status(ConnectorState::Connecting, None);
+        self.ensure_device().await;
+        if self.http.token().is_none() || self.device_id.lock().is_none() {
+            self.login().await?;
+        }
+        self.start_crypto(ctx).await?;
+        if let (Some(token), Some(host)) = (self.http.token(), self.http.homeserver.host_str()) {
+            media::set_token(host, &token);
+        }
+        ctx.status(ConnectorState::Live, None);
+        loop {
+            self.sync_once(ctx).await?;
+            *attempt = 0;
+        }
+    }
+
+    async fn ensure_device(&self) {
+        if self.device_id.lock().is_some() {
+            return;
+        }
+        let file = self.crypto_dir.join(keys::DEVICE_ID_FILE);
+        let mut found = std::fs::read_to_string(&file).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if found.is_none() {
+            found = read_prefs_device(&self.account_id);
+        }
+        if found.is_none() {
+            found = crypto::store_device_id(&self.crypto_dir).await;
+        }
+        if found.is_none() && self.http.token().is_some() {
+            found = self
+                .http
+                .get("/_matrix/client/v3/account/whoami", &[])
+                .await
+                .ok()
+                .and_then(|m| m.get("device_id").and_then(Value::as_str).map(str::to_string));
+        }
+        if let Some(d) = found {
+            self.remember_device(&d);
+        }
+    }
+
+    fn remember_device(&self, device: &str) {
+        *self.device_id.lock() = Some(device.to_string());
+        let file = self.crypto_dir.join(keys::DEVICE_ID_FILE);
+        if std::fs::read_to_string(&file).ok().as_deref().map(str::trim) != Some(device) {
+            let _ = write_private(&file, device.as_bytes());
+        }
+    }
+
+    async fn login(&self) -> anyhow::Result<()> {
+        let password = self.stored_password().ok_or_else(|| {
+            MatrixError::new(format!("{} is not signed in — open Accounts and reconnect", self.account.label))
+        })?;
+        let device = self.device_id.lock().clone();
+        let body = crate::setup::login_body(self.me(), &password, device.as_deref());
+        let json = self.http.request(Method::POST, "/_matrix/client/v3/login", &[], Some(&body)).await?;
+        let token = json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| MatrixError::new("login response had no access token"))?;
+        self.http.set_token(Some(token.to_string()));
+        let _ = secrets::set(&secrets::key(&self.account_id, Purpose::MatrixToken), token);
+        if let Some(d) = json.get("device_id").and_then(Value::as_str) {
+            if device.as_deref().is_some_and(|old| old != d) {
+                cryptolog::write(&format!("login moved to a new device {d}"));
+                *self.crypto.lock() = None;
+            }
+            self.remember_device(d);
+        }
+        Ok(())
+    }
+
+    async fn start_crypto(&self, ctx: &Context) -> anyhow::Result<()> {
+        if self.crypto.lock().is_some() {
+            return Ok(());
+        }
+        let Some(device) = self.device_id.lock().clone() else {
+            cryptolog::write("NO DEVICE ID — encryption cannot start");
+            return Ok(());
+        };
+        if ctx.cursor(keys::OLM_RESET).is_none() {
+            let db = self.crypto_dir.join(crypto::STORE_FILE);
+            if db.is_file() {
+                let cleared = tokio::task::spawn_blocking(move || -> rusqlite::Result<usize> {
+                    let c = rusqlite::Connection::open(db)?;
+                    c.busy_timeout(Duration::from_secs(5))?;
+                    c.execute("DELETE FROM session", [])
+                })
+                .await;
+                if let Ok(Ok(n)) = cleared {
+                    cryptolog::write(&format!("cleared {n} stale Olm sessions for re-establishment"));
+                }
+            }
+            ctx.set_cursor(keys::OLM_RESET, "1");
+        }
+        let crypto = Arc::new(Crypto::open(self.me(), &device, &self.crypto_dir, self.http.clone()).await?);
+        *self.crypto.lock() = Some(crypto.clone());
+        if let Some(creds) = self.load_backup_credentials() {
+            let needs_signature = ctx.cursor(keys::SELF_SIGNED).is_none();
+            ctx.set_cursor(keys::SELF_SIGNED, "1");
+            let reset_first = ctx.cursor(keys::BACKUP_BODY_FIX).is_none();
+            ctx.set_cursor(keys::BACKUP_BODY_FIX, "1");
+            tokio::spawn(async move {
+                crypto.enable_backup_uploads(&creds.seed, &creds.version, reset_first).await;
+                if needs_signature {
+                    crypto.self_sign_device().await;
+                }
+                crypto.upload_pending_backup().await;
+            });
+        } else {
+            cryptolog::write("no backup credentials on hand — run recovery to enable uploads");
+        }
+        Ok(())
+    }
+
+    fn save_backup_credentials(&self, seed: &str, version: &str) {
+        self.set_cursor(keys::BACKUP_VERSION, version);
+        if let Ok(data) = serde_json::to_vec(&json!({ "seed": seed, "version": version })) {
+            let _ = write_private(&self.crypto_dir.join(keys::BACKUP_CREDENTIALS_FILE), &data);
+        }
+        let _ = secrets::set(&secrets::key(&self.account_id, Purpose::BackupKey), seed);
+    }
+
+    fn load_backup_credentials(&self) -> Option<BackupCredentials> {
+        if let Some(c) = load_backup_credentials_file(&self.crypto_dir) {
+            return Some(c);
+        }
+        let seed = secrets::get_for(&self.account_id, Purpose::BackupKey)?;
+        let version = self.cursor(keys::BACKUP_VERSION)?;
+        self.save_backup_credentials(&seed, &version);
+        Some(BackupCredentials { seed, version })
+    }
+
+    async fn sync_once(&self, ctx: &Context) -> anyhow::Result<()> {
+        let generation = self.resyncs.load(Ordering::SeqCst);
+        let since = ctx.cursor(keys::SINCE).filter(|s| !s.is_empty());
+        let query: Vec<(&str, &str)> = match &since {
+            Some(s) => vec![("timeout", "30000"), ("since", s.as_str())],
+            None => vec![("timeout", "30000"), ("filter", INITIAL_SYNC_FILTER)],
+        };
+        let json = Value::Object(self.http.get("/_matrix/client/v3/sync", &query).await?);
+        self.absorb_account_data(&json);
+        if let Some(crypto) = self.crypto() {
+            let slice = SyncSlice::from_sync(&json);
+            let to_device = slice.to_device_events.len();
+            crypto.receive(slice).await;
+            if to_device > 0 {
+                self.retry_pending_decryption().await;
+            }
+        }
+        self.process(ctx, &json).await;
+        if let Some(next) = str_field(&json, "next_batch")
+            && self.resyncs.load(Ordering::SeqCst) == generation
+        {
+            ctx.set_cursor(keys::SINCE, next);
+        }
+        self.resolve_sender_names(ctx).await;
+        self.resolve_room_names(ctx).await;
+        Ok(())
+    }
+
+    fn absorb_account_data(&self, json: &Value) {
+        let Some(events) = json.get("account_data").and_then(|a| a.get("events")).and_then(Value::as_array) else {
+            return;
+        };
+        let mut st = self.state.lock();
+        for event in events {
+            if str_field(event, "type") != Some("m.direct") {
+                continue;
+            }
+            let Some(content) = event.get("content").and_then(Value::as_object) else { continue };
+            st.dir.direct_rooms.clear();
+            st.dir.direct_partners.clear();
+            for (user, rooms) in content {
+                for room in rooms.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    st.dir.direct_rooms.insert(room.to_string());
+                    st.dir.direct_partners.insert(room.to_string(), user.clone());
+                }
+            }
+        }
+    }
+
+    async fn process(&self, ctx: &Context, json: &Value) {
+        let Some(rooms) = json.get("rooms") else { return };
+        let mut sink = Sink::new(ctx);
+        if let Some(join) = rooms.get("join").and_then(Value::as_object) {
+            for (room_id, room) in join {
+                if room.is_object() {
+                    self.process_joined(&mut sink, room_id, room).await;
+                }
+            }
+        }
+        sink.flush();
+        if let Some(leave) = rooms.get("leave").and_then(Value::as_object) {
+            let mut st = self.state.lock();
+            for room_id in leave.keys() {
+                st.rooms.remove(room_id);
+            }
+        }
+    }
+
+    async fn process_joined(&self, sink: &mut Sink<'_>, room_id: &str, room: &Value) {
+        let timeline = naming::arr(room.get("timeline").unwrap_or(&Value::Null), "events");
+        let state_events = naming::arr(room.get("state").unwrap_or(&Value::Null), "events");
+        let mut effects = Vec::new();
+        let rename = {
+            let mut st = self.state.lock();
+            let mut rs = st.rooms.remove(room_id).unwrap_or_default();
+            if let Some(h) = room.get("summary").and_then(|s| s.get("m.heroes")).and_then(Value::as_array) {
+                rs.heroes = h.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            }
+            for e in state_events.iter().chain(timeline) {
+                absorb(e, &mut rs, room_id, &mut effects);
+            }
+            let previous = rs.title.clone();
+            let title = st.dir.title(self.me(), room_id, &rs);
+            rs.title = Some(title.clone());
+            st.rooms.insert(room_id.to_string(), rs);
+            previous.filter(|p| *p != title).map(|_| title)
+        };
+        self.apply(effects);
+        if let Some(t) = rename {
+            sink.rename(room_id, &t);
+        }
+        for event in timeline {
+            self.handle(sink, event, room_id).await;
+        }
+    }
+
+    async fn handle(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {
+        match str_field(event, "type") {
+            Some("m.room.redaction") => {
+                let target = str_field(event, "redacts")
+                    .or_else(|| event.get("content").and_then(|c| str_field(c, "redacts")))
+                    .map(str::to_string);
+                if let Some(t) = target {
+                    self.redact_reaction(sink, &t);
+                    sink.redact(&t);
+                }
+            }
+            Some("m.room.encrypted") => self.handle_encrypted(sink, event, room_id).await,
+            Some("m.room.message") => self.handle_message(sink, event, room_id),
+            Some("m.reaction") => self.handle_reaction(sink, event, room_id),
+            _ => {}
+        }
+    }
+
+    fn placeholder(&self, event: &Value, room_id: &str) -> Option<IncomingMessage> {
+        let event_id = str_field(event, "event_id")?;
+        let sender = str_field(event, "sender")?;
+        let st = self.state.lock();
+        let rs = st.rooms.get(room_id);
+        let mut participants: Vec<String> = rs.map(|r| r.members.keys().cloned().collect()).unwrap_or_default();
+        participants.sort();
+        Some(IncomingMessage {
+            external_id: event_id.to_string(),
+            thread_key: room_id.to_string(),
+            thread_title: rs.and_then(|r| r.title.clone()).unwrap_or_else(|| room_id.to_string()),
+            participants,
+            sender_name: rs.and_then(|r| r.members.get(sender).cloned()).unwrap_or_else(|| localpart(sender).to_string()),
+            sender_handle: sender.to_string(),
+            sent_at: naming::timestamp(event),
+            subject: None,
+            body: ENCRYPTED_PLACEHOLDER.to_string(),
+            outbound: sender == self.me(),
+            read: false,
+            attachments: Vec::new(),
+            html: None,
+        })
+    }
+
+    async fn handle_encrypted(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {
+        let Some(crypto) = self.crypto() else {
+            if let Some(p) = self.placeholder(event, room_id) {
+                sink.deliver(p);
+            }
+            return;
+        };
+        let mut clear = crypto.decrypt(event, room_id).await;
+        if clear.is_none() && self.fetch_session_from_backup(event, room_id).await == Some(true) {
+            clear = crypto.decrypt(event, room_id).await;
+        }
+        let Some(mut decrypted) = clear else {
+            if let Some(p) = self.placeholder(event, room_id) {
+                sink.deliver(p);
+                if let (Some(ctx), Some(id)) = (self.ctx(), str_field(event, "event_id")) {
+                    let _ = ctx.store.remember_undecrypted(&self.account_id, id, room_id, &event.to_string());
+                }
+            }
+            return;
+        };
+        if let Some(obj) = decrypted.as_object_mut() {
+            for k in ["event_id", "sender", "origin_server_ts", "unsigned"] {
+                if let Some(v) = event.get(k) {
+                    obj.insert(k.to_string(), v.clone());
+                }
+            }
+        }
+        match str_field(&decrypted, "type") {
+            Some("m.room.message") => self.handle_message(sink, &decrypted, room_id),
+            Some("m.reaction") => self.handle_reaction(sink, &decrypted, room_id),
+            _ => {}
+        }
+    }
+
+    fn handle_message(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {
+        let Some(content) = event.get("content").filter(|c| c.is_object()) else { return };
+        if let Some(rel) = content.get("m.relates_to")
+            && str_field(rel, "rel_type") == Some("m.replace")
+            && let Some(target) = str_field(rel, "event_id")
+        {
+            let replacement = content.get("m.new_content");
+            if let Some(body) = replacement.and_then(|r| str_field(r, "body")) {
+                let rendered = {
+                    let st = self.state.lock();
+                    naming::render(
+                        replacement.and_then(|r| str_field(r, "msgtype")),
+                        body,
+                        str_field(event, "sender"),
+                        st.rooms.get(room_id).map(|r| &r.members),
+                    )
+                };
+                sink.amend(target, &rendered);
+            }
+            return;
+        }
+        if let Some(m) = self.convert(event, room_id) {
+            sink.deliver(m);
+        }
+    }
+
+    fn convert(&self, event: &Value, room_id: &str) -> Option<IncomingMessage> {
+        let event_id = str_field(event, "event_id")?;
+        let sender = str_field(event, "sender")?;
+        let content = event.get("content").filter(|c| c.is_object())?;
+        if event.get("unsigned").and_then(|u| u.get("redacted_because")).is_some() {
+            return None;
+        }
+        let raw_body = str_field(content, "body").filter(|b| !b.is_empty())?;
+        let msgtype = str_field(content, "msgtype");
+        let body = if content.get("m.relates_to").and_then(|r| r.get("m.in_reply_to")).is_some() {
+            naming::strip_reply_fallback(raw_body)
+        } else {
+            raw_body.to_string()
+        };
+        let attachments = attachments(content, msgtype, raw_body, &self.http.homeserver);
+        let me = self.me().to_string();
+        let mut st = self.state.lock();
+        let st = &mut *st;
+        let rs = st.rooms.entry(room_id.to_string()).or_default();
+        let known = rs.members.get(sender).cloned().or_else(|| st.dir.resolved_profiles.get(sender).cloned());
+        if known.is_none() && !st.dir.profiles_fetched.contains(sender) {
+            st.dir.unresolved.insert(sender.to_string());
+        }
+        let title = match rs.title.clone() {
+            Some(t) => t,
+            None => st.dir.title(&me, room_id, rs),
+        };
+        let mut participants: Vec<String> = rs.members.keys().cloned().collect();
+        participants.sort();
+        let rendered = naming::render(msgtype, &body, Some(sender), Some(&rs.members));
+        rs.last_event_id = Some(event_id.to_string());
+        Some(IncomingMessage {
+            external_id: event_id.to_string(),
+            thread_key: room_id.to_string(),
+            thread_title: title,
+            participants,
+            sender_name: known.unwrap_or_else(|| localpart(sender).to_string()),
+            sender_handle: sender.to_string(),
+            sent_at: naming::timestamp(event),
+            subject: None,
+            body: rendered,
+            outbound: sender == me,
+            read: false,
+            attachments,
+            html: None,
+        })
+    }
+
+    fn stored_reactions(&self, room_id: &str, target: &str) -> Vec<Reaction> {
+        let Some(ctx) = self.ctx() else { return Vec::new() };
+        let Ok(Some(conv)) = ctx.store.conversation_by_external(&self.account_id, room_id) else { return Vec::new() };
+        let Ok(Some((_, messages))) = ctx.store.conversation(&conv.id) else { return Vec::new() };
+        messages
+            .into_iter()
+            .find(|m| m.external_id == target)
+            .map(|m| m.reactions.into_iter().map(|key| Reaction { event_id: None, key }).collect())
+            .unwrap_or_default()
+    }
+
+    fn handle_reaction(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {
+        if event.get("unsigned").and_then(|u| u.get("redacted_because")).is_some() {
+            return;
+        }
+        let Some(rel) = event.get("content").and_then(|c| c.get("m.relates_to")) else { return };
+        if str_field(rel, "rel_type") != Some("m.annotation") {
+            return;
+        }
+        let (Some(target), Some(key)) = (str_field(rel, "event_id"), str_field(rel, "key")) else { return };
+        if key.is_empty() || key.len() > 256 {
+            return;
+        }
+        let reaction_id = str_field(event, "event_id").map(str::to_string);
+        sink.flush();
+        let seeded = !self.state.lock().reactions.contains_key(target);
+        let seed = if seeded { self.stored_reactions(room_id, target) } else { Vec::new() };
+        let keys = {
+            let mut st = self.state.lock();
+            let list = st.reactions.entry(target.to_string()).or_insert(seed);
+            if reaction_id.as_ref().is_some_and(|r| list.iter().any(|x| x.event_id.as_ref() == Some(r))) {
+                return;
+            }
+            if let Some(pos) = list.iter().position(|x| x.event_id.is_none() && x.key == key) {
+                list.remove(pos);
+            }
+            list.push(Reaction { event_id: reaction_id.clone(), key: key.to_string() });
+            let keys = reaction_keys(list);
+            if let Some(r) = reaction_id {
+                st.reaction_targets.insert(r, target.to_string());
+            }
+            keys
+        };
+        sink.react(target, &keys);
+    }
+
+    fn redact_reaction(&self, sink: &mut Sink<'_>, reaction_id: &str) {
+        let update = {
+            let mut st = self.state.lock();
+            let Some(target) = st.reaction_targets.remove(reaction_id) else { return };
+            let Some(list) = st.reactions.get_mut(&target) else { return };
+            list.retain(|r| r.event_id.as_deref() != Some(reaction_id));
+            (target, reaction_keys(list))
+        };
+        sink.react(&update.0, &update.1);
+    }
+
+    async fn fetch_joined_members(&self, room_id: &str) -> Vec<String> {
+        let path = format!("/_matrix/client/v3/rooms/{}/joined_members", escape(room_id));
+        let Ok(resp) = self.http.get(&path, &[]).await else { return Vec::new() };
+        let Some(joined) = resp.get("joined").and_then(Value::as_object) else { return Vec::new() };
+        let mut avatars_seen = Vec::new();
+        let members = {
+            let mut st = self.state.lock();
+            let rs = st.rooms.entry(room_id.to_string()).or_default();
+            for (user, profile) in joined {
+                let name = str_field(profile, "display_name").map_or_else(|| localpart(user).to_string(), str::to_string);
+                rs.members.insert(user.clone(), name);
+                if let Some(a) = str_field(profile, "avatar_url") {
+                    avatars_seen.push((user.clone(), a.to_string()));
+                }
+            }
+            let mut m: Vec<String> = rs.members.keys().cloned().collect();
+            m.sort();
+            m
+        };
+        for (u, a) in avatars_seen {
+            self.register_avatar(&u, &a);
+        }
+        members
+    }
+
+    async fn resolve_sender_names(&self, ctx: &Context) {
+        let batch: Vec<String> = self.state.lock().dir.unresolved.iter().take(30).cloned().collect();
+        if batch.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for user in batch {
+            self.state.lock().dir.unresolved.remove(&user);
+            let path = format!("/_matrix/client/v3/profile/{}", escape(&user));
+            let profile = match self.http.get(&path, &[]).await {
+                Ok(p) => p,
+                Err(e) if is_not_found(&e) => {
+                    self.state.lock().dir.profiles_fetched.insert(user);
+                    continue;
+                }
+                Err(_) => {
+                    self.state.lock().dir.unresolved.insert(user);
+                    continue;
+                }
+            };
+            self.state.lock().dir.profiles_fetched.insert(user.clone());
+            if let Some(a) = profile.get("avatar_url").and_then(Value::as_str) {
+                self.register_avatar(&user, a);
+            }
+            let Some(name) = profile.get("displayname").and_then(Value::as_str).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let _ = ctx.store.update_sender_name(&self.account_id, &user, name);
+            changed = true;
+            let renames = {
+                let mut st = self.state.lock();
+                let st = &mut *st;
+                st.dir.resolved_profiles.insert(user.clone(), name.to_string());
+                let mut renames = Vec::new();
+                for (room_id, rs) in st.rooms.iter_mut() {
+                    let involved = rs.members.contains_key(&user)
+                        || rs.heroes.contains(&user)
+                        || st.dir.direct_partners.get(room_id) == Some(&user);
+                    if !involved {
+                        continue;
+                    }
+                    rs.members.insert(user.clone(), name.to_string());
+                    let previous = rs.title.clone();
+                    let title = st.dir.title(&self.account.self_handle, room_id, rs);
+                    rs.title = Some(title.clone());
+                    if previous.as_deref() != Some(title.as_str()) {
+                        renames.push((room_id.clone(), title));
+                    }
+                }
+                renames
+            };
+            for (room, title) in renames {
+                ctx.rename(&room, &title);
+            }
+        }
+        if changed {
+            ctx.poke();
+        }
+    }
+
+    async fn resolve_room_names(&self, ctx: &Context) {
+        let Ok(rooms) = ctx.store.conversations_needing_title(&self.account_id, 500) else { return };
+        let mut attempted = 0;
+        for (room_id, current) in rooms {
+            if attempted >= 12 {
+                break;
+            }
+            {
+                let mut st = self.state.lock();
+                if st.room_name_attempted.get(&room_id).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
+                    continue;
+                }
+                st.room_name_attempted.insert(room_id.clone(), Instant::now());
+            }
+            attempted += 1;
+            let path = format!("/_matrix/client/v3/rooms/{}/state/m.room.name", escape(&room_id));
+            if let Ok(state) = self.http.get(&path, &[]).await
+                && let Some(name) = state.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())
+            {
+                if name != current {
+                    self.state.lock().rooms.entry(room_id.clone()).or_default().name = Some(name.to_string());
+                    ctx.rename(&room_id, name);
+                }
+                continue;
+            }
+            let unresolved = current.is_empty() || current == room_id || current.starts_with('!');
+            if !unresolved {
+                continue;
+            }
+            self.fetch_joined_members(&room_id).await;
+            let title = {
+                let mut st = self.state.lock();
+                let st = &mut *st;
+                let rs = st.rooms.get(&room_id).cloned().unwrap_or_default();
+                st.dir.title(&self.account.self_handle, &room_id, &rs)
+            };
+            if title != room_id && !title.is_empty() {
+                ctx.rename(&room_id, &title);
+            }
+        }
+    }
+
+    async fn is_room_encrypted(&self, room_id: &str) -> bool {
+        if self.state.lock().rooms.get(room_id).is_some_and(|r| r.is_encrypted) {
+            return true;
+        }
+        if let Some(v) = self.cursor(&keys::encrypted(room_id)) {
+            return v == "1";
+        }
+        let path = format!("/_matrix/client/v3/rooms/{}/state/m.room.encryption", escape(room_id));
+        let encrypted = match self.http.get(&path, &[]).await {
+            Ok(_) => true,
+            Err(e) if is_not_found(&e) => false,
+            Err(_) => return true,
+        };
+        self.set_cursor(&keys::encrypted(room_id), if encrypted { "1" } else { "0" });
+        if encrypted {
+            self.state.lock().rooms.entry(room_id.to_string()).or_default().is_encrypted = true;
+        }
+        encrypted
+    }
+
+    async fn send(&self, room_id: &str, body: &str) -> anyhow::Result<()> {
+        let txn = format!("omnibox-{}", uuid::Uuid::new_v4().to_string().to_uppercase());
+        let content = json!({ "msgtype": "m.text", "body": body });
+        if self.is_room_encrypted(room_id).await {
+            let crypto = self
+                .crypto()
+                .ok_or_else(|| MatrixError::new("this room is encrypted and encryption is not running yet"))?;
+            let mut members: Vec<String> = self
+                .state
+                .lock()
+                .rooms
+                .get(room_id)
+                .map(|r| r.members.keys().cloned().collect())
+                .unwrap_or_default();
+            members.sort();
+            if members.is_empty() {
+                members = self.fetch_joined_members(room_id).await;
+            }
+            if members.is_empty() {
+                return Err(MatrixError::new("could not load this room's members to encrypt for").into());
+            }
+            if self.cursor(&keys::share_fix(room_id)).is_none() {
+                crypto.discard_outbound_session(room_id).await;
+                self.set_cursor(&keys::share_fix(room_id), "1");
+            }
+            let encrypted = crypto.encrypt(room_id, "m.room.message", &content, &members).await?;
+            if !encrypted.is_object() {
+                return Err(MatrixError::new("could not encrypt the message").into());
+            }
+            let path = format!("/_matrix/client/v3/rooms/{}/send/m.room.encrypted/{txn}", escape(room_id));
+            self.http.request(Method::PUT, &path, &[], Some(&encrypted)).await?;
+            return Ok(());
+        }
+        let path = format!("/_matrix/client/v3/rooms/{}/send/m.room.message/{txn}", escape(room_id));
+        self.http.request(Method::PUT, &path, &[], Some(&content)).await?;
+        Ok(())
+    }
+
+    async fn fetch_session_from_backup(&self, event: &Value, room_id: &str) -> Option<bool> {
+        let crypto = self.crypto()?;
+        let session = event.get("content").and_then(|c| str_field(c, "session_id"))?.to_string();
+        let creds = self.load_backup_credentials()?;
+        {
+            let mut st = self.state.lock();
+            if st.backup_fetch_attempted.get(&session).is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+                return None;
+            }
+            st.backup_fetch_attempted.insert(session.clone(), Instant::now());
+        }
+        let path = format!("/_matrix/client/v3/room_keys/keys/{}/{}", escape(room_id), escape(&session));
+        let data = match self.http.get(&path, &[("version", creds.version.as_str())]).await {
+            Ok(r) => r.get("session_data").filter(|d| d.is_object()).cloned(),
+            Err(_) => None,
+        };
+        let Some(data) = data else {
+            cryptolog::write(&format!("session {session} not in backup yet"));
+            return Some(false);
+        };
+        Some(crypto.import_backup_session(room_id, &session, &data, &creds.seed).await)
+    }
+
+    async fn account_data(&self, kind: &str) -> anyhow::Result<Option<Value>> {
+        let path = format!("/_matrix/client/v3/user/{}/account_data/{}", escape(self.me()), escape(kind));
+        match self.http.get(&path, &[]).await {
+            Ok(m) => Ok(Some(Value::Object(m))),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn optional_secret(&self, name: &str, key_id: &str, storage_key: &[u8]) -> Option<String> {
+        let json = self.account_data(name).await.ok().flatten()?;
+        decrypt_secret(&json, name, key_id, storage_key).ok()
+    }
+
+    async fn restore_from_recovery(&self, input: &str) -> anyhow::Result<ImportResult> {
+        let crypto = self.crypto().ok_or_else(|| MatrixError::new("encryption is not running for this account"))?;
+        let key_id = self
+            .account_data("m.secret_storage.default_key")
+            .await?
+            .and_then(|v| str_field(&v, "key").map(str::to_string))
+            .ok_or_else(|| MatrixError::new("this account has no secret storage — there is no backup to restore from"))?;
+        let key_info = self
+            .account_data(&format!("m.secret_storage.key.{key_id}"))
+            .await?
+            .ok_or_else(|| MatrixError::new("the secret storage key description is missing"))?;
+        cryptolog::write(&format!("secret storage key id {key_id}"));
+
+        let storage_key = match ssss::decode_recovery_key(input) {
+            Ok(k) => k,
+            Err(e) => {
+                let pass = key_info.get("passphrase");
+                let Some(salt) = pass.and_then(|p| str_field(p, "salt")).map(str::to_string) else { return Err(e.into()) };
+                let iterations = pass
+                    .and_then(|p| p.get("iterations"))
+                    .and_then(Value::as_u64)
+                    .map_or(500_000, |i| u32::try_from(i).unwrap_or(u32::MAX));
+                let input = input.to_string();
+                let k = tokio::task::spawn_blocking(move || ssss::key_from_passphrase(&input, &salt, iterations)).await?;
+                cryptolog::write("derived storage key from passphrase");
+                k
+            }
+        };
+        if let (Some(iv), Some(mac)) = (str_field(&key_info, "iv"), str_field(&key_info, "mac")) {
+            if !ssss::verify_key(&storage_key, iv, mac) {
+                return Err(MatrixError::new("that recovery key does not match this account's secret storage").into());
+            }
+            cryptolog::write("recovery key verified against key-check");
+        }
+        let backup_secret = self
+            .account_data("m.megolm_backup.v1")
+            .await?
+            .ok_or_else(|| MatrixError::new("this account has no megolm key backup secret"))?;
+        let seed = decrypt_secret(&backup_secret, "m.megolm_backup.v1", &key_id, &storage_key)?;
+
+        let (master, self_signing, user_signing) = tokio::join!(
+            self.optional_secret("m.cross_signing.master", &key_id, &storage_key),
+            self.optional_secret("m.cross_signing.self_signing", &key_id, &storage_key),
+            self.optional_secret("m.cross_signing.user_signing", &key_id, &storage_key),
+        );
+        crypto.import_cross_signing(master, self_signing, user_signing).await;
+
+        let version = self.http.get("/_matrix/client/v3/room_keys/version", &[]).await?;
+        let version_id = version
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| MatrixError::new("the server reports no key backup"))?;
+        if let Some(server_key) = version.get("auth_data").and_then(|a| str_field(a, "public_key"))
+            && let Some(ours) = crypto::backup_public_key(&seed)
+            && server_key != ours
+        {
+            return Err(MatrixError::new(
+                "the recovered backup key does not match the server's backup — the backup may have been reset since this recovery code was issued",
+            )
+            .into());
+        }
+        cryptolog::write(&format!("restoring backup version {version_id}"));
+        self.save_backup_credentials(&seed, &version_id);
+
+        let backup = self.http.get("/_matrix/client/v3/room_keys/keys", &[("version", version_id.as_str())]).await?;
+        let result = crypto.restore_from_backup(seed.clone(), Value::Object(backup)).await?;
+
+        crypto.enable_backup_uploads(&seed, &version_id, true).await;
+        self.set_cursor(keys::BACKUP_BODY_FIX, "1");
+        if self.cursor(keys::SELF_SIGNED).is_none() {
+            self.set_cursor(keys::SELF_SIGNED, "1");
+            crypto.self_sign_device().await;
+        }
+        crypto.upload_pending_backup().await;
+        self.unlock_or_resync().await;
+        Ok(result)
+    }
+
+    async fn unlock_or_resync(&self) {
+        let unlocked = self.retry_pending_decryption().await;
+        cryptolog::write(&format!("unlocked {unlocked} previously locked messages"));
+        if unlocked == 0
+            && let Some(ctx) = self.ctx()
+        {
+            cryptolog::write("no retryable events; re-syncing this account from scratch");
+            self.resyncs.fetch_add(1, Ordering::SeqCst);
+            let _ = ctx.store.delete_messages(&self.account_id);
+            ctx.set_cursor(keys::SINCE, "");
+            self.state.lock().rooms.clear();
+            ctx.poke();
+        }
+    }
+
+    async fn retry_pending_decryption(&self) -> usize {
+        let (Some(crypto), Some(ctx)) = (self.crypto(), self.ctx()) else { return 0 };
+        let Ok(pending) = ctx.store.pending_decryption(&self.account_id, 2_000) else { return 0 };
+        if pending.is_empty() {
+            return 0;
+        }
+        cryptolog::write(&format!("retrying {} locked messages", pending.len()));
+        let mut unlocked = 0;
+        for (external_id, room_id, event_json) in &pending {
+            let Ok(event) = serde_json::from_str::<Value>(event_json) else {
+                let _ = ctx.store.clear_pending_decryption(&self.account_id, external_id);
+                continue;
+            };
+            let mut attempt = crypto.decrypt(&event, room_id).await;
+            if attempt.is_none() && self.fetch_session_from_backup(&event, room_id).await == Some(true) {
+                attempt = crypto.decrypt(&event, room_id).await;
+            }
+            let Some(clear) = attempt else { continue };
+            if str_field(&clear, "type") != Some("m.room.message") {
+                continue;
+            }
+            let Some(content) = clear.get("content") else { continue };
+            let Some(raw) = str_field(content, "body") else { continue };
+            let body = if content.get("m.relates_to").and_then(|r| r.get("m.in_reply_to")).is_some() {
+                naming::strip_reply_fallback(raw)
+            } else {
+                raw.to_string()
+            };
+            let rendered = {
+                let st = self.state.lock();
+                naming::render(str_field(content, "msgtype"), &body, str_field(&event, "sender"), st.rooms.get(room_id).map(|r| &r.members))
+            };
+            ctx.amend(external_id, &rendered);
+            let _ = ctx.store.clear_pending_decryption(&self.account_id, external_id);
+            unlocked += 1;
+        }
+        cryptolog::write(&format!("unlocked {unlocked} of {}", pending.len()));
+        unlocked
+    }
+}
+
+fn reaction_keys(list: &[Reaction]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    list.iter().filter(|r| seen.insert(r.key.clone())).map(|r| r.key.clone()).collect()
+}
+
+pub fn decrypt_secret(json: &Value, name: &str, key_id: &str, storage_key: &[u8]) -> anyhow::Result<String> {
+    let secret = json
+        .get("encrypted")
+        .and_then(|e| e.get(key_id))
+        .and_then(ssss::EncryptedSecret::from_json)
+        .ok_or_else(|| MatrixError::new(format!("the secret {name} is not encrypted with key {key_id}")))?;
+    let plain = ssss::decrypt_secret(&secret, name, storage_key)?;
+    Ok(String::from_utf8_lossy(&plain).trim().to_string())
+}
+
+pub fn attachments(content: &Value, msgtype: Option<&str>, body: &str, homeserver: &Url) -> Vec<Attachment> {
+    let Some(mt) = msgtype else { return Vec::new() };
+    if matches!(mt, "m.text" | "m.notice" | "m.emote") {
+        return Vec::new();
+    }
+    let info = content.get("info");
+    let mime = info.and_then(|i| str_field(i, "mimetype")).unwrap_or("application/octet-stream").to_string();
+    let size = info
+        .and_then(|i| i.get("size"))
+        .and_then(|s| s.as_i64().or_else(|| s.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
+        .unwrap_or(0);
+    let file = content.get("file");
+    let encrypted = file.and_then(|f| {
+        let mxc = str_field(f, "url")?;
+        let k = f.get("key").and_then(|j| str_field(j, "k"))?;
+        let iv = str_field(f, "iv")?;
+        Some((mxc, k, iv))
+    });
+    if let Some((mxc, k, iv)) = encrypted {
+        return vec![Attachment {
+            filename: body.to_string(),
+            mime_type: mime,
+            size,
+            url: crate::transport::download_url(mxc, homeserver).map(|u| u.to_string()),
+            key: Some(k.to_string()),
+            iv: Some(iv.to_string()),
+        }];
+    }
+    if let Some(mxc) = str_field(content, "url") {
+        return vec![Attachment {
+            filename: body.to_string(),
+            mime_type: mime,
+            size,
+            url: crate::transport::download_url(mxc, homeserver).map(|u| u.to_string()),
+            key: None,
+            iv: None,
+        }];
+    }
+    Vec::new()
+}

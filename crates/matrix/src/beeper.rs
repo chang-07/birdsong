@@ -1,0 +1,608 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use birdsong_core::{Account, Attachment, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, now_millis, text};
+use parking_lot::Mutex;
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use reqwest::Method;
+use serde_json::{Value, json};
+
+use crate::avatars;
+use crate::dispatch;
+use crate::transport::read_limited;
+
+pub const KEYCHAIN_SERVICE: &str = "beeper-desktop-api";
+pub const KEYCHAIN_ACCOUNT: &str = "beeper";
+pub const DEFAULT_BASE_URL: &str = "http://localhost:23373";
+
+const ID_UNSAFE: &AsciiSet = &CONTROLS.add(b' ').add(b'/').add(b'?').add(b'#').add(b'%').add(b'"').add(b'<').add(b'>').add(b'\\');
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BeeperUser {
+    pub id: Option<String>,
+    pub username: Option<String>,
+    pub full_name: Option<String>,
+    pub is_self: Option<bool>,
+    pub img_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BeeperAccount {
+    pub account_id: String,
+    pub network: Option<String>,
+    pub user: Option<BeeperUser>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BeeperChat {
+    pub id: String,
+    pub account_id: Option<String>,
+    pub network: Option<String>,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub is_read_only: Option<bool>,
+    pub last_activity: Option<String>,
+    pub unread_count: Option<i64>,
+    pub is_archived: Option<bool>,
+    pub is_muted: Option<bool>,
+    pub img_url: Option<String>,
+    pub participants: Vec<BeeperUser>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BeeperAttachment {
+    pub id: Option<String>,
+    pub kind: Option<String>,
+    pub src_url: Option<String>,
+    pub mime_type: Option<String>,
+    pub file_name: Option<String>,
+    pub file_size: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BeeperReaction {
+    pub participant_id: Option<String>,
+    pub reaction_key: Option<String>,
+    pub emoji: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BeeperMessage {
+    pub id: String,
+    pub chat_id: Option<String>,
+    pub sender_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub timestamp: Option<String>,
+    pub text: Option<String>,
+    pub is_sender: Option<bool>,
+    pub is_unread: Option<bool>,
+    pub attachments: Vec<BeeperAttachment>,
+    pub linked_message_id: Option<String>,
+    pub reactions: Vec<BeeperReaction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BeeperList<T> {
+    pub items: Vec<T>,
+    pub has_more: Option<bool>,
+    pub oldest_cursor: Option<String>,
+    pub newest_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BeeperSendResult {
+    pub chat_id: Option<String>,
+    pub pending_message_id: Option<String>,
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn b(v: &Value, k: &str) -> Option<bool> {
+    v.get(k).and_then(Value::as_bool)
+}
+
+impl BeeperUser {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        v.is_object().then(|| Self {
+            id: s(v, "id"),
+            username: s(v, "username"),
+            full_name: s(v, "fullName"),
+            is_self: b(v, "isSelf"),
+            img_url: s(v, "imgURL"),
+        })
+    }
+}
+
+impl BeeperAccount {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            account_id: s(v, "accountID")?,
+            network: s(v, "network"),
+            user: v.get("user").and_then(BeeperUser::from_json),
+            status: s(v, "status"),
+        })
+    }
+}
+
+impl BeeperChat {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: s(v, "id").filter(|i| !i.is_empty())?,
+            account_id: s(v, "accountID"),
+            network: s(v, "network"),
+            title: s(v, "title"),
+            kind: s(v, "type"),
+            is_read_only: b(v, "isReadOnly"),
+            last_activity: s(v, "lastActivity"),
+            unread_count: v.get("unreadCount").and_then(Value::as_i64),
+            is_archived: b(v, "isArchived"),
+            is_muted: b(v, "isMuted"),
+            img_url: s(v, "imgURL"),
+            participants: v
+                .get("participants")
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(BeeperUser::from_json).collect())
+                .unwrap_or_default(),
+        })
+    }
+}
+
+impl BeeperAttachment {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        v.is_object().then(|| Self {
+            id: s(v, "id"),
+            kind: s(v, "type"),
+            src_url: s(v, "srcURL"),
+            mime_type: s(v, "mimeType"),
+            file_name: s(v, "fileName"),
+            file_size: v.get("fileSize").and_then(Value::as_f64),
+        })
+    }
+}
+
+impl BeeperMessage {
+    pub fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: s(v, "id").filter(|i| !i.is_empty())?,
+            chat_id: s(v, "chatID"),
+            sender_id: s(v, "senderID"),
+            sender_name: s(v, "senderName"),
+            timestamp: s(v, "timestamp"),
+            text: s(v, "text"),
+            is_sender: b(v, "isSender"),
+            is_unread: b(v, "isUnread"),
+            attachments: v
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(BeeperAttachment::from_json).collect())
+                .unwrap_or_default(),
+            linked_message_id: s(v, "linkedMessageID"),
+            reactions: v
+                .get("reactions")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter(|r| r.is_object())
+                        .map(|r| BeeperReaction {
+                            participant_id: s(r, "participantID"),
+                            reaction_key: s(r, "reactionKey"),
+                            emoji: b(r, "emoji"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+}
+
+impl<T> BeeperList<T> {
+    pub fn from_json(v: &Value, item: impl Fn(&Value) -> Option<T>) -> Self {
+        Self {
+            items: v.get("items").and_then(Value::as_array).map(|a| a.iter().filter_map(item).collect()).unwrap_or_default(),
+            has_more: b(v, "hasMore"),
+            oldest_cursor: s(v, "oldestCursor"),
+            newest_cursor: s(v, "newestCursor"),
+        }
+    }
+}
+
+pub fn keychain_token() -> Option<String> {
+    keychain_token_for(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
+}
+
+pub fn keychain_token_for(service: &str, account: &str) -> Option<String> {
+    let data = security_framework::passwords::get_generic_password(service, account).ok()?;
+    String::from_utf8(data).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+pub fn save_token(token: &str) -> anyhow::Result<()> {
+    let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+    security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token.as_bytes())
+        .map_err(|e| anyhow::anyhow!("could not save the Beeper token (keychain status {})", e.code()))
+}
+
+pub(crate) fn encode_id(id: &str) -> String {
+    utf8_percent_encode(id, ID_UNSAFE).to_string()
+}
+
+#[derive(Clone)]
+pub struct BeeperClient {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl std::fmt::Debug for BeeperClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BeeperClient").field("base_url", &self.base_url).finish_non_exhaustive()
+    }
+}
+
+impl BeeperClient {
+    pub fn new(base_url: &str, token: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            http: crate::transport::client(Duration::from_secs(60)),
+        }
+    }
+
+    pub fn from_keychain() -> Option<Self> {
+        keychain_token().map(|t| Self::new(DEFAULT_BASE_URL, &t))
+    }
+
+    pub async fn probe(token: &str) -> anyhow::Result<Vec<String>> {
+        let accounts = Self::new(DEFAULT_BASE_URL, token).accounts().await?;
+        Ok(accounts.into_iter().filter_map(|a| a.network).collect())
+    }
+
+    async fn request(&self, method: Method, path: &str, query: &[(&str, String)], body: Option<&Value>) -> anyhow::Result<Value> {
+        let mut url = url::Url::parse(&format!("{}{path}", self.base_url)).map_err(|e| anyhow::anyhow!("bad URL: {e}"))?;
+        if !query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+        }
+        let mut req = self.http.request(method, url).bearer_auth(&self.token);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req.send().await?;
+        let status = resp.status().as_u16();
+        let data = read_limited(resp, MAX_BODY).await?;
+        if !(200..300).contains(&status) {
+            let detail: String = String::from_utf8_lossy(&data).chars().take(200).collect();
+            anyhow::bail!("Beeper API {status}: {detail}");
+        }
+        if data.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&data)?)
+    }
+
+    pub async fn accounts(&self) -> anyhow::Result<Vec<BeeperAccount>> {
+        let v = self.request(Method::GET, "/v1/accounts", &[], None).await?;
+        let list = v.as_array().ok_or_else(|| anyhow::anyhow!("unexpected Beeper accounts response"))?;
+        Ok(list.iter().filter_map(BeeperAccount::from_json).collect())
+    }
+
+    pub async fn chats(&self, limit: usize, account_ids: &[String], cursor: Option<&str>) -> anyhow::Result<BeeperList<BeeperChat>> {
+        let mut q = vec![("limit", limit.to_string())];
+        if !account_ids.is_empty() {
+            q.push(("accountIDs", account_ids.join(",")));
+        }
+        if let Some(c) = cursor {
+            q.push(("cursor", c.to_string()));
+        }
+        let v = self.request(Method::GET, "/v1/chats", &q, None).await?;
+        Ok(BeeperList::from_json(&v, BeeperChat::from_json))
+    }
+
+    pub async fn chat(&self, id: &str) -> anyhow::Result<BeeperChat> {
+        let v = self.request(Method::GET, &format!("/v1/chats/{}", encode_id(id)), &[], None).await?;
+        BeeperChat::from_json(&v).ok_or_else(|| anyhow::anyhow!("unexpected Beeper chat response"))
+    }
+
+    pub async fn messages(&self, chat_id: &str, cursor: Option<&str>, direction: Option<&str>) -> anyhow::Result<BeeperList<BeeperMessage>> {
+        let mut q = Vec::new();
+        if let Some(c) = cursor {
+            q.push(("cursor", c.to_string()));
+        }
+        if let Some(d) = direction {
+            q.push(("direction", d.to_string()));
+        }
+        let v = self.request(Method::GET, &format!("/v1/chats/{}/messages", encode_id(chat_id)), &q, None).await?;
+        Ok(BeeperList::from_json(&v, BeeperMessage::from_json))
+    }
+
+    pub async fn send_unchecked(&self, chat_id: &str, text: &str, reply_to: Option<&str>) -> anyhow::Result<BeeperSendResult> {
+        let mut body = json!({ "text": text });
+        if let (Some(r), Some(o)) = (reply_to, body.as_object_mut()) {
+            o.insert("replyToMessageID".into(), json!(r));
+        }
+        let v = self.request(Method::POST, &format!("/v1/chats/{}/messages", encode_id(chat_id)), &[], Some(&body)).await?;
+        Ok(BeeperSendResult { chat_id: s(&v, "chatID"), pending_message_id: s(&v, "pendingMessageID") })
+    }
+
+    pub async fn send(&self, chat_id: &str, text: &str, reply_to: Option<&str>) -> anyhow::Result<BeeperSendResult> {
+        let live = self.chat(chat_id).await?;
+        if let Some(net) = dispatch::blocked(live.network.as_deref()) {
+            anyhow::bail!("sending on {net} is blocked by policy");
+        }
+        self.send_unchecked(chat_id, text, reply_to).await
+    }
+
+    pub async fn mark_read(&self, chat_id: &str) -> anyhow::Result<()> {
+        self.request(Method::POST, &format!("/v1/chats/{}/read", encode_id(chat_id)), &[], None).await?;
+        Ok(())
+    }
+}
+
+pub fn capitalized(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut start = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            start = true;
+            out.push(c);
+        } else if start {
+            out.extend(c.to_uppercase());
+            start = false;
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+pub fn parse_time(s: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s?).ok().map(|d| d.timestamp_millis())
+}
+
+pub fn avatar_url(raw: Option<&str>) -> Option<String> {
+    let raw = raw.filter(|r| !r.is_empty())?;
+    if raw.starts_with('/') {
+        return url::Url::from_file_path(raw).ok().map(|u| u.to_string());
+    }
+    url::Url::parse(raw).ok().map(|u| u.to_string())
+}
+
+pub fn chat_title(chat: &BeeperChat, label: &str) -> String {
+    let network = capitalized(chat.network.as_deref().unwrap_or(label));
+    match &chat.title {
+        Some(t) => format!("{network} · {t}"),
+        None => network,
+    }
+}
+
+pub struct Converted {
+    pub message: IncomingMessage,
+    pub repair: Option<String>,
+    pub reactions: Vec<String>,
+}
+
+pub fn convert(msg: &BeeperMessage, chat: &BeeperChat, page: &[BeeperMessage], account: &Account) -> Option<Converted> {
+    let raw = msg.text.as_deref().unwrap_or("");
+    if raw.is_empty() && msg.attachments.is_empty() {
+        return None;
+    }
+    let mut body = text::plain(raw);
+    if let Some(linked) = &msg.linked_message_id
+        && let Some(original) = page.iter().find(|m| &m.id == linked)
+        && let Some(quoted) = &original.text
+    {
+        let who = if original.is_sender.unwrap_or(false) { "You" } else { original.sender_name.as_deref().unwrap_or("?") };
+        body = text::with_reply(&body, who, quoted);
+    }
+    let repair = (body != raw).then(|| body.clone());
+    let participants: Vec<String> = [
+        msg.sender_name.clone().or_else(|| msg.sender_id.clone()).unwrap_or_default(),
+        account.self_handle.clone(),
+    ]
+    .into_iter()
+    .filter(|p| !p.is_empty())
+    .collect();
+    let attachments = msg
+        .attachments
+        .iter()
+        .map(|a| Attachment {
+            filename: a.file_name.clone().or_else(|| a.id.clone()).unwrap_or_else(|| "attachment".into()),
+            mime_type: a.mime_type.clone().unwrap_or_else(|| "application/octet-stream".into()),
+            size: a.file_size.filter(|f| f.is_finite()).map_or(0, |f| f as i64),
+            url: a.src_url.clone(),
+            key: None,
+            iv: None,
+        })
+        .collect();
+    let reactions = msg
+        .reactions
+        .iter()
+        .filter_map(|r| {
+            let key = r.reaction_key.as_deref().filter(|k| !k.is_empty())?;
+            Some(if r.emoji == Some(false) { format!(":{key}:") } else { key.to_string() })
+        })
+        .collect();
+    Some(Converted {
+        message: IncomingMessage {
+            external_id: msg.id.clone(),
+            thread_key: chat.id.clone(),
+            thread_title: chat_title(chat, &account.label),
+            participants,
+            sender_name: msg.sender_name.clone().unwrap_or_else(|| "Unknown".into()),
+            sender_handle: msg.sender_id.clone().unwrap_or_default(),
+            sent_at: parse_time(msg.timestamp.as_deref()).unwrap_or_else(now_millis),
+            subject: None,
+            body,
+            outbound: msg.is_sender.unwrap_or(false),
+            read: !msg.is_unread.unwrap_or(false),
+            attachments,
+            html: None,
+        },
+        repair,
+        reactions,
+    })
+}
+
+pub fn deliver_page(ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], account: &Account, repair: bool) {
+    let converted: Vec<Converted> = page.iter().filter_map(|m| convert(m, chat, page, account)).collect();
+    if repair {
+        for c in &converted {
+            if let Some(body) = &c.repair {
+                ctx.amend(&c.message.external_id, body);
+            }
+        }
+    }
+    let batch: Vec<IncomingMessage> = converted.iter().map(|c| c.message.clone()).collect();
+    ctx.deliver_batch(&batch);
+    for c in &converted {
+        ctx.react(&c.message.external_id, &c.reactions);
+    }
+}
+
+fn register_avatars(chat: &BeeperChat) {
+    for u in &chat.participants {
+        if let (Some(id), Some(url)) = (&u.id, avatar_url(u.img_url.as_deref())) {
+            avatars::register(id, &url, None);
+        }
+    }
+    let chat_image = avatar_url(chat.img_url.as_deref()).or_else(|| {
+        if chat.kind.as_deref() == Some("single") {
+            chat.participants.iter().find(|p| p.is_self != Some(true)).and_then(|p| avatar_url(p.img_url.as_deref()))
+        } else {
+            None
+        }
+    });
+    if let Some(url) = chat_image {
+        avatars::register(&chat.id, &url, None);
+    }
+}
+
+pub struct BeeperConnector {
+    inner: Arc<BeeperInner>,
+}
+
+struct BeeperInner {
+    account: Account,
+    client: BeeperClient,
+    poll_interval: Duration,
+    backfill_chats: usize,
+    last_activity: Mutex<HashMap<String, Option<String>>>,
+    ctx: Mutex<Option<Context>>,
+}
+
+impl BeeperConnector {
+    pub fn new(account: Account, client: BeeperClient) -> Self {
+        Self::with_options(account, client, Duration::from_secs(20), 50)
+    }
+
+    pub fn with_options(account: Account, client: BeeperClient, poll_interval: Duration, backfill_chats: usize) -> Self {
+        Self {
+            inner: Arc::new(BeeperInner {
+                account,
+                client,
+                poll_interval,
+                backfill_chats,
+                last_activity: Mutex::new(HashMap::new()),
+                ctx: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn client(&self) -> &BeeperClient {
+        &self.inner.client
+    }
+}
+
+impl BeeperInner {
+    async fn backfill(&self, ctx: &Context) -> anyhow::Result<()> {
+        let chats = self.client.chats(self.backfill_chats, &[], None).await?;
+        for chat in &chats.items {
+            self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
+            register_avatars(chat);
+            let page = self.client.messages(&chat.id, None, None).await?;
+            deliver_page(ctx, chat, &page.items, &self.account, true);
+        }
+        Ok(())
+    }
+
+    async fn poll_once(&self, ctx: &Context) {
+        let Ok(chats) = self.client.chats(self.backfill_chats, &[], None).await else { return };
+        for chat in &chats.items {
+            let changed = {
+                let mut la = self.last_activity.lock();
+                let changed = la.get(&chat.id) != Some(&chat.last_activity);
+                la.insert(chat.id.clone(), chat.last_activity.clone());
+                changed
+            };
+            if !changed && chat.unread_count.unwrap_or(0) <= 0 {
+                continue;
+            }
+            register_avatars(chat);
+            let Ok(page) = self.client.messages(&chat.id, None, None).await else { continue };
+            deliver_page(ctx, chat, &page.items, &self.account, false);
+        }
+    }
+
+    async fn refresh(&self, chat_id: &str, expecting: &str) {
+        let Some(ctx) = self.ctx.lock().clone() else { return };
+        let prefix: String = expecting.chars().take(40).collect();
+        for delay in [400u64, 1000, 2000, 4000] {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let (Ok(chat), Ok(page)) = (self.client.chat(chat_id).await, self.client.messages(chat_id, None, None).await) else {
+                continue;
+            };
+            deliver_page(&ctx, &chat, &page.items, &self.account, false);
+            self.last_activity.lock().insert(chat_id.to_string(), chat.last_activity.clone());
+            if page.items.iter().any(|m| m.is_sender == Some(true) && m.text.as_deref().unwrap_or("").contains(&prefix)) {
+                return;
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl birdsong_core::Connector for BeeperConnector {
+    fn account(&self) -> &Account {
+        &self.inner.account
+    }
+
+    async fn run(&self, ctx: Context) -> anyhow::Result<()> {
+        *self.inner.ctx.lock() = Some(ctx.clone());
+        ctx.status(ConnectorState::Connecting, None);
+        self.inner.backfill(&ctx).await?;
+        ctx.status(ConnectorState::Live, None);
+        if self.inner.poll_interval.is_zero() {
+            return Ok(());
+        }
+        loop {
+            tokio::time::sleep(self.inner.poll_interval).await;
+            self.inner.poll_once(&ctx).await;
+        }
+    }
+
+    async fn send(&self, conversation: &Conversation, body: &str, _envelope: Option<&MailEnvelope>) -> anyhow::Result<()> {
+        self.inner.client.send(&conversation.external_id, body, None).await?;
+        let inner = self.inner.clone();
+        let chat = conversation.external_id.clone();
+        let body = body.to_string();
+        tokio::spawn(async move { inner.refresh(&chat, &body).await });
+        Ok(())
+    }
+
+    async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
+        let _ = self.inner.client.mark_read(&conversation.external_id).await;
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}

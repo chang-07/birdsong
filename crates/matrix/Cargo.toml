@@ -1,0 +1,44 @@
+[package]
+name = "birdsong-matrix"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+birdsong-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+sha1.workspace = true
+hex.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+matrix-sdk-crypto = { version = "=0.19.1", default-features = false }
+matrix-sdk-sqlite = { version = "=0.19.1", default-features = false, features = ["crypto-store", "bundled"] }
+ruma = { version = "0.17", features = ["client-api-c"] }
+http = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+url = "2"
+percent-encoding = "2"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+aes = "0.8"
+ctr = "0.9"
+plist = "1"
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
