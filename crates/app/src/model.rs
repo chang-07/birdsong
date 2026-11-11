@@ -63,6 +63,7 @@ pub struct Model {
     pub palette_open: bool,
     pub outbox_open: bool,
     pub error: Option<String>,
+    pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
     selection_gen: u64,
     search_gen: u64,
@@ -85,6 +86,10 @@ pub fn needs_you(item: &FeedItem, now: i64) -> bool {
 impl Model {
     pub fn new(engine: Arc<Engine>, events: UnboundedReceiver<EngineEvent>, cx: &mut Context<Self>) -> Self {
         let store = engine.store.clone();
+        let assistant = {
+            let (engine, weak) = (engine.clone(), cx.weak_entity());
+            gpui_kit::AppContext::new(cx, |_| crate::assistant::Assistant::new(engine, weak))
+        };
         cx.spawn(async move |this, cx| pump(this, events, cx).await).detach();
         let mut m = Self {
             statuses: engine.statuses(),
@@ -108,6 +113,7 @@ impl Model {
             palette_open: false,
             outbox_open: false,
             error: None,
+            assistant,
             reload_gen: 0,
             selection_gen: 0,
             search_gen: 0,

@@ -1,0 +1,1841 @@
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use birdsong_core::{AccountKind, Configuration, Conversation, Engine, OutboxItem, paths};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::text::TextView;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::model::{Mode, Model};
+use crate::moonrise::{self, Sky};
+use crate::sources::SourceInfo;
+use crate::theme::Theme;
+use crate::workspace::avatar;
+
+actions!(assistant, [NewAsk, Summarize, SuggestReply]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-1", NewAsk, None),
+        KeyBinding::new("cmd-shift-s", Summarize, None),
+        KeyBinding::new("cmd-shift-r", SuggestReply, None),
+    ]);
+}
+
+pub fn on_actions<E: InteractiveElement>(el: E, model: Entity<Model>) -> E {
+    let (a, b, c) = (model.clone(), model.clone(), model);
+    el.on_action(move |_: &NewAsk, _, cx| new_ask(&a, cx))
+        .on_action(move |_: &Summarize, _, cx| toggle_summary(&b, cx))
+        .on_action(move |_: &SuggestReply, _, cx| suggest_reply(&c, cx))
+}
+
+pub const SYSTEM_PROMPT: &str = concat!(
+    "You are the assistant inside Birdsong, Chang's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, ",
+    "Discord, LinkedIn and more via Beeper, plus mail and calendar. The app is Birdsong; never call it Omnibox.\n",
+    "Find things with search (words, a person, an address) or list_chats / list_mail (unread_only, query, account). ",
+    "Their output carries the ids the next call needs; copy them exactly. Read with read_chat (id or name), ",
+    "read_mail (account + uid, or message_id) and list_events. Read a thread before you summarize or answer it.\n",
+    "You cannot send anything. draft_message, draft_email and draft_email_reply only queue a draft in Birdsong's ",
+    "Drafts window, and Chang approves every send; list_outbox shows the queue. Discord sends are always refused. ",
+    "mark_read marks conversations read and never sends.\n",
+    "If a tool reports no match or several, use the ids or closest matches it lists before asking Chang.\n",
+    "Be brief. After drafting, say in one line what you queued and to whom. ",
+    "Write drafts in Chang's casual voice unless told otherwise."
+);
+
+pub const SUGGESTIONS: [(&str, &str); 5] = [
+    ("◷", "Who is waiting on me?"),
+    ("❝", "Catch me up on iMessage"),
+    ("✉", "Summarize mail from today"),
+    ("⌕", "Find a file someone sent"),
+    ("▦", "What's on my calendar this week?"),
+];
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase()
+}
+
+mod iso {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&d.to_rfc3339_opts(SecondsFormat::Secs, true))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
+        let s = String::deserialize(d)?;
+        DateTime::parse_from_rfc3339(&s).map(|d| d.with_timezone(&Utc)).map_err(serde::de::Error::custom)
+    }
+
+    pub mod opt {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(d: &Option<DateTime<Utc>>, s: S) -> Result<S::Ok, S::Error> {
+            match d {
+                Some(d) => super::serialize(d, s),
+                None => s.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime<Utc>>, D::Error> {
+            let s = Option::<String>::deserialize(d)?;
+            s.map(|s| DateTime::parse_from_rfc3339(&s).map(|d| d.with_timezone(&Utc)).map_err(serde::de::Error::custom))
+                .transpose()
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub role: Role,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(with = "iso", default = "Utc::now")]
+    pub started_at: DateTime<Utc>,
+    #[serde(with = "iso::opt", default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+impl Turn {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self { id: new_id(), role, text: text.into(), tools: vec![], failed: false, started_at: Utc::now(), finished_at: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    #[serde(default = "new_id")]
+    pub id: String,
+    pub title: String,
+    #[serde(with = "iso")]
+    pub updated_at: DateTime<Utc>,
+    #[serde(rename = "sessionID", default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub turns: Vec<Turn>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum Scope {
+    Chats,
+    Mail,
+    Drafts,
+}
+
+impl Scope {
+    pub const ALL: [Scope; 3] = [Scope::Chats, Scope::Mail, Scope::Drafts];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::Chats => "Chats",
+            Scope::Mail => "Mail",
+            Scope::Drafts => "Draft replies",
+        }
+    }
+}
+
+pub fn scope_note(scopes: &BTreeSet<Scope>) -> String {
+    let (chats, mail) = (scopes.contains(&Scope::Chats), scopes.contains(&Scope::Mail));
+    let mut parts = vec![];
+    if chats && !mail {
+        parts.push("Only look at chats, not mail.");
+    }
+    if mail && !chats {
+        parts.push("Only look at mail, not chats.");
+    }
+    if scopes.contains(&Scope::Drafts) {
+        parts.push("Draft a reply for each thing that needs one.");
+    }
+    if parts.is_empty() { String::new() } else { format!("({})\n", parts.join(" ")) }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+fn executable(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub fn claude_path() -> Option<PathBuf> {
+    let h = home();
+    [h.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into(), h.join(".claude/local/claude")]
+        .into_iter()
+        .find(|p| executable(p))
+}
+
+pub fn omnibox_path() -> Option<PathBuf> {
+    let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("omnibox")));
+    bundled.into_iter().chain([home().join(".local/bin/omnibox")]).find(|p| executable(p))
+}
+
+pub fn mcp_config(omnibox: &str) -> String {
+    let path = serde_json::to_string(omnibox).unwrap_or_else(|_| format!("\"{omnibox}\""));
+    format!(r#"{{"mcpServers":{{"omnibox":{{"command":{path},"args":["mcp"]}}}}}}"#)
+}
+
+fn common_args(omnibox: &str) -> Vec<String> {
+    [
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--mcp-config",
+        &mcp_config(omnibox),
+        "--tools",
+        "",
+        "--allowedTools",
+        "mcp__omnibox",
+        "--append-system-prompt",
+        SYSTEM_PROMPT,
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+pub fn stream_args(prompt: &str, omnibox: &str, session_id: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", prompt, "--output-format", "stream-json", "--verbose"].map(String::from).to_vec();
+    args.extend(common_args(omnibox));
+    if let Some(sid) = session_id {
+        args.extend(["--resume".to_string(), sid.to_string()]);
+    }
+    args
+}
+
+pub fn oneshot_args(prompt: &str, omnibox: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", prompt, "--output-format", "text"].map(String::from).to_vec();
+    args.extend(common_args(omnibox));
+    args
+}
+
+fn workdir() -> PathBuf {
+    let dir = paths::support_dir().join("assistant");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn command(claude: &Path, args: &[String]) -> Command {
+    let mut c = Command::new(claude);
+    let path = format!("{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}", home().display(), std::env::var("PATH").unwrap_or_default());
+    c.args(args).current_dir(workdir()).env_remove("ANTHROPIC_API_KEY").env("PATH", path).stdin(Stdio::null());
+    c
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    status.code().or_else(|| status.signal()).unwrap_or(-1)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamEvent {
+    Text(String),
+    Tool(String),
+    ToolResult,
+    Result { session_id: Option<String>, error: Option<String> },
+}
+
+pub fn parse_line(line: &str) -> Vec<StreamEvent> {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else { return vec![] };
+    let str_of = |v: &serde_json::Value, k: &str| v.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    match event.get("type").and_then(|t| t.as_str()) {
+        Some("assistant") => event
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| match b.get("type").and_then(|t| t.as_str()) {
+                        Some("text") => str_of(b, "text").map(StreamEvent::Text),
+                        Some("tool_use") => str_of(b, "name").map(|n| StreamEvent::Tool(n.replace("mcp__omnibox__", ""))),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Some("user") => vec![StreamEvent::ToolResult],
+        Some("result") => {
+            let failed = event.get("is_error").and_then(|v| v.as_bool()) == Some(true);
+            vec![StreamEvent::Result { session_id: str_of(&event, "session_id"), error: str_of(&event, "result").filter(|_| failed) }]
+        }
+        _ => vec![],
+    }
+}
+
+pub fn apply(turn: &mut Turn, ev: &StreamEvent) {
+    match ev {
+        StreamEvent::Text(t) => {
+            if !turn.text.is_empty() {
+                turn.text.push_str("\n\n");
+            }
+            turn.text.push_str(t);
+        }
+        StreamEvent::Tool(name) => turn.tools.push(name.clone()),
+        StreamEvent::Result { error: Some(e), .. } if turn.text.is_empty() => {
+            turn.text = e.clone();
+            turn.failed = true;
+        }
+        _ => {}
+    }
+}
+
+pub fn finish(turn: &mut Turn, status: i32, stderr: &str) {
+    turn.finished_at = Some(Utc::now());
+    if turn.role == Role::Assistant && turn.text.is_empty() {
+        let msg = stderr.trim();
+        turn.text = if status == 0 {
+            "(no reply)".into()
+        } else if msg.is_empty() {
+            format!("Claude stopped (exit {status}).")
+        } else {
+            msg.to_string()
+        };
+        turn.failed = status != 0;
+    }
+}
+
+pub fn tool_label(t: &str) -> String {
+    match t {
+        "list_chats" => "Looked through chats".into(),
+        "read_chat" => "Read a chat".into(),
+        "list_mail" => "Looked through mail".into(),
+        "read_mail" => "Read an email".into(),
+        "list_accounts" => "Checked accounts".into(),
+        "list_outbox" => "Checked drafts".into(),
+        "list_events" => "Checked calendar".into(),
+        "draft_message" | "draft_email" | "draft_email_reply" => "Drafted a reply".into(),
+        "mark_read" => "Marked as read".into(),
+        other => other.replace('_', " "),
+    }
+}
+
+pub fn step_summary(turn: &Turn, running: bool) -> String {
+    if running && turn.tools.is_empty() {
+        return "Thinking".into();
+    }
+    let count = |n: &str| turn.tools.iter().filter(|t| *t == n).count();
+    let has = |n: &str| turn.tools.iter().any(|t| t == n);
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let (chats, mails) = (count("read_chat"), count("read_mail"));
+    let mut parts: Vec<String> = vec![];
+    if has("list_chats") || chats > 0 {
+        parts.push(if chats > 0 { format!("read {}", plural(chats, "chat", "chats")) } else { "checked chats".into() });
+    }
+    if has("list_mail") || mails > 0 {
+        parts.push(if mails > 0 { format!("read {}", plural(mails, "email", "emails")) } else { "checked mail".into() });
+    }
+    if has("list_events") {
+        parts.push("checked your calendar".into());
+    }
+    let drafts = turn.tools.iter().filter(|t| t.starts_with("draft")).count();
+    if drafts > 0 {
+        parts.push(format!("drafted {}", plural(drafts, "reply", "replies")));
+    }
+    if has("mark_read") {
+        parts.push("marked as read".into());
+    }
+    let joined = if parts.is_empty() { "Looked around".to_string() } else { parts.join(", ") };
+    let mut chars = joined.chars();
+    let mut summary: String = chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    if let Some(end) = turn.finished_at {
+        let secs = (end - turn.started_at).num_milliseconds() as f64 / 1000.;
+        summary.push_str(&format!(" · {secs:.1}s"));
+    } else if running {
+        summary.push('…');
+    }
+    summary
+}
+
+pub fn summary_prompt(c: &Conversation) -> String {
+    let kind = if c.kind == AccountKind::Email { "email thread" } else { "chat" };
+    format!(
+        "Summarize my {kind} \"{}\" (id {}) in two or three plain sentences: what is going on, and whether anything is waiting on me. No lists, no headings, no drafts.",
+        c.title, c.external_id
+    )
+}
+
+pub fn suggest_prompt(c: &Conversation) -> String {
+    format!(
+        "Read the chat with id {} ({}) and draft one short reply in my voice with draft_message. Don't explain, just queue the draft.",
+        c.external_id, c.title
+    )
+}
+
+pub fn about_prompt(title: &str, external_id: &str, question: &str) -> String {
+    format!("About my conversation {title} (chat id {external_id}): {question}")
+}
+
+pub fn decode_history(data: &[u8]) -> Vec<Session> {
+    serde_json::from_slice(data).unwrap_or_default()
+}
+
+pub fn run_oneshot(prompt: &str) -> Result<String, String> {
+    let (Some(claude), Some(omnibox)) = (claude_path(), omnibox_path()) else {
+        return Err("Claude Code or the omnibox CLI isn't installed.".into());
+    };
+    let out = command(&claude, &oneshot_args(prompt, &omnibox.to_string_lossy()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let code = exit_code(out.status);
+    if code != 0 || text.is_empty() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() { format!("Claude stopped (exit {code}).") } else { msg });
+    }
+    Ok(text)
+}
+
+enum RunMsg {
+    Line(String),
+    Exit { status: i32, stderr: String },
+}
+
+fn spawn_stream(claude: &Path, args: &[String]) -> std::io::Result<(Arc<Mutex<Child>>, UnboundedReceiver<RunMsg>)> {
+    let mut child = command(claude, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let child = Arc::new(Mutex::new(child));
+    let (tx, rx) = unbounded_channel();
+    let waiter = child.clone();
+    std::thread::spawn(move || pump_process(stdout, stderr, waiter, tx));
+    Ok((child, rx))
+}
+
+fn pump_process(
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+    child: Arc<Mutex<Child>>,
+    tx: UnboundedSender<RunMsg>,
+) {
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(e) = stderr {
+            let _ = e.take(1 << 20).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    if let Some(out) = stdout {
+        let mut reader = BufReader::new(out);
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            let _ = tx.send(RunMsg::Line(String::from_utf8_lossy(&line).trim_end().to_string()));
+            line.clear();
+        }
+    }
+    let status = loop {
+        match child.lock().try_wait() {
+            Ok(Some(s)) => break exit_code(s),
+            Ok(None) => {}
+            Err(_) => break -1,
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = err_reader.join().unwrap_or_default();
+    let _ = tx.send(RunMsg::Exit { status, stderr });
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InlineSummary {
+    Loading,
+    Done(String),
+    Failed(String),
+}
+
+pub struct Assistant {
+    pub turns: Vec<Turn>,
+    pub running: bool,
+    pub history: Vec<Session>,
+    pub current_id: String,
+    pub scopes: BTreeSet<Scope>,
+    pub summaries: HashMap<String, InlineSummary>,
+    pub suggesting_for: Option<String>,
+    pub owner_name: Option<String>,
+    session_id: Option<String>,
+    child: Option<Arc<Mutex<Child>>>,
+    generation: u64,
+    engine: Arc<Engine>,
+    model: WeakEntity<Model>,
+    history_path: Option<PathBuf>,
+}
+
+fn snapshotting() -> bool {
+    std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some()
+}
+
+impl Assistant {
+    pub fn new(engine: Arc<Engine>, model: WeakEntity<Model>) -> Self {
+        let history_path = (!snapshotting()).then(|| paths::support_dir().join("assistant/history.json"));
+        let history = history_path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|d| decode_history(&d)).unwrap_or_default();
+        let owner_name = Configuration::load(&paths::config())
+            .ok()
+            .and_then(|c| c.accounts.into_iter().find_map(|a| a.display_name))
+            .and_then(|n| n.split_whitespace().last().map(str::to_string));
+        Self {
+            turns: vec![],
+            running: false,
+            history,
+            current_id: new_id(),
+            scopes: [Scope::Chats, Scope::Mail].into_iter().collect(),
+            summaries: HashMap::new(),
+            suggesting_for: None,
+            owner_name,
+            session_id: None,
+            child: None,
+            generation: 0,
+            engine,
+            model,
+            history_path,
+        }
+    }
+
+    fn write_history(&self) {
+        let Some(path) = &self.history_path else { return };
+        let Ok(data) = serde_json::to_vec(&self.history) else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, data).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn save_current(&mut self) {
+        let Some(first) = self.turns.iter().find(|t| t.role == Role::User) else { return };
+        let session = Session {
+            id: self.current_id.clone(),
+            title: first.text.chars().take(80).collect(),
+            updated_at: Utc::now(),
+            session_id: self.session_id.clone(),
+            turns: self.turns.clone(),
+        };
+        self.history.retain(|s| s.id != self.current_id);
+        self.history.insert(0, session);
+        self.history.truncate(100);
+        self.write_history();
+    }
+
+    pub fn open(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let Some(s) = self.history.iter().find(|s| s.id == id).cloned() else { return };
+        self.turns = s.turns;
+        self.session_id = s.session_id;
+        self.current_id = s.id;
+        cx.notify();
+    }
+
+    pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.history.retain(|s| s.id != id);
+        if id == self.current_id {
+            self.reset(cx);
+        }
+        self.write_history();
+        cx.notify();
+    }
+
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        self.stop();
+        self.generation += 1;
+        self.child = None;
+        self.turns.clear();
+        self.session_id = None;
+        self.current_id = new_id();
+        self.running = false;
+        cx.notify();
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(c) = &self.child {
+            let _ = c.lock().kill();
+        }
+    }
+
+    pub fn toggle_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if !self.scopes.remove(&scope) {
+            self.scopes.insert(scope);
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn seed_preview(&mut self, cx: &mut Context<Self>) {
+        let mut reply = Turn::new(
+            Role::Assistant,
+            "Three things want a reply, the rest can wait.\n\n1. **Dana Whitfield** asked for the Monday sync notes.\n2. **Omar** wants to know if Thursday still works.\n3. The design review thread has an open question for you.\n\nI drafted a reply to Omar.",
+        );
+        reply.tools = ["list_chats", "list_mail", "read_chat", "draft_message"].map(String::from).to_vec();
+        reply.finished_at = Some(reply.started_at + chrono::Duration::milliseconds(8400));
+        self.turns = vec![Turn::new(Role::User, "What's unread that actually needs a reply?"), reply];
+        cx.notify();
+    }
+
+    fn fail(&mut self, message: &str) {
+        if let Some(last) = self.turns.last_mut() {
+            last.text = message.into();
+            last.failed = true;
+        }
+    }
+
+    pub fn send(&mut self, prompt: &str, cx: &mut Context<Self>) {
+        let text = prompt.trim();
+        if text.is_empty() || self.running {
+            return;
+        }
+        self.turns.push(Turn::new(Role::User, text));
+        self.turns.push(Turn::new(Role::Assistant, ""));
+        cx.notify();
+        let scoped = format!("{}{text}", scope_note(&self.scopes));
+        let Some(claude) = claude_path() else {
+            return self.fail("Claude Code isn't installed. Install it, sign in with `claude`, then try again.");
+        };
+        let Some(omnibox) = omnibox_path() else {
+            return self.fail("The omnibox CLI isn't installed at ~/.local/bin/omnibox.");
+        };
+        let args = stream_args(&scoped, &omnibox.to_string_lossy(), self.session_id.as_deref());
+        let (child, mut rx) = match spawn_stream(&claude, &args) {
+            Ok(v) => v,
+            Err(e) => return self.fail(&format!("Couldn't start Claude: {e}")),
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        self.running = true;
+        self.child = Some(child);
+        cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.recv().await {
+                if this.update(cx, |a, cx| a.handle(generation, msg, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle(&mut self, generation: u64, msg: RunMsg, cx: &mut Context<Self>) {
+        if generation != self.generation {
+            return;
+        }
+        match msg {
+            RunMsg::Line(line) => {
+                for ev in parse_line(&line) {
+                    match &ev {
+                        StreamEvent::Tool(name) if name.contains("draft") => self.turn_finished(cx),
+                        StreamEvent::ToolResult => self.apply_read_requests(),
+                        StreamEvent::Result { session_id: Some(sid), .. } => self.session_id = Some(sid.clone()),
+                        _ => {}
+                    }
+                    if let Some(last) = self.turns.last_mut() {
+                        apply(last, &ev);
+                    }
+                }
+            }
+            RunMsg::Exit { status, stderr } => {
+                self.running = false;
+                self.child = None;
+                if let Some(last) = self.turns.last_mut() {
+                    finish(last, status, &stderr);
+                }
+                self.save_current();
+                self.turn_finished(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn turn_finished(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.model.upgrade() {
+            m.update(cx, |m, cx| m.load_outbox(cx));
+        }
+        self.apply_read_requests();
+    }
+
+    fn apply_read_requests(&self) {
+        for id in birdsong_local::read_requests::drain(&paths::support_dir()) {
+            self.engine.mark_read(&id, true);
+        }
+    }
+
+    pub fn summarize(&mut self, c: &Conversation, cx: &mut Context<Self>) {
+        if self.summaries.get(&c.id) == Some(&InlineSummary::Loading) {
+            return;
+        }
+        self.summaries.insert(c.id.clone(), InlineSummary::Loading);
+        cx.notify();
+        let prompt = summary_prompt(c);
+        let id = c.id.clone();
+        let task = cx.background_executor().spawn(async move { run_oneshot(&prompt) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |a, cx| {
+                a.summaries.insert(id, match result {
+                    Ok(t) => InlineSummary::Done(t),
+                    Err(e) => InlineSummary::Failed(e),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn is_suggesting(&self, conversation_id: &str) -> bool {
+        self.running && self.suggesting_for.as_deref() == Some(conversation_id)
+    }
+}
+
+fn selected(model: &Entity<Model>, cx: &App) -> Option<Conversation> {
+    let m = model.read(cx);
+    (m.mode == Mode::Inbox).then(|| m.selected_conversation().cloned()).flatten()
+}
+
+fn set_mode(model: &Entity<Model>, mode: Mode, cx: &mut App) {
+    model.update(cx, |m, cx| {
+        m.mode = mode;
+        cx.notify();
+    });
+}
+
+pub fn new_ask(model: &Entity<Model>, cx: &mut App) {
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| a.reset(cx));
+    set_mode(model, Mode::Assistant, cx);
+}
+
+pub fn open_session(model: &Entity<Model>, id: &str, cx: &mut App) {
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| a.open(id, cx));
+    set_mode(model, Mode::Assistant, cx);
+}
+
+pub fn ask(model: &Entity<Model>, prompt: &str, cx: &mut App) {
+    set_mode(model, Mode::Assistant, cx);
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| {
+        a.reset(cx);
+        a.send(prompt, cx);
+    });
+}
+
+pub fn ask_from_composer(model: &Entity<Model>, body: &str, cx: &mut App) -> bool {
+    let Some(question) = body.strip_prefix('/') else { return false };
+    let target = {
+        let m = model.read(cx);
+        m.selected_conversation().map(|c| (m.source_info(c).title, c.external_id.clone()))
+    };
+    let Some((title, external_id)) = target else { return false };
+    ask(model, &about_prompt(&title, &external_id, question.trim()), cx);
+    true
+}
+
+pub fn summarize(model: &Entity<Model>, cx: &mut App) {
+    let Some(c) = selected(model, cx) else { return };
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| a.summarize(&c, cx));
+}
+
+pub fn toggle_summary(model: &Entity<Model>, cx: &mut App) {
+    let Some(c) = selected(model, cx) else { return };
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| {
+        if a.summaries.remove(&c.id).is_some() {
+            cx.notify();
+        } else {
+            a.summarize(&c, cx);
+        }
+    });
+}
+
+pub fn suggest_reply(model: &Entity<Model>, cx: &mut App) {
+    let Some(c) = selected(model, cx).filter(|c| c.kind != AccountKind::Email) else { return };
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| {
+        if a.running {
+            return;
+        }
+        a.suggesting_for = Some(c.id.clone());
+        a.reset(cx);
+        a.send(&suggest_prompt(&c), cx);
+    });
+}
+
+#[cfg(feature = "snapshot")]
+pub fn seed_preview(model: &Entity<Model>, cx: &mut App) {
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| a.seed_preview(cx));
+    set_mode(model, Mode::Assistant, cx);
+}
+
+#[cfg(feature = "snapshot")]
+pub fn seed_summary(model: &Entity<Model>, cx: &mut App) {
+    let Some(id) = model.read(cx).selected.clone() else { return };
+    let a = model.read(cx).assistant.clone();
+    a.update(cx, |a, cx| {
+        a.summaries.insert(
+            id,
+            InlineSummary::Done(
+                "Priya is checking whether Saturday's trail run still works and asked if you can bring the spare headlamp. She is waiting on a yes or no from you."
+                    .into(),
+            ),
+        );
+        cx.notify();
+    });
+}
+
+fn copy(text: &str, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+}
+
+fn icon_button(t: &Theme, id: SharedString, glyph: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .text_size(px(13.))
+        .text_color(t.text3)
+        .hover(|s| s.bg(t.hover))
+        .cursor_pointer()
+        .child(glyph)
+        .on_click(on_click)
+}
+
+fn pill(t: &Theme, id: SharedString, label: impl Into<SharedString>, filled: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(14.))
+        .py(px(7.))
+        .rounded_full()
+        .border_1()
+        .border_color(t.border)
+        .text_size(px(13.5))
+        .text_color(if filled { t.text } else { t.text2 })
+        .when(filled, |d| d.bg(t.selected))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
+    let m = model.read(cx);
+    let Some((conv, msgs)) = m.thread.as_ref() else { return div().into_any_element() };
+    let Some(state) = m.assistant.read(cx).summaries.get(&conv.id).cloned() else { return div().into_any_element() };
+    let count = msgs.len();
+    let (close_m, retry_m) = (model.clone(), model.clone());
+    let done = match &state {
+        InlineSummary::Done(text) => Some(text.clone()),
+        _ => None,
+    };
+    let body = match state {
+        InlineSummary::Loading => div().text_size(px(13.)).text_color(t.text3).child("Reading the conversation…").into_any_element(),
+        InlineSummary::Done(text) => TextView::markdown(SharedString::from(format!("summary-{}", conv.id)), text)
+            .text_size(px(13.))
+            .text_color(t.text2)
+            .selectable(true)
+            .into_any_element(),
+        InlineSummary::Failed(message) => div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().text_size(px(12.5)).text_color(t.destructive).line_clamp(2).child(message))
+            .child(
+                div()
+                    .id("summary-retry")
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.text)
+                    .cursor_pointer()
+                    .child("Try again")
+                    .on_click(move |_, _, cx| summarize(&retry_m, cx)),
+            )
+            .into_any_element(),
+    };
+    div()
+        .px(px(18.))
+        .pt(px(10.))
+        .child(
+            div()
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(t.ai.opacity(0.22))
+                .bg(linear_gradient(180., linear_color_stop(t.ai.opacity(0.09), 0.), linear_color_stop(t.ai.opacity(0.015), 1.)))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(div().text_size(px(12.)).text_color(t.ai).child("✦"))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ai).child("Summary"))
+                        .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} messages")))
+                        .child(div().flex_1())
+                        .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
+                        .child(icon_button(t, "summary-close".into(), "✕", move |_, _, cx| {
+                            let a = close_m.read(cx).assistant.clone();
+                            let id = close_m.read(cx).selected.clone();
+                            a.update(cx, |a, cx| {
+                                if let Some(id) = id {
+                                    a.summaries.remove(&id);
+                                }
+                                cx.notify();
+                            });
+                        })),
+                )
+                .child(body),
+        )
+        .into_any_element()
+}
+
+pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t: &Theme, cx: &App) -> AnyElement {
+    let m = model.read(cx);
+    let Some(c) = m.selected_conversation() else { return div().into_any_element() };
+    let drafting = m.assistant.read(cx).is_suggesting(&c.id);
+    let ghost = m.pending_outbox().filter(|o| o.conversation_external_id == c.external_id).last().cloned();
+    let empty = composer.read(cx).value().trim().is_empty();
+    let ghost = ghost.filter(|_| empty);
+    if ghost.is_none() && !(drafting && empty) {
+        return div().into_any_element();
+    }
+    let row = div()
+        .mb(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(t.ai.opacity(0.22))
+        .bg(t.ai.opacity(0.05))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().text_size(px(12.)).text_color(t.ai).child("✦"));
+    let Some(item) = ghost else {
+        return row.child(div().text_size(px(13.)).text_color(t.ai).child("Drafting a reply…")).into_any_element();
+    };
+    let (edit_m, discard_m, send_m, composer) = (model.clone(), model.clone(), model.clone(), composer.clone());
+    let (edit_item, discard_id, send_id) = (item.clone(), item.id.clone(), item.id.clone());
+    let small = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .px(px(8.))
+            .h(px(24.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .text_color(t.text2)
+            .hover(|s| s.bg(t.hover).text_color(t.text))
+            .cursor_pointer()
+            .child(label)
+    };
+    row.child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).text_color(t.text2).child(item.body.clone()))
+        .child(small("ghost-edit", "Edit").on_click(move |_, window, cx| {
+            let body = edit_item.body.clone();
+            composer.update(cx, |s, cx| {
+                s.set_value(body, window, cx);
+                s.focus(window, cx);
+            });
+            let id = edit_item.id.clone();
+            edit_m.update(cx, |m, cx| m.reject(&id, cx));
+        }))
+        .child(small("ghost-discard", "Discard").on_click(move |_, _, cx| {
+            let id = discard_id.clone();
+            discard_m.update(cx, |m, cx| m.reject(&id, cx));
+        }))
+        .child(
+            div()
+                .id("ghost-send")
+                .px(px(10.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .bg(t.primary)
+                .text_color(t.primary_fg)
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .child("Send")
+                .on_click(move |_, _, cx| {
+                    let id = send_id.clone();
+                    send_m.update(cx, |m, cx| m.approve(id, cx));
+                }),
+        )
+        .into_any_element()
+}
+
+fn sidebar_row(t: &Theme, id: SharedString, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .rounded(px(6.))
+        .text_size(px(13.5))
+        .text_color(if on { t.text } else { t.text2 })
+        .when(on, |d| d.bg(t.selected))
+        .hover(|s| s.bg(t.hover))
+        .cursor_pointer()
+}
+
+pub fn sidebar_new_ask(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
+    let m = model.read(cx);
+    let on = m.mode == Mode::Assistant && m.assistant.read(cx).turns.is_empty();
+    let model = model.clone();
+    sidebar_row(t, "nav-new-ask".into(), on)
+        .child(div().flex_1().child("New ask"))
+        .child(div().text_size(px(11.)).text_color(t.text4).child("⌘1"))
+        .on_click(move |_, _, cx| new_ask(&model, cx))
+        .into_any_element()
+}
+
+fn short_time(d: DateTime<Utc>) -> String {
+    let local = d.with_timezone(&Local);
+    let now = Local::now();
+    if local.date_naive() == now.date_naive() {
+        let (pm, h) = local.hour12();
+        return format!("{h}:{:02} {}", local.minute(), if pm { "PM" } else { "AM" });
+    }
+    if (now - local).num_days() < 7 {
+        return local.format("%a").to_string();
+    }
+    format!("{} {}", local.format("%b"), local.day())
+}
+
+pub fn group_label(d: DateTime<Utc>, now: DateTime<Local>) -> &'static str {
+    let day = d.with_timezone(&Local).date_naive();
+    let today = now.date_naive();
+    if day == today {
+        "Today"
+    } else if today.pred_opt() == Some(day) {
+        "Yesterday"
+    } else {
+        "Earlier"
+    }
+}
+
+pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
+    let m = model.read(cx);
+    let a = m.assistant.read(cx);
+    let active = (m.mode == Mode::Assistant && !a.turns.is_empty()).then(|| a.current_id.clone());
+    let now = Local::now();
+    let mut groups: Vec<(&'static str, Vec<&Session>)> = vec![("Today", vec![]), ("Yesterday", vec![]), ("Earlier", vec![])];
+    for s in a.history.iter().take(30) {
+        let label = group_label(s.updated_at, now);
+        if let Some(g) = groups.iter_mut().find(|g| g.0 == label) {
+            g.1.push(s);
+        }
+    }
+    let mut col = div().id("assistant-history").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
+    for (label, sessions) in groups.into_iter().filter(|g| !g.1.is_empty()) {
+        col = col.child(div().pt(px(14.)).pb(px(4.)).px(px(8.)).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(label));
+        for s in sessions {
+            let on = active.as_deref() == Some(s.id.as_str());
+            let group = SharedString::from(format!("hist-{}", s.id));
+            let (open_m, del_m, open_id, del_id) = (model.clone(), model.clone(), s.id.clone(), s.id.clone());
+            col = col.child(
+                div()
+                    .id(group.clone())
+                    .group(group.clone())
+                    .h(px(29.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .when(on, |d| d.bg(t.selected))
+                    .hover(|s| s.bg(t.hover))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| open_session(&open_m, &open_id, cx))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if on { t.text } else { t.text3 }).child(s.title.clone()))
+                    .child(div().text_size(px(11.)).text_color(t.text4).child(short_time(s.updated_at)))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("del-{}", s.id)))
+                            .text_size(px(10.))
+                            .text_color(t.text2)
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .child("✕")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let a = del_m.read(cx).assistant.clone();
+                                a.update(cx, |a, cx| a.delete(&del_id, cx));
+                            }),
+                    ),
+            );
+        }
+    }
+    col.into_any_element()
+}
+
+pub struct AssistantView {
+    model: Entity<Model>,
+    home_input: Entity<TextareaState>,
+    followup: Entity<TextareaState>,
+    scroll: ScrollHandle,
+    sky: Rc<RefCell<Sky>>,
+    started: Instant,
+    home_rendered: Option<Instant>,
+    expanded: HashSet<String>,
+    copied: HashSet<String>,
+    last_len: usize,
+    mode: Mode,
+    _subs: Vec<Subscription>,
+}
+
+impl AssistantView {
+    pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let home_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).placeholder("Ask anything about your chats, mail or calendar…"));
+        let followup = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Ask a follow-up"));
+        let assistant = model.read(cx).assistant.clone();
+        let mut subs = vec![];
+        for input in [home_input.clone(), followup.clone()] {
+            subs.push(cx.subscribe_in(&input, window, |this, s, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { secondary: false, shift: false } => this.submit(s.clone(), window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }));
+        }
+        subs.push(cx.observe(&assistant, |this, a, cx| {
+            let a = a.read(cx);
+            let len = a.turns.len() + a.turns.last().map_or(0, |t| t.text.len() + t.tools.len());
+            if len != this.last_len {
+                this.last_len = len;
+                this.scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }));
+        subs.push(cx.observe_in(&model, window, |this, m, window, cx| {
+            let mode = m.read(cx).mode;
+            if mode != this.mode {
+                this.mode = mode;
+                if mode == Mode::Assistant {
+                    this.focus_input(window, cx);
+                }
+            }
+        }));
+        cx.spawn(async move |this, cx| {
+            if snapshotting() {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let alive = this.update(cx, |v, cx| {
+                    if v.home_rendered.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mode = model.read(cx).mode;
+        Self {
+            model,
+            home_input,
+            followup,
+            scroll: ScrollHandle::new(),
+            sky: Rc::new(RefCell::new(Sky::new())),
+            started: Instant::now(),
+            home_rendered: None,
+            expanded: HashSet::new(),
+            copied: HashSet::new(),
+            last_len: 0,
+            mode,
+            _subs: subs,
+        }
+    }
+
+    fn assistant(&self, cx: &App) -> Entity<Assistant> {
+        self.model.read(cx).assistant.clone()
+    }
+
+    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let empty = self.assistant(cx).read(cx).turns.is_empty();
+        let input = if empty { &self.home_input } else { &self.followup };
+        input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn submit(&mut self, input: Entity<TextareaState>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = input.read(cx).value().trim().to_string();
+        let a = self.assistant(cx);
+        if text.is_empty() || a.read(cx).running {
+            return;
+        }
+        input.update(cx, |s, cx| s.set_value("", window, cx));
+        a.update(cx, |a, cx| a.send(&text, cx));
+        self.followup.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn send_suggestion(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.assistant(cx).update(cx, |a, cx| a.send(text, cx));
+        self.followup.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        let a = self.assistant(cx);
+        let last = a.read(cx).turns.iter().rev().find(|t| t.role == Role::User).map(|t| t.text.clone());
+        if let Some(text) = last.filter(|_| !a.read(cx).running) {
+            a.update(cx, |a, cx| a.send(&text, cx));
+        }
+    }
+
+    fn greeting(&self, cx: &App) -> String {
+        let hour = Local::now().hour();
+        let part = if hour < 12 { "morning" } else if hour < 18 { "afternoon" } else { "evening" };
+        match &self.assistant(cx).read(cx).owner_name {
+            Some(n) => format!("Good {part}, {n}"),
+            None => format!("Good {part}"),
+        }
+    }
+
+    fn subtitle(&self, cx: &App) -> String {
+        let m = self.model.read(cx);
+        let mut parts = vec![];
+        let pending = m.pending_outbox().count();
+        if pending > 0 {
+            parts.push(format!("{pending} {} waiting", if pending == 1 { "draft" } else { "drafts" }));
+        }
+        let unread: Vec<_> = m.items.iter().filter(|i| i.conversation.unread_count > 0).collect();
+        if unread.is_empty() {
+            parts.push("All caught up".into());
+        } else {
+            let apps = unread.iter().map(|i| SourceInfo::network(i)).collect::<HashSet<_>>().len();
+            parts.push(format!("{} unread across {apps} {}", m.unread_total, if apps == 1 { "app" } else { "apps" }));
+        }
+        parts.join(" · ")
+    }
+
+    fn send_button(&self, t: &Theme, id: &'static str, size: f32, input: Entity<TextareaState>, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.assistant(cx).read(cx).running;
+        let has_text = !input.read(cx).value().trim().is_empty();
+        let active = has_text && !running;
+        div()
+            .id(id)
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .text_size(px(if running { 12. } else { 15. }))
+            .font_weight(FontWeight::BOLD)
+            .bg(if active { t.primary } else if running { t.selected } else { t.text.opacity(0.08) })
+            .text_color(if active { t.primary_fg } else if running { t.text } else { t.text3 })
+            .cursor_pointer()
+            .child(if running { "■" } else { "↑" })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if running {
+                    this.assistant(cx).update(cx, |a, _| a.stop());
+                } else {
+                    this.submit(input.clone(), window, cx);
+                }
+            }))
+    }
+
+    fn scope_toggles(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let scopes = self.assistant(cx).read(cx).scopes.clone();
+        Scope::ALL
+            .into_iter()
+            .map(|scope| {
+                let on = scopes.contains(&scope);
+                div()
+                    .id(scope.label())
+                    .h(px(26.))
+                    .pl(px(6.))
+                    .pr(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(t.text.opacity(if on { 0.14 } else { 0.1 }))
+                    .when(on, |d| d.bg(t.text.opacity(0.08)))
+                    .text_size(px(12.5))
+                    .text_color(if on { t.text } else { t.text2 })
+                    .hover(|s| s.text_color(t.text))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(8.))
+                            .font_weight(FontWeight::BOLD)
+                            .when(on, |d| d.bg(t.primary).text_color(t.primary_fg).child("✓"))
+                            .when(!on, |d| d.border_1().border_color(t.text.opacity(0.28))),
+                    )
+                    .child(scope.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.assistant(cx).update(cx, |a, cx| a.toggle_scope(scope, cx))))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_home(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.home_rendered = Some(Instant::now());
+        let running = self.assistant(cx).read(cx).running;
+        let has_text = !self.home_input.read(cx).value().trim().is_empty();
+        let energy = if running { 1. } else if has_text { 0.5 } else { 0. };
+        let time = if snapshotting() { 14. } else { 14. + self.started.elapsed().as_secs_f64() };
+        let shape = px(18.);
+        let ask_box = div()
+            .w_full()
+            .max_w(px(720.))
+            .rounded(shape)
+            .bg(t.page.opacity(if t.dark { 0.72 } else { 0.62 }))
+            .border_1()
+            .border_color(if t.dark { gpui_kit::white().opacity(0.10) } else { gpui_kit::white().opacity(0.5) })
+            .when(running || has_text, |d| d.border_color(t.ai.opacity(0.45)))
+            .shadow_2xl()
+            .flex()
+            .flex_col()
+            .child(div().px(px(18.)).pt(px(16.)).pb(px(6.)).text_size(px(16.)).child(Textarea::new(&self.home_input).appearance(false)))
+            .child(
+                div()
+                    .pl(px(12.))
+                    .pr(px(10.))
+                    .pb(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(self.scope_toggles(t, cx))
+                    .child(div().flex_1())
+                    .child(self.send_button(t, "home-send", 34., self.home_input.clone(), cx)),
+            );
+        let chips = div().w_full().max_w(px(720.)).pt(px(16.)).flex().flex_wrap().justify_center().gap(px(8.)).children(
+            SUGGESTIONS.into_iter().enumerate().map(|(i, (glyph, text))| {
+                div()
+                    .id(("chip", i))
+                    .h(px(30.))
+                    .pl(px(11.))
+                    .pr(px(13.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded_full()
+                    .bg(t.page.opacity(0.6))
+                    .border_1()
+                    .border_color(t.text.opacity(0.09))
+                    .text_size(px(13.))
+                    .text_color(t.text2)
+                    .hover(|s| s.text_color(t.text).border_color(t.text.opacity(0.16)))
+                    .cursor_pointer()
+                    .child(div().text_size(px(12.)).opacity(0.8).child(glyph))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| this.send_suggestion(text, window, cx)))
+            }),
+        );
+        div()
+            .size_full()
+            .relative()
+            .bg(t.page)
+            .child(moonrise::background(self.sky.clone(), time, energy, t.dark))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .px(px(48.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .pb(px(24.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().mb(px(6.)).size(px(26.)).rounded_full().bg(t.text))
+                            .child(div().text_size(px(30.)).font_weight(FontWeight::SEMIBOLD).child(self.greeting(cx)))
+                            .child(div().text_size(px(13.5)).text_color(t.text2.opacity(0.85)).child(self.subtitle(cx))),
+                    )
+                    .child(ask_box)
+                    .child(chips)
+                    .child(div().flex_1())
+                    .child(div().flex_1()),
+            )
+            .into_any_element()
+    }
+
+    fn render_turn(&self, t: &Theme, turn: &Turn, running: bool, cx: &mut Context<Self>) -> AnyElement {
+        if turn.role == Role::User {
+            return div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .pl(px(120.))
+                .child(div().px(px(18.)).py(px(11.)).rounded(px(22.)).bg(t.muted).text_size(px(15.)).child(turn.text.clone()))
+                .into_any_element();
+        }
+        let expanded = self.expanded.contains(&turn.id);
+        let copied = self.copied.contains(&turn.id);
+        let (tid, cid) = (turn.id.clone(), turn.id.clone());
+        let text = turn.text.clone();
+        let steps = (!turn.tools.is_empty() || running).then(|| {
+            div()
+                .id(SharedString::from(format!("steps-{}", turn.id)))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .text_size(px(13.5))
+                .text_color(t.text3)
+                .cursor_pointer()
+                .child(if running && turn.text.is_empty() { "◌" } else { "⌕" })
+                .child(step_summary(turn, running))
+                .when(!turn.tools.is_empty(), |d| d.child(div().text_size(px(10.)).child(if expanded { "˄" } else { "˅" })))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded.remove(&tid) {
+                        this.expanded.insert(tid.clone());
+                    }
+                    cx.notify();
+                }))
+        });
+        let color = if turn.failed { t.destructive } else if running { t.text3 } else { t.text };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(steps)
+            .when(expanded, |d| {
+                d.child(
+                    div()
+                        .pl(px(20.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(turn.tools.iter().map(|x| div().text_size(px(13.)).text_color(t.text3).child(format!("· {}", tool_label(x))))),
+                )
+            })
+            .when(!turn.text.is_empty(), |d| {
+                d.child(
+                    TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone())
+                        .text_size(px(15.))
+                        .text_color(color)
+                        .selectable(true),
+                )
+            })
+            .when(!running && !turn.text.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .child(icon_button(t, SharedString::from(format!("copy-{}", turn.id)), if copied { "✓" } else { "⧉" }, cx.listener(move |this, _, _, cx| {
+                            copy(&text, cx);
+                            this.copied.insert(cid.clone());
+                            cx.notify();
+                        })))
+                        .child(icon_button(t, SharedString::from(format!("retry-{}", turn.id)), "↻", cx.listener(|this, _, _, cx| this.retry(cx)))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_draft(&self, t: &Theme, item: &OutboxItem) -> AnyElement {
+        let email = item.envelope.is_some();
+        let network = item.network.clone().unwrap_or_default();
+        let info = SourceInfo::of(
+            &format!("{network} · {}", item.conversation_title),
+            if email { AccountKind::Email } else { AccountKind::Matrix },
+            if email { &item.account_id } else { &network },
+            "#8A8A8A",
+        );
+        let title = if info.title.is_empty() { item.conversation_title.clone() } else { info.title.clone() };
+        let subtitle = item.envelope.as_ref().map_or(info.name.clone(), |e| format!("{} · {}", info.name, e.subject));
+        let (open_m, rej_m, ok_m) = (self.model.clone(), self.model.clone(), self.model.clone());
+        let (external, rej_id, ok_id) = (item.conversation_external_id.clone(), item.id.clone(), item.id.clone());
+        div()
+            .w_full()
+            .rounded(px(18.))
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(avatar(t, &title, &item.conversation_external_id, 30., None))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(div().truncate().text_size(px(12.5)).text_color(t.text3).child(subtitle)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("open-{}", item.id)))
+                            .text_size(px(13.))
+                            .text_color(t.text2)
+                            .cursor_pointer()
+                            .child("Open chat")
+                            .on_click(move |_, _, cx| {
+                                let id = open_m.read(cx).items.iter().find(|i| i.conversation.external_id == external).map(|i| i.conversation.id.clone());
+                                if let Some(id) = id {
+                                    open_m.update(cx, |m, cx| {
+                                        m.mode = Mode::Inbox;
+                                        m.select(&id, cx);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(58.))
+                    .pr(px(16.))
+                    .py(px(12.))
+                    .bg(t.hover)
+                    .border_t_1()
+                    .border_color(t.divider)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().text_size(px(12.)).text_color(t.text3).child("Draft"))
+                            .child(div().text_size(px(15.)).child(item.body.clone())),
+                    )
+                    .child(pill(t, SharedString::from(format!("discard-{}", item.id)), "Discard", false).on_click(move |_, _, cx| {
+                        let id = rej_id.clone();
+                        rej_m.update(cx, |m, cx| m.reject(&id, cx));
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("send-{}", item.id)))
+                            .px(px(16.))
+                            .py(px(7.))
+                            .rounded_full()
+                            .bg(t.primary)
+                            .text_color(t.primary_fg)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .child("Send")
+                            .on_click(move |_, _, cx| {
+                                let id = ok_id.clone();
+                                ok_m.update(cx, |m, cx| m.approve(id, cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_conversation(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.home_rendered = None;
+        let a = self.assistant(cx);
+        let (turns, running) = {
+            let a = a.read(cx);
+            (a.turns.clone(), a.running)
+        };
+        let last_id = turns.last().map(|t| t.id.clone());
+        let pending: Vec<OutboxItem> = self.model.read(cx).pending_outbox().cloned().collect();
+        let rendered: Vec<AnyElement> =
+            turns.iter().map(|turn| self.render_turn(t, turn, running && last_id.as_deref() == Some(turn.id.as_str()), cx)).collect();
+        let drafts: Vec<AnyElement> = pending.iter().map(|p| self.render_draft(t, p)).collect();
+        let send_all = (pending.len() > 1).then(|| {
+            let ids: Vec<String> = pending.iter().map(|p| p.id.clone()).collect();
+            let model = self.model.clone();
+            pill(t, "send-all".into(), format!("Send all {}", ids.len()), true).on_click(move |_, _, cx| {
+                for id in &ids {
+                    model.update(cx, |m, cx| m.approve(id.clone(), cx));
+                }
+            })
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.page)
+            .child(
+                div().id("assistant-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .w_full()
+                            .max_w(px(780.))
+                            .px(px(24.))
+                            .pt(px(30.))
+                            .pb(px(20.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(18.))
+                            .children(rendered)
+                            .when(!drafts.is_empty(), |d| d.child(div().flex().flex_col().gap(px(10.)).children(drafts))),
+                    ),
+                ),
+            )
+            .child(
+                div().w_full().flex().justify_center().px(px(24.)).pt(px(8.)).pb(px(22.)).child(
+                    div()
+                        .w_full()
+                        .max_w(px(780.))
+                        .pl(px(20.))
+                        .pr(px(8.))
+                        .py(px(8.))
+                        .rounded(px(28.))
+                        .bg(t.field)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().text_size(px(15.)).child(Textarea::new(&self.followup).appearance(false)))
+                        .children(send_all)
+                        .child(self.send_button(t, "followup-send", 38., self.followup.clone(), cx)),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for AssistantView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        if self.assistant(cx).read(cx).turns.is_empty() { self.render_home(&t, cx) } else { self.render_conversation(&t, cx) }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn conv(kind: AccountKind) -> Conversation {
+        Conversation {
+            id: "c1".into(),
+            account_id: "a1".into(),
+            kind,
+            external_id: "!room:example.org".into(),
+            title: "WhatsApp · Priya Raman".into(),
+            participants: vec![],
+            last_activity: 0,
+            unread_count: 0,
+            archived: false,
+            muted: false,
+        }
+    }
+
+    #[test]
+    fn stream_args_match_swift() {
+        let args = stream_args("hi", "/u/.local/bin/omnibox", None);
+        assert_eq!(&args[..5], ["-p", "hi", "--output-format", "stream-json", "--verbose"]);
+        assert_eq!(
+            &args[5..15],
+            [
+                "--setting-sources",
+                "project",
+                "--strict-mcp-config",
+                "--mcp-config",
+                r#"{"mcpServers":{"omnibox":{"command":"/u/.local/bin/omnibox","args":["mcp"]}}}"#,
+                "--tools",
+                "",
+                "--allowedTools",
+                "mcp__omnibox",
+                "--append-system-prompt",
+            ]
+        );
+        assert_eq!(args[15], SYSTEM_PROMPT);
+        assert_eq!(args.len(), 16);
+        let resumed = stream_args("hi", "/x", Some("sess-1"));
+        assert_eq!(&resumed[16..], ["--resume", "sess-1"]);
+        let one = oneshot_args("sum", "/x");
+        assert_eq!(&one[..4], ["-p", "sum", "--output-format", "text"]);
+        assert_eq!(one.len(), 15);
+        assert!(!one.contains(&"--verbose".to_string()));
+    }
+
+    #[test]
+    fn system_prompt_lines() {
+        let lines: Vec<&str> = SYSTEM_PROMPT.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("You are the assistant inside Birdsong, Chang's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, Discord,"));
+        assert!(lines[0].ends_with("never call it Omnibox."));
+        assert!(lines[2].contains("Drafts window, and Chang approves every send"));
+        assert_eq!(lines[4], "Be brief. After drafting, say in one line what you queued and to whom. Write drafts in Chang's casual voice unless told otherwise.");
+        assert!(!SYSTEM_PROMPT.ends_with('\n'));
+    }
+
+    #[test]
+    fn scope_notes() {
+        let set = |s: &[Scope]| s.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(scope_note(&set(&[Scope::Chats, Scope::Mail])), "");
+        assert_eq!(scope_note(&set(&[Scope::Chats])), "(Only look at chats, not mail.)\n");
+        assert_eq!(scope_note(&set(&[Scope::Mail, Scope::Drafts])), "(Only look at mail, not chats. Draft a reply for each thing that needs one.)\n");
+        assert_eq!(scope_note(&set(&[])), "");
+    }
+
+    const FIXTURE: &str = r#"{"type":"system","subtype":"init","session_id":"s-42","tools":["mcp__omnibox__list_chats"]}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Checking your chats."},{"type":"tool_use","id":"t1","name":"mcp__omnibox__list_chats","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"..."}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__omnibox__read_chat","input":{"id":"!a:b"}},{"type":"tool_use","id":"t3","name":"mcp__omnibox__draft_message","input":{}}]}}
+not json
+{"type":"assistant","message":{"content":[{"type":"text","text":"Queued a reply to Sam."}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Queued a reply to Sam.","session_id":"s-42"}"#;
+
+    #[test]
+    fn parses_stream_fixture() {
+        let mut turn = Turn::new(Role::Assistant, "");
+        let mut sid = None;
+        let mut events = vec![];
+        for line in FIXTURE.lines() {
+            for ev in parse_line(line) {
+                if let StreamEvent::Result { session_id: Some(s), .. } = &ev {
+                    sid = Some(s.clone());
+                }
+                apply(&mut turn, &ev);
+                events.push(ev);
+            }
+        }
+        assert_eq!(turn.text, "Checking your chats.\n\nQueued a reply to Sam.");
+        assert_eq!(turn.tools, ["list_chats", "read_chat", "draft_message"]);
+        assert!(!turn.failed);
+        assert_eq!(sid.as_deref(), Some("s-42"));
+        assert_eq!(events.iter().filter(|e| **e == StreamEvent::ToolResult).count(), 1);
+        assert!(step_summary(&turn, true).starts_with("Read 1 chat, drafted 1 reply…"));
+        finish(&mut turn, 0, "");
+        assert!(step_summary(&turn, false).starts_with("Read 1 chat, drafted 1 reply · "));
+    }
+
+    #[test]
+    fn error_results_and_exits() {
+        let mut turn = Turn::new(Role::Assistant, "");
+        for ev in parse_line(r#"{"type":"result","is_error":true,"result":"Credit balance is too low","session_id":"s-1"}"#) {
+            apply(&mut turn, &ev);
+        }
+        assert_eq!(turn.text, "Credit balance is too low");
+        assert!(turn.failed);
+        let ok = parse_line(r#"{"type":"result","is_error":false,"result":"done"}"#);
+        assert_eq!(ok, [StreamEvent::Result { session_id: None, error: None }]);
+
+        let mut empty = Turn::new(Role::Assistant, "");
+        finish(&mut empty, 0, "");
+        assert_eq!(empty.text, "(no reply)");
+        assert!(!empty.failed);
+        let mut killed = Turn::new(Role::Assistant, "");
+        finish(&mut killed, 15, "  ");
+        assert_eq!(killed.text, "Claude stopped (exit 15).");
+        assert!(killed.failed);
+        let mut stderr = Turn::new(Role::Assistant, "");
+        finish(&mut stderr, 1, "Not logged in\n");
+        assert_eq!(stderr.text, "Not logged in");
+        assert!(stderr.finished_at.is_some());
+    }
+
+    #[test]
+    fn step_summaries() {
+        let mut turn = Turn::new(Role::Assistant, "");
+        assert_eq!(step_summary(&turn, true), "Thinking");
+        assert_eq!(step_summary(&turn, false), "Looked around");
+        turn.tools = ["list_chats", "list_mail", "list_events", "mark_read"].map(String::from).to_vec();
+        assert_eq!(step_summary(&turn, false), "Checked chats, checked mail, checked your calendar, marked as read");
+        turn.tools = ["read_mail", "read_mail", "draft_email_reply", "draft_email"].map(String::from).to_vec();
+        turn.finished_at = Some(turn.started_at + chrono::Duration::milliseconds(2340));
+        assert_eq!(step_summary(&turn, false), "Read 2 emails, drafted 2 replies · 2.3s");
+        assert_eq!(tool_label("draft_email"), "Drafted a reply");
+        assert_eq!(tool_label("list_events"), "Checked calendar");
+        assert_eq!(tool_label("search"), "search");
+        assert_eq!(tool_label("get_thing"), "get thing");
+    }
+
+    #[test]
+    fn conversation_prompts() {
+        let chat = conv(AccountKind::Matrix);
+        assert_eq!(
+            summary_prompt(&chat),
+            "Summarize my chat \"WhatsApp · Priya Raman\" (id !room:example.org) in two or three plain sentences: what is going on, and whether anything is waiting on me. No lists, no headings, no drafts."
+        );
+        assert!(summary_prompt(&conv(AccountKind::Email)).starts_with("Summarize my email thread \""));
+        assert_eq!(
+            suggest_prompt(&chat),
+            "Read the chat with id !room:example.org (WhatsApp · Priya Raman) and draft one short reply in my voice with draft_message. Don't explain, just queue the draft."
+        );
+        assert_eq!(about_prompt("Priya Raman", "!room:example.org", "when is it?"), "About my conversation Priya Raman (chat id !room:example.org): when is it?");
+    }
+
+    #[test]
+    fn history_round_trips_swift_format() {
+        let swift = r#"[{"id":"0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0","title":"Who is waiting on me?","updatedAt":"2026-11-09T18:04:05Z","sessionID":"s-9","turns":[{"id":"11111111-2222-3333-4444-555555555555","role":"user","text":"Who is waiting on me?","tools":[],"failed":false,"startedAt":"2026-11-09T18:03:58Z"},{"id":"66666666-7777-8888-9999-000000000000","role":"assistant","text":"Sam asked about Friday.","tools":["list_chats"],"failed":false,"startedAt":"2026-11-09T18:03:58Z","finishedAt":"2026-11-09T18:04:05Z"}]}]"#;
+        let history = decode_history(swift.as_bytes());
+        assert_eq!(history.len(), 1);
+        let s = &history[0];
+        assert_eq!(s.session_id.as_deref(), Some("s-9"));
+        assert_eq!(s.turns[1].role, Role::Assistant);
+        assert!(s.turns[0].finished_at.is_none());
+        let encoded = serde_json::to_string(&history).unwrap();
+        assert!(encoded.contains(r#""updatedAt":"2026-11-09T18:04:05Z""#));
+        assert!(encoded.contains(r#""sessionID":"s-9""#));
+        assert!(encoded.contains(r#""finishedAt":"2026-11-09T18:04:05Z""#));
+        assert!(!encoded.contains(r#""finishedAt":null"#));
+        assert_eq!(decode_history(encoded.as_bytes()), history);
+        assert!(decode_history(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn groups_history_by_day() {
+        let now = Local::now();
+        assert_eq!(group_label(now.with_timezone(&Utc), now), "Today");
+        assert_eq!(group_label((now - chrono::Duration::days(1)).with_timezone(&Utc), now), "Yesterday");
+        assert_eq!(group_label((now - chrono::Duration::days(9)).with_timezone(&Utc), now), "Earlier");
+    }
+
+    #[test]
+    fn ids_look_like_swift_uuids() {
+        let id = new_id();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id, id.to_uppercase());
+    }
+}

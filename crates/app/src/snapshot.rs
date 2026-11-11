@@ -71,6 +71,34 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(300).await;
         shot("6-chat-dark", cx);
+        let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+        cx.update(|cx| crate::assistant::new_ask(&model, cx));
+        wait(600).await;
+        refresh(cx);
+        wait(300).await;
+        shot("7-assistant-home", cx);
+        cx.update(|cx| crate::assistant::seed_preview(&model, cx));
+        wait(500).await;
+        refresh(cx);
+        wait(300).await;
+        shot("8-assistant", cx);
+        model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+        wait(500).await;
+        let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
+        if let Some(id) = first {
+            model.update(cx, |m, cx| m.select(&id, cx));
+        }
+        wait(500).await;
+        cx.update(|cx| crate::assistant::seed_summary(&model, cx));
+        refresh(cx);
+        wait(300).await;
+        shot("9-summary", cx);
+        let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
+        cx.update(|cx| crate::assistant::new_ask(&model, cx));
+        wait(500).await;
+        refresh(cx);
+        wait(300).await;
+        shot("10-assistant-home-dark", cx);
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();

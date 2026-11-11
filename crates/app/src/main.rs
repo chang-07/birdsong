@@ -1,5 +1,7 @@
+mod assistant;
 mod format;
 mod model;
+mod moonrise;
 mod palette;
 #[cfg(feature = "snapshot")]
 mod snapshot;
@@ -53,6 +55,7 @@ fn main() {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
+        assistant::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus(vec![Menu { name: "Birdsong".into(), items: vec![MenuItem::action("Quit Birdsong", Quit)], disabled: false }]);

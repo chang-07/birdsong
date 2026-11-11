@@ -19,16 +19,18 @@ parking_lot.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
 
 [features]
-snapshot = ["dep:gpui-pre", "dep:gpui-pre-macos", "dep:image"]
+snapshot = ["dep:gpui-pre", "dep:gpui-pre-macos"]
 
 [dependencies.image]
 version = "0.25"
-optional = true
 default-features = false
 features = ["png"]
 

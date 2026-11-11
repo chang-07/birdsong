@@ -1,0 +1,366 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::*;
+
+struct Bird {
+    x: f64,
+    y: f64,
+    size: f64,
+    speed: f64,
+    phase: f64,
+    flap_rate: f64,
+    group: u64,
+}
+
+const CRATERS: [(f64, f64, f64); 5] = [(-0.3, -0.2, 0.22), (0.25, 0.1, 0.16), (-0.05, 0.4, 0.13), (0.35, -0.35, 0.1), (-0.45, 0.25, 0.09)];
+
+fn bayer() -> Vec<f32> {
+    let base = [[0usize, 2], [3, 1]];
+    let mut b: Vec<Vec<usize>> = base.iter().map(|r| r.to_vec()).collect();
+    let mut n = 2;
+    while n < 8 {
+        let next: Vec<Vec<usize>> = (0..n * 2)
+            .map(|y| {
+                (0..n * 2)
+                    .map(|x| {
+                        let inner = b.get(y % n).and_then(|r| r.get(x % n)).copied().unwrap_or(0);
+                        let outer = base.get(y / n).and_then(|r| r.get(x / n)).copied().unwrap_or(0);
+                        4 * inner + outer
+                    })
+                    .collect()
+            })
+            .collect();
+        b = next;
+        n *= 2;
+    }
+    b.into_iter().flatten().map(|v| (v as f32 + 0.5) / 64.).collect()
+}
+
+fn hash(x: f64, y: f64) -> f64 {
+    let h = (x * 127.1 + y * 311.7).sin() * 43758.5453;
+    h - h.floor()
+}
+
+pub struct Sky {
+    cols: usize,
+    rows: usize,
+    buf: Vec<f32>,
+    stars: Vec<Option<u8>>,
+    birds: Vec<Bird>,
+    next_group: u64,
+    big_x: Option<f64>,
+    last: Option<f64>,
+    energy: f64,
+    rng: u64,
+    bayer: Vec<f32>,
+    image: Option<Arc<RenderImage>>,
+}
+
+pub struct Frame {
+    pub pixels: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sky {
+    pub fn new() -> Self {
+        Self {
+            cols: 0,
+            rows: 0,
+            buf: vec![],
+            stars: vec![],
+            birds: vec![],
+            next_group: 0,
+            big_x: None,
+            last: None,
+            energy: 0.,
+            rng: 0x9E37_79B9_7F4A_7C15,
+            bayer: bayer(),
+            image: None,
+        }
+    }
+
+    fn random(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.random()
+    }
+
+    pub fn render(&mut self, width_px: f32, height_px: f32, scale: f32, t: f64, target: f64, dark: bool) -> Option<Frame> {
+        if !(width_px > 10. && height_px > 10. && width_px.is_finite() && height_px.is_finite()) {
+            return None;
+        }
+        let cell_pts = (width_px / scale / 460.).max(2.);
+        let k = ((cell_pts * scale).round() as usize).max(1);
+        let c = (width_px / k as f32).ceil() as usize;
+        let r = (height_px / k as f32).ceil() as usize;
+        if c != self.cols || r != self.rows {
+            self.resize(c, r);
+        }
+        let dt = self.last.map_or(1. / 30., |l| (t - l).clamp(0., 0.05));
+        self.last = Some(t);
+        self.energy += (target - self.energy) * (dt * 3.).min(1.);
+        self.fill_sky(t);
+        self.step_birds(dt, t);
+        Some(self.shade(dark, k))
+    }
+
+    fn resize(&mut self, c: usize, r: usize) {
+        self.cols = c;
+        self.rows = r;
+        self.buf = vec![0.; c * r];
+        self.stars = (0..r)
+            .flat_map(|y| {
+                (0..c).map(move |x| {
+                    let (fx, fy) = (x as f64, y as f64);
+                    (hash(fx, fy) > 0.994).then(|| ((hash(fy, fx) * 30.) as u8) & 7)
+                })
+            })
+            .collect();
+        self.birds.clear();
+        self.big_x = None;
+    }
+
+    fn fill_sky(&mut self, t: f64) {
+        let (cols, rows, e) = (self.cols, self.rows, self.energy);
+        let (mx, my) = (cols as f64 * 0.74, rows as f64 * 0.30);
+        let radius = rows as f64 * 0.17 * (1. + e * 0.06);
+        let reach = radius * 4.;
+        let pulse: Vec<f64> = (0..8).map(|i| 0.55 + 0.4 * (t * 2. + i as f64 * 3.7).sin()).collect();
+        for (y, (row, stars)) in self.buf.chunks_exact_mut(cols).zip(self.stars.chunks_exact(cols)).enumerate() {
+            let dy = y as f64 - my;
+            let sky = 0.10 * (1. - y as f64 / rows as f64);
+            for (x, (cell, star)) in row.iter_mut().zip(stars).enumerate() {
+                let mut v = sky;
+                if let Some(p) = star {
+                    v += pulse.get(*p as usize).copied().unwrap_or(0.);
+                }
+                let dx = x as f64 - mx;
+                if dx.abs() < reach && dy.abs() < reach {
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d < radius {
+                        let mut m = 0.95 - 0.35 * (d / radius).powi(3);
+                        for (cx, cy, cr) in CRATERS {
+                            let (qx, qy) = (dx / radius - cx, dy / radius - cy);
+                            let q = (qx * qx + qy * qy).sqrt() / cr;
+                            if q < 1. {
+                                m -= 0.22 * (1. - q * q);
+                            }
+                        }
+                        v = m;
+                    } else {
+                        v += 0.32 * (-(d - radius) / (radius * 0.55)).exp();
+                    }
+                }
+                *cell = v.clamp(0., 1.) as f32;
+            }
+        }
+    }
+
+    fn spawn_group(&mut self, start: Option<f64>) {
+        let depth = self.random();
+        let s = 5. + 7. * depth;
+        let n = 3 + (self.random() * 5.) as usize;
+        let y = self.rows as f64 * (0.08 + self.uniform(0., 0.62));
+        let v = 20. * (0.55 + depth * 0.7) * self.cols as f64 / 200.;
+        let group = self.next_group;
+        self.next_group += 1;
+        for j in 0..n {
+            let side = if j == 0 { 0. } else { (if j % 2 == 1 { 1. } else { -1. }) * (j as f64 / 2.).ceil() };
+            let jitter = self.uniform(-0.5, 0.5);
+            let size = s * self.uniform(0.9, 1.1);
+            let phase = self.uniform(0., std::f64::consts::TAU);
+            let flap = 5.5 + self.uniform(0., 2.) - depth * 1.5;
+            self.birds.push(Bird {
+                x: start.unwrap_or(-s * 3.) - side.abs() * s * 2.2,
+                y: y + side * s * 1.3 + jitter * s * 0.6,
+                size,
+                speed: v,
+                phase,
+                flap_rate: flap,
+                group,
+            });
+        }
+    }
+
+    fn step_birds(&mut self, dt: f64, t: f64) {
+        let e = self.energy;
+        let cols = self.cols as f64;
+        if self.birds.is_empty() {
+            for _ in 0..3 {
+                let start = self.uniform(0., cols);
+                self.spawn_group(Some(start));
+            }
+        }
+        let sp = 1. + e * 1.6;
+        let mut cuts = Vec::with_capacity(self.birds.len() + 1);
+        for b in &mut self.birds {
+            b.x += b.speed * dt * sp;
+            b.y += (t * 0.9 + b.phase).sin() * b.size * 0.012;
+            cuts.push((b.x, b.y, b.size, (t * b.flap_rate * (1. + e * 0.6) + b.phase).sin()));
+        }
+        for (x, y, s, flap) in cuts {
+            self.cut(x, y, s, flap);
+        }
+        let gone: HashSet<u64> = self.birds.iter().filter(|b| b.x - b.size * 4. > cols).map(|b| b.group).collect();
+        if !gone.is_empty() {
+            self.birds.retain(|b| b.x - b.size * 4. <= cols);
+            for _ in &gone {
+                self.spawn_group(None);
+            }
+        }
+        let want = 3 + (e * 3.).round() as usize;
+        let groups: HashSet<u64> = self.birds.iter().map(|b| b.group).collect();
+        if groups.len() < want && self.random() < dt * 0.6 {
+            self.spawn_group(None);
+        }
+        let s = self.rows as f64 * 0.13;
+        let mut x = self.big_x.unwrap_or(cols * 0.3);
+        x += dt * cols / 36. * (1. + e * 1.4);
+        if x - s * 2. > cols {
+            x = -s * 2.;
+        }
+        self.big_x = Some(x);
+        let y = self.rows as f64 * (0.30 + 0.05 * (t * 0.4).sin());
+        self.cut(x, y, s, (t * 2.2 * (1. + e * 0.8)).sin());
+    }
+
+    fn cut(&mut self, cx: f64, cy: f64, s: f64, flap: f64) {
+        let (cols, rows) = (self.cols as f64, self.rows as f64);
+        let x0 = (cx - s - 1.).floor().max(0.);
+        let x1 = (cx + s + 1.).ceil().min(cols - 1.);
+        let y0 = (cy - s * 0.75).floor().max(0.);
+        let y1 = (cy + s * 0.6).ceil().min(rows - 1.);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        for y in y0 as usize..=y1 as usize {
+            for x in x0 as usize..=x1 as usize {
+                let dx = x as f64 + 0.5 - cx;
+                let dy = y as f64 + 0.5 - cy;
+                let u = dx.abs() / s;
+                let mut inside = false;
+                if u <= 1. {
+                    let yc = -flap * s * 0.42 * u.powf(1.3) - (1. - flap * flap) * s * 0.10 * (std::f64::consts::PI * u).sin() + s * 0.04;
+                    let th = s * 0.17 * (1. - u).powf(0.6) + 0.55;
+                    inside = (dy - yc).abs() < th / 2.;
+                }
+                if !inside {
+                    let (bx, by) = (dx / (s * 0.11), (dy - s * 0.06) / (s * 0.21));
+                    let (hx, hy) = (dx / (s * 0.075), (dy + s * 0.13) / (s * 0.075));
+                    inside = bx * bx + by * by < 1. || hx * hx + hy * hy < 1.;
+                }
+                if inside && let Some(v) = self.buf.get_mut(y * self.cols + x) {
+                    *v = -1.;
+                }
+            }
+        }
+    }
+
+    fn shade(&self, dark: bool, k: usize) -> Frame {
+        let bg: [f32; 3] = if dark { [6., 6., 8.] } else { [250., 250., 250.] };
+        let ink: [f32; 3] = if dark { [228., 228., 228.] } else { [72., 72., 78.] };
+        let grid_rgb: f32 = if dark { 0. } else { 255. };
+        let levels = 4f32;
+        let grid = k >= 4;
+        let (cols, rows) = (self.cols, self.rows);
+        let width = cols * k;
+        let stride = width * 4;
+        let mut pixels = vec![255u8; stride * rows * k];
+        let mut line = vec![255u8; stride];
+        let mut grid_line = vec![255u8; stride];
+        let mut out_rows = pixels.chunks_exact_mut(stride);
+        let blend = |v: f32| (v * 0.4 + grid_rgb * 0.6) as u8;
+        for (y, row) in self.buf.chunks_exact(cols).enumerate() {
+            for (x, (v, (px, gpx))) in row.iter().zip(line.chunks_exact_mut(k * 4).zip(grid_line.chunks_exact_mut(k * 4))).enumerate() {
+                let mut shade = 0f32;
+                if *v > 0. {
+                    let b = self.bayer.get((y & 7) * 8 + (x & 7)).copied().unwrap_or(0.5);
+                    shade = (v * levels + b).floor().min(levels) / levels * 0.85;
+                }
+                let rgb = [0, 1, 2].map(|i| bg.get(i).copied().unwrap_or(0.) + (ink.get(i).copied().unwrap_or(0.) - bg.get(i).copied().unwrap_or(0.)) * shade);
+                let [r, g, b] = rgb;
+                let last_col = grid && x + 1 < cols;
+                for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let edge = last_col && i + 1 == k;
+                    let (pr, pg, pb) = if edge { (blend(r), blend(g), blend(b)) } else { (r as u8, g as u8, b as u8) };
+                    *p = [pb, pg, pr, 255];
+                }
+                for p in gpx.as_chunks_mut::<4>().0 {
+                    *p = [blend(b), blend(g), blend(r), 255];
+                }
+            }
+            let last_row = grid && y + 1 < rows;
+            for py in 0..k {
+                if let Some(dst) = out_rows.next() {
+                    dst.copy_from_slice(if last_row && py + 1 == k { &grid_line } else { &line });
+                }
+            }
+        }
+        Frame { pixels, width, height: rows * k }
+    }
+}
+
+pub fn background(sky: Rc<RefCell<Sky>>, time: f64, energy: f64, dark: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let scale = window.scale_factor();
+            let w = bounds.size.width.to_f64() as f32 * scale;
+            let h = bounds.size.height.to_f64() as f32 * scale;
+            let mut sky = sky.borrow_mut();
+            let Some(frame) = sky.render(w, h, scale, time, energy, dark) else { return };
+            let (fw, fh) = (frame.width, frame.height);
+            let Some(buffer) = image::RgbaImage::from_raw(fw as u32, fh as u32, frame.pixels) else { return };
+            let render = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+            let image_bounds = Bounds::new(bounds.origin, size(px(fw as f32 / scale), px(fh as f32 / scale)));
+            let _ = window.paint_image(bounds, image_bounds, Corners::default(), render.clone(), 0, false);
+            if let Some(old) = sky.image.replace(render) {
+                let _ = window.drop_image(old);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn renders_device_sized_frames() {
+        let mut sky = Sky::new();
+        let frame = sky.render(2000., 1200., 2., 14., 0., true);
+        let frame = frame.into_iter().next();
+        assert!(frame.is_some());
+        if let Some(f) = frame {
+            assert!(f.width >= 2000 && f.height >= 1200);
+            assert_eq!(f.pixels.len(), f.width * f.height * 4);
+            assert!(f.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 100));
+        }
+        assert!(sky.render(5., 5., 2., 14., 0., true).is_none());
+    }
+
+    #[test]
+    fn bayer_is_a_permutation() {
+        let mut v: Vec<u32> = bayer().iter().map(|b| (b * 64. - 0.5).round() as u32).collect();
+        v.sort_unstable();
+        assert_eq!(v, (0..64).collect::<Vec<_>>());
+    }
+}
