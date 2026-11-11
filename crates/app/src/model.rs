@@ -463,8 +463,12 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     while let Some(first) = events.recv().await {
         let mut changed = false;
         let mut statuses = Vec::new();
+        let mut delivered = Vec::new();
         let mut take = |ev: EngineEvent, changed: &mut bool| match ev {
-            EngineEvent::Changed(_) => *changed = true,
+            EngineEvent::Changed(id) => {
+                *changed = true;
+                delivered.extend(id);
+            }
             EngineEvent::Status { account_id, state, detail } => statuses.push((account_id, state, detail)),
         };
         take(first, &mut changed);
@@ -477,6 +481,7 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
                 m.engine.apply_status(&id, state, detail);
             }
             m.on_engine(changed, cx);
+            crate::notify::delivered(&m.store, std::mem::take(&mut delivered), cx);
         });
         if ok.is_err() {
             return;

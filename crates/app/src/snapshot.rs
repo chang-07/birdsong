@@ -66,6 +66,8 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             m.set_search(String::new(), cx);
             m.set_tab(Tab::Chats, cx);
         });
+        wait(500).await;
+        media_scenes(&dir, window, &model, cx).await;
         let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
         wait(500).await;
         refresh(cx);
@@ -74,4 +76,69 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+fn capture(dir: &std::path::Path, name: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
+    let path = dir.join(format!("{name}.png"));
+    let _ = window.update(cx, |_, w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+    });
+    let _ = window.update(cx, |_, w, _| match w.render_to_image() {
+        Ok(img) => {
+            if let Err(e) = img.save(&path) {
+                eprintln!("snapshot {name}: {e}");
+            }
+        }
+        Err(e) => eprintln!("snapshot {name}: {e:#}"),
+    });
+}
+
+async fn media_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    let avatars = birdsong_local::AvatarDirectory::shared();
+    let (handles, target) = model.read_with(cx, |m, _| {
+        let handles: Vec<String> = m.items.iter().map(|i| i.conversation.external_id.clone()).collect();
+        let target = m
+            .items
+            .iter()
+            .find(|i| i.conversation.participants.len() > 2)
+            .or_else(|| m.items.first())
+            .map(|i| i.conversation.id.clone());
+        (handles, target)
+    });
+    for h in handles {
+        avatars.register_image(&h, crate::fixtures::avatar_png(&h));
+    }
+    let Some(target) = target else { return };
+    model.update(cx, |m, cx| m.select(&target, cx));
+    wait(900).await;
+    let Some(image) = crate::fixtures::write_landscape(dir) else { return };
+    let photo = model.update(cx, |m, cx| {
+        let (conv, msgs) = m.thread.as_mut()?;
+        for p in conv.participants.iter().chain(msgs.iter().map(|x| &x.sender_handle)) {
+            avatars.register_image(p, crate::fixtures::avatar_png(p));
+        }
+        let base = msgs.iter().rev().find(|x| !x.outbound).or(msgs.last())?.clone();
+        let photo = crate::fixtures::photo_message(&base, &image)?;
+        msgs.push(photo.clone());
+        cx.notify();
+        photo.attachments.first().cloned()
+    });
+    wait(900).await;
+    capture(dir, "7-thread-media", window, cx);
+    if let Some(att) = photo
+        && let Some(media) = crate::media::ready(&att)
+    {
+        let _ = window.update(cx, |_, w, cx| crate::media::open_viewer(att, media, w, cx));
+        wait(400).await;
+        capture(dir, "8-image-viewer", window, cx);
+        cx.update(crate::media::close_viewer);
+    }
+    cx.update(crate::shortcuts::open);
+    wait(400).await;
+    capture(dir, "9-shortcuts", window, cx);
+    cx.update(crate::shortcuts::close);
+    wait(200).await;
 }

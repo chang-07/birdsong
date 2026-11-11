@@ -1,6 +1,15 @@
+mod avatar;
+mod components;
+#[cfg(feature = "snapshot")]
+mod fixtures;
 mod format;
+mod keymap;
+mod media;
 mod model;
+mod notify;
 mod palette;
+mod quill;
+mod shortcuts;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod sources;
@@ -55,8 +64,20 @@ fn main() {
         palette::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus(vec![Menu { name: "Birdsong".into(), items: vec![MenuItem::action("Quit Birdsong", Quit)], disabled: false }]);
+        shortcuts::bind_keys(cx);
+        cx.set_menus(vec![Menu {
+            name: "Birdsong".into(),
+            items: vec![
+                MenuItem::action("Keyboard Shortcuts…", keymap::ShowShortcuts),
+                MenuItem::separator(),
+                MenuItem::action("Quit Birdsong", Quit),
+            ],
+            disabled: false,
+        }]);
         let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
+        media::install(app_engine.runtime().clone(), cx);
+        keymap::install(model.clone(), cx);
+        notify::install(&model, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
