@@ -17,7 +17,6 @@ use crate::mime::{self, EmailAddress};
 use crate::oauth::{self, Secret};
 use crate::read_requests;
 
-const BLOCKED: [&str; 1] = ["discord"];
 
 #[derive(Debug, Clone)]
 pub struct ChatRow {
@@ -366,12 +365,7 @@ impl Commands {
             created_by: created_by.into(),
             envelope: None,
         })?;
-        let note = if BLOCKED.contains(&net.to_lowercase().as_str()) {
-            format!(" Note: {net} sends are blocked, so approval will refuse it.")
-        } else {
-            String::new()
-        };
-        Ok(format!("Queued draft {} [pending] to {net} · {title}. Not sent: Chang approves it in Birdsong's Drafts.{note}", item.id))
+        Ok(format!("Queued draft {} [pending] to {net} · {title}. Not sent: Chang approves it in Birdsong's Drafts.", item.id))
     }
 
     pub fn draft_email(&self, account: Option<&str>, to: &[String], cc: &[String], subject: &str, body: &str, created_by: &str) -> Res<String> {

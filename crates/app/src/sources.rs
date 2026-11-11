@@ -45,10 +45,6 @@ impl SourceInfo {
     pub fn network(item: &FeedItem) -> String {
         if item.conversation.kind == AccountKind::Email { "Mail".into() } else { Self::of_item(item).name }
     }
-
-    pub fn blocked_network(&self) -> bool {
-        self.name.eq_ignore_ascii_case("discord")
-    }
 }
 
 pub fn initials(name: &str) -> String {

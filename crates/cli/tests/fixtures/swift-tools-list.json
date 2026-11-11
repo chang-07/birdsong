@@ -145,7 +145,7 @@
    "name": "read_mail"
   },
   {
-   "description": "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from. Discord sends are always refused.",
+   "description": "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from.",
    "inputSchema": {
     "properties": {
      "body": {

@@ -26,6 +26,7 @@ pub const VARIANTS: [Variant; 7] =
     [Variant::Off, Variant::Glow, Variant::Dots, Variant::Horizon, Variant::Moon, Variant::Birds, Variant::Chunky];
 
 impl Variant {
+    #[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
     pub fn name(self) -> &'static str {
         match self {
             Variant::Off => "off",
@@ -61,6 +62,7 @@ pub fn variant() -> Variant {
     VARIANTS.get(VARIANT.load(Ordering::Relaxed) as usize).copied().unwrap_or(Variant::Off)
 }
 
+#[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
 pub fn set_variant(v: Variant) {
     let ix = VARIANTS.iter().position(|x| *x == v).unwrap_or(0);
     VARIANT.store(ix as u8, Ordering::Relaxed);

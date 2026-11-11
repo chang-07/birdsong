@@ -100,7 +100,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "draft_message",
-            "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from. Discord sends are always refused.",
+            "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from.",
             json!({"chat": chat_ref(), "body": prop("string", "Message text, in Chang's voice.", json!({}))}),
             &["chat", "body"],
         ),

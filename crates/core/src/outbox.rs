@@ -199,14 +199,9 @@ pub enum OutboxError {
     Dispatch(String),
 }
 
+#[derive(Default)]
 pub struct Policy {
     pub blocked_networks: Vec<String>,
-}
-
-impl Default for Policy {
-    fn default() -> Self {
-        Self { blocked_networks: vec!["discord".into()] }
-    }
 }
 
 impl Policy {

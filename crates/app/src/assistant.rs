@@ -44,7 +44,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "Their output carries the ids the next call needs; copy them exactly. Read with read_chat (id or name), ",
     "read_mail (account + uid, or message_id) and list_events. Read a thread before you summarize or answer it.\n",
     "You cannot send anything. draft_message, draft_email and draft_email_reply only queue a draft in Birdsong's ",
-    "Drafts window, and Chang approves every send; list_outbox shows the queue. Discord sends are always refused. ",
+    "Drafts window, and Chang approves every send; list_outbox shows the queue. ",
     "mark_read marks conversations read and never sends.\n",
     "If a tool reports no match or several, use the ids or closest matches it lists before asking Chang.\n",
     "Be brief. After drafting, say in one line what you queued and to whom. ",

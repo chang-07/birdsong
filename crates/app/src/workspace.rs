@@ -913,8 +913,6 @@ impl Workspace {
                 .into_any_element();
         };
         let email = conv.kind == AccountKind::Email;
-        let info = m.source_info(conv);
-        let blocked = info.blocked_network();
         let model = self.model.clone();
         let theme = *t;
         let thread = list(self.thread_list.clone(), move |ix, _, cx| {
@@ -950,18 +948,8 @@ impl Workspace {
                     .px(px(18.))
                     .pb(px(16.))
                     .pt(px(6.))
-                    .when(!blocked, |d| d.child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx)))
-                    .child(if blocked {
-                        div()
-                            .px(px(12.))
-                            .py(px(10.))
-                            .rounded(px(10.))
-                            .bg(t.field)
-                            .text_color(t.text3)
-                            .text_size(px(12.5))
-                            .child(format!("{} is read-only in Birdsong.", info.name))
-                            .into_any_element()
-                    } else {
+                    .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
+                    .child(
                         div()
                             .rounded(px(12.))
                             .border_1()
@@ -969,9 +957,8 @@ impl Workspace {
                             .bg(t.page)
                             .px(px(4.))
                             .py(px(2.))
-                            .child(Textarea::new(&self.composer).appearance(false))
-                            .into_any_element()
-                    }),
+                            .child(Textarea::new(&self.composer).appearance(false)),
+                    ),
             )
             .into_any_element()
     }
@@ -1046,7 +1033,6 @@ impl Workspace {
                         let (edit_id, edit_body) = (item.id.clone(), item.body.clone());
                         let editor = editing.as_ref().filter(|(id, _)| *id == item.id).map(|(_, s)| s.clone());
                         let is_editing = editor.is_some();
-                        let blocked = item.network.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("discord"));
                         div()
                             .p(px(12.))
                             .rounded(px(10.))
@@ -1095,7 +1081,7 @@ impl Workspace {
                                             this.model.update(cx, |m, cx| m.reject(&id, cx))
                                         },
                                     ))))
-                                    .when(!blocked && !is_editing, |d| {
+                                    .when(!is_editing, |d| {
                                         d.child(pill_button(t, SharedString::from(format!("ok-{}", item.id)), "Approve & send", true, cx.listener(
                                             move |this, _, _, cx| {
                                                 let id = approve_id.clone();

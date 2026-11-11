@@ -300,7 +300,7 @@ fn drafts_only_queue_and_never_send() {
     let b = ok(&env, "draft_message", json!({"chat_id": "!dc1:beeper.com", "message": "gg"}));
     assert_eq!(
         redact(&b),
-        "Queued draft <ID> [pending] to Discord · Gaming. Not sent: Chang approves it in Birdsong's Drafts. Note: Discord sends are blocked, so approval will refuse it."
+        "Queued draft <ID> [pending] to Discord · Gaming. Not sent: Chang approves it in Birdsong's Drafts."
     );
     let c = ok(&env, "draft_email", json!({"from": "work", "to": "a@x.example, b@y.example", "cc": ["c@z.example"], "subject": "Hi", "body": "Hello"}));
     assert_eq!(

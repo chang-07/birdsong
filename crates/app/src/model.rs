@@ -322,12 +322,6 @@ impl Model {
 
     pub fn send(&mut self, body: String, cx: &mut Context<Self>) {
         let Some(c) = self.selected_conversation() else { return };
-        let info = self.source_info(c);
-        if info.blocked_network() {
-            self.error = Some(format!("Sending on {} is turned off.", info.name));
-            cx.notify();
-            return;
-        }
         let id = c.id.clone();
         let engine = self.engine.clone();
         let rt = engine.runtime().clone();

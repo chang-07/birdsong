@@ -171,7 +171,6 @@ fn pinned_state_keys_and_paths() {
     assert_eq!(INITIAL_SYNC_FILTER, r#"{"room":{"timeline":{"limit":40},"state":{"lazy_load_members":true}}}"#);
     let dir = matrix::crypto_dir("matrix-changg-beeper-com");
     assert!(dir.ends_with("crypto/matrix-changg-beeper-com"));
-    assert_eq!(dispatch::BLOCKED_NETWORKS, &["discord"]);
 }
 
 #[test]
@@ -824,20 +823,18 @@ async fn beeper_backfill_maps_chats_messages_and_reactions() {
 }
 
 #[tokio::test]
-async fn discord_sends_are_blocked() {
+async fn discord_sends_go_through_after_approval() {
     home();
     let m = mock(beeper_handler("Discord")).await;
     let client = beeper::BeeperClient::new(&m.base, "btok");
-    let err = client.send("!c1:beeper.local", "nope", None).await.unwrap_err();
-    assert!(format!("{err}").contains("discord"));
     let item = birdsong_core::OutboxItem {
         id: "o1".into(),
         account_id: "beeper".into(),
         conversation_id: "c".into(),
         conversation_external_id: "!c1:beeper.local".into(),
         conversation_title: "Discord · x".into(),
-        network: Some("whatsapp".into()),
-        body: "nope".into(),
+        network: Some("Discord".into()),
+        body: "hey".into(),
         status: birdsong_core::OutboxStatus::Approved,
         created_by: "agent".into(),
         created_at: 0,
@@ -846,14 +843,10 @@ async fn discord_sends_are_blocked() {
         error: None,
         envelope: None,
     };
-    assert!(dispatch::dispatch(&item, Some(&client)).await.is_err());
-    let discord_item = birdsong_core::OutboxItem { network: Some("DISCORD".into()), ..item.clone() };
-    assert!(dispatch::dispatch(&discord_item, Some(&client)).await.is_err());
     assert!(dispatch::dispatch(&item, None).await.is_err());
-    assert!(m.log.lock().iter().all(|r| r.method != "POST"), "no message was posted");
-    assert_eq!(dispatch::blocked(Some(" Discord ")), Some("discord".into()));
-    assert_eq!(dispatch::blocked(Some("whatsapp")), None);
-    assert_eq!(dispatch::blocked(None), None);
+    dispatch::dispatch(&item, Some(&client)).await.unwrap();
+    let posted = m.log.lock().iter().filter(|r| r.method == "POST" && r.path.ends_with("/messages")).count();
+    assert_eq!(posted, 1);
 }
 
 #[test]

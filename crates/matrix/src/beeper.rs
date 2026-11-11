@@ -10,7 +10,6 @@ use reqwest::Method;
 use serde_json::{Value, json};
 
 use crate::avatars;
-use crate::dispatch;
 use crate::transport::read_limited;
 
 pub const KEYCHAIN_SERVICE: &str = "beeper-desktop-api";
@@ -333,10 +332,6 @@ impl BeeperClient {
     }
 
     pub async fn send(&self, chat_id: &str, text: &str, reply_to: Option<&str>) -> anyhow::Result<BeeperSendResult> {
-        let live = self.chat(chat_id).await?;
-        if let Some(net) = dispatch::blocked(live.network.as_deref()) {
-            anyhow::bail!("sending on {net} is blocked by policy");
-        }
         self.send_unchecked(chat_id, text, reply_to).await
     }
 
