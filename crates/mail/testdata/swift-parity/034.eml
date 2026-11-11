@@ -1,0 +1,16 @@
+Message-ID: <b2@x.test>
+Content-Type: multipart/alternative; boundary="b"
+
+--b
+Content-Type: text/plain; charset=utf-8
+
+Plain [link](https://example.test/x)
+
+
+
+end
+--b
+Content-Type: text/html
+
+<p>Html</p>
+--b--

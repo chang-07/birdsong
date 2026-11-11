@@ -1,0 +1,16 @@
+Message-ID: <b4@x.test>
+Content-Type: multipart/mixed; boundary=m
+
+--m
+Content-Type: text/plain
+Content-Transfer-Encoding: quoted-printable
+
+Soft=
+break =E2=9C=93
+--m
+Content-Type: application/pdf; name="f.pdf"
+Content-Disposition: attachment; filename="f.pdf"
+Content-Transfer-Encoding: base64
+
+aGVsbG8gd29ybGQ=
+--m--

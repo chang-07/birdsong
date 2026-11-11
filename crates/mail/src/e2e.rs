@@ -1,0 +1,528 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use birdsong_core::{
+    AccountConfig, Connector, ConnectorState, Context, EngineEvent, FeedQuery, MailEnvelope, Store,
+};
+use parking_lot::Mutex;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::connector::{CURSOR_HTML_BACKFILL, CURSOR_LASTUID, CURSOR_UIDVALIDITY, ImapConnector};
+use crate::credentials::tests::MemorySecrets;
+use crate::credentials::{ResolvedSecret, SecretStore};
+use crate::imap::ImapClient;
+use crate::net::Security;
+
+struct Msg {
+    uid: u32,
+    flags: Vec<String>,
+    raw: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Mailbox {
+    validity: u32,
+    next_uid: u32,
+    msgs: Vec<Msg>,
+    log: Vec<String>,
+    no_idle: bool,
+}
+
+impl Mailbox {
+    fn add(&mut self, raw: Vec<u8>, seen: bool) -> u32 {
+        self.next_uid += 1;
+        let flags = if seen { vec!["\\Seen".to_string()] } else { vec![] };
+        self.msgs.push(Msg { uid: self.next_uid, flags, raw });
+        self.next_uid
+    }
+}
+
+fn email(id: &str, refs: &[&str], from: &str, subject: &str, body: &str) -> Vec<u8> {
+    let mut h = format!(
+        "From: {from}\r\nTo: me@example.test\r\nSubject: {subject}\r\nDate: Tue, 3 Nov 2026 10:00:00 +0000\r\nMessage-ID: {id}\r\n"
+    );
+    if let Some(last) = refs.last() {
+        h.push_str(&format!("In-Reply-To: {last}\r\nReferences: {}\r\n", refs.join(" ")));
+    }
+    format!("{h}Content-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n").into_bytes()
+}
+
+fn seq_set(spec: &str, max: u32) -> Vec<u32> {
+    let val = |s: &str| if s == "*" { max } else { s.parse().unwrap_or(0) };
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        match part.split_once(':') {
+            Some((a, b)) => {
+                let (a, b) = (val(a), val(b));
+                out.extend(a.min(b)..=a.max(b));
+            }
+            None => out.push(val(part)),
+        }
+    }
+    out
+}
+
+async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let state = state.clone();
+            let push = push.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                w.write_all(b"* OK fake imap ready\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let (tag, rest) = line.split_once(' ').unwrap_or((&line, ""));
+                    state.lock().log.push(rest.to_string());
+                    let upper = rest.to_uppercase();
+                    let mut out: Vec<u8> = Vec::new();
+                    if upper.starts_with("LOGIN") {
+                        if rest.contains("\"pw\"") {
+                            out.extend(format!("{tag} OK logged in\r\n").bytes());
+                        } else {
+                            out.extend(format!("{tag} NO bad password\r\n").bytes());
+                        }
+                    } else if upper.starts_with("SELECT") {
+                        let s = state.lock();
+                        out.extend(
+                            format!(
+                                "* {} EXISTS\r\n* OK [UIDVALIDITY {}] ok\r\n{tag} OK [READ-WRITE] done\r\n",
+                                s.msgs.len(),
+                                s.validity
+                            )
+                            .bytes(),
+                        );
+                    } else if upper.starts_with("FETCH") || upper.starts_with("UID FETCH") {
+                        let by_uid = upper.starts_with("UID");
+                        let spec = rest.split(' ').nth(if by_uid { 2 } else { 1 }).unwrap().to_string();
+                        let s = state.lock();
+                        let max = if by_uid { s.msgs.last().map_or(0, |m| m.uid) } else { s.msgs.len() as u32 };
+                        for n in seq_set(&spec, max) {
+                            let found = if by_uid {
+                                s.msgs.iter().enumerate().find(|(_, m)| m.uid == n)
+                            } else {
+                                s.msgs.get((n as usize).wrapping_sub(1)).map(|m| (n as usize - 1, m))
+                            };
+                            if let Some((i, m)) = found {
+                                out.extend(
+                                    format!(
+                                        "* {} FETCH (UID {} FLAGS ({}) BODY[] {{{}}}\r\n",
+                                        i + 1,
+                                        m.uid,
+                                        m.flags.join(" "),
+                                        m.raw.len()
+                                    )
+                                    .bytes(),
+                                );
+                                out.extend(&m.raw);
+                                out.extend(b")\r\n");
+                            }
+                        }
+                        out.extend(format!("{tag} OK fetched\r\n").bytes());
+                    } else if upper.starts_with("UID SEARCH UID") {
+                        let spec = rest.split(' ').nth(3).unwrap();
+                        let s = state.lock();
+                        let max = s.msgs.last().map_or(0, |m| m.uid);
+                        let wanted = seq_set(spec, max);
+                        let hits: Vec<String> =
+                            s.msgs.iter().filter(|m| wanted.contains(&m.uid)).map(|m| m.uid.to_string()).collect();
+                        out.extend(format!("* SEARCH {}\r\n{tag} OK\r\n", hits.join(" ")).bytes());
+                    } else if upper.starts_with("UID SEARCH HEADER MESSAGE-ID") {
+                        let id = rest.rsplit(' ').next().unwrap().trim_matches('"');
+                        let s = state.lock();
+                        let needle = format!("Message-ID: {id}\r\n");
+                        let hits: Vec<String> = s
+                            .msgs
+                            .iter()
+                            .filter(|m| String::from_utf8_lossy(&m.raw).contains(&needle))
+                            .map(|m| m.uid.to_string())
+                            .collect();
+                        out.extend(format!("* SEARCH {}\r\n{tag} OK\r\n", hits.join(" ")).bytes());
+                    } else if upper.starts_with("UID STORE") {
+                        let uid: u32 = rest.split(' ').nth(2).unwrap().parse().unwrap();
+                        let mut s = state.lock();
+                        if let Some(m) = s.msgs.iter_mut().find(|m| m.uid == uid) {
+                            m.flags.push("\\Seen".into());
+                        }
+                        out.extend(format!("{tag} OK stored\r\n").bytes());
+                    } else if upper == "IDLE" && state.lock().no_idle {
+                        out.extend(format!("{tag} BAD IDLE not supported\r\n").bytes());
+                    } else if upper == "NOOP" {
+                        out.extend(format!("{tag} OK\r\n").bytes());
+                    } else if upper == "IDLE" {
+                        w.write_all(b"+ idling\r\n").await.unwrap();
+                        loop {
+                            tokio::select! {
+                                l = lines.next_line() => {
+                                    match l {
+                                        Ok(Some(l)) if l == "DONE" => break,
+                                        Ok(Some(_)) => {}
+                                        _ => return,
+                                    }
+                                }
+                                _ = push.notified() => {
+                                    let n = state.lock().msgs.len();
+                                    w.write_all(format!("* {n} EXISTS\r\n").as_bytes()).await.unwrap();
+                                }
+                            }
+                        }
+                        out.extend(format!("{tag} OK idle done\r\n").bytes());
+                    } else if upper == "LOGOUT" {
+                        let _ = w.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await;
+                        return;
+                    } else {
+                        out.extend(format!("{tag} BAD unknown\r\n").bytes());
+                    }
+                    if w.write_all(&out).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+#[derive(Default)]
+struct SmtpLog {
+    commands: Vec<String>,
+    data: String,
+}
+
+async fn fake_smtp(log: Arc<Mutex<SmtpLog>>) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let log = log.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = sock.into_split();
+                let mut lines = BufReader::new(r).lines();
+                w.write_all(b"220 fake smtp\r\n").await.unwrap();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    log.lock().commands.push(line.clone());
+                    let reply: &[u8] = if line.starts_with("EHLO") {
+                        b"250-fake\r\n250-SIZE 1000\r\n250 AUTH PLAIN XOAUTH2\r\n"
+                    } else if let Some(p) = line.strip_prefix("AUTH PLAIN ") {
+                        let d = base64::engine::general_purpose::STANDARD.decode(p).unwrap();
+                        if d == b"\0me@example.test\0pw" { b"235 ok\r\n" } else { b"535 no\r\n" }
+                    } else if line.starts_with("MAIL FROM") || line.starts_with("RCPT TO") {
+                        b"250 ok\r\n"
+                    } else if line == "DATA" {
+                        w.write_all(b"354 go\r\n").await.unwrap();
+                        let mut data = String::new();
+                        while let Ok(Some(l)) = lines.next_line().await {
+                            if l == "." {
+                                break;
+                            }
+                            data.push_str(&l);
+                            data.push('\n');
+                        }
+                        log.lock().data = data;
+                        b"250 queued\r\n"
+                    } else if line == "QUIT" {
+                        let _ = w.write_all(b"221 bye\r\n").await;
+                        return;
+                    } else {
+                        b"500 what\r\n"
+                    };
+                    if w.write_all(reply).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+fn config(imap_port: u16, smtp_port: u16, backfill: i64) -> AccountConfig {
+    serde_json::from_value(serde_json::json!({
+        "id": "test-acct", "kind": "imap", "label": "Test", "address": "me@example.test",
+        "displayName": "Me Example", "auth": "password",
+        "imap": {"host": "127.0.0.1", "port": imap_port, "user": "me@example.test"},
+        "smtp": {"host": "127.0.0.1", "port": smtp_port, "user": "me@example.test"},
+        "mailbox": "INBOX", "backfill": backfill
+    }))
+    .unwrap()
+}
+
+fn secrets() -> Arc<dyn SecretStore> {
+    let s = MemorySecrets::default();
+    s.set("test-acct.imap", "pw").unwrap();
+    s.set("test-acct.smtp", "pw").unwrap();
+    Arc::new(s)
+}
+
+struct Harness {
+    store: Arc<Store>,
+    connector: Arc<ImapConnector>,
+    task: tokio::task::JoinHandle<()>,
+    _rx: UnboundedReceiver<EngineEvent>,
+}
+
+fn start(store: Arc<Store>, cfg: &AccountConfig) -> Harness {
+    let connector = Arc::new(ImapConnector::new(cfg, secrets()).unwrap().plaintext_for_tests());
+    store.upsert_account(&cfg.account()).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = Context::new(store.clone(), &cfg.account(), tx);
+    let c = connector.clone();
+    let task = tokio::spawn(async move {
+        let _ = c.run(ctx).await;
+    });
+    Harness { store, connector, task, _rx: rx }
+}
+
+fn message_count(store: &Store) -> usize {
+    store
+        .feed(&FeedQuery { limit: 1000, ..Default::default() })
+        .unwrap()
+        .iter()
+        .map(|f| store.conversation(&f.conversation.id).unwrap().unwrap().1.len())
+        .sum()
+}
+
+async fn eventually(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_idle_mark_read_send_and_resume() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 777, ..Default::default() }));
+    {
+        let mut m = mailbox.lock();
+        m.add(email("<old@x.test>", &[], "Old <old@example.test>", "Old news", "too old"), true);
+        m.add(email("<root@x.test>", &[], "Ada Example <ada@example.test>", "Lunch plans", "Lunch on Friday?"), true);
+        m.add(
+            email("<r1@x.test>", &["<root@x.test>"], "Bob <bob@example.test>", "Re: Lunch plans", "Works for me"),
+            false,
+        );
+        m.add(email("<solo@x.test>", &[], "Cy <cy@example.test>", "Invoice", "Attached"), false);
+    }
+    let push = Arc::new(Notify::new());
+    let imap_port = fake_imap(mailbox.clone(), push.clone()).await;
+    let smtp_log = Arc::new(Mutex::new(SmtpLog::default()));
+    let smtp_port = fake_smtp(smtp_log.clone()).await;
+    let cfg = config(imap_port, smtp_port, 3);
+    let store = Arc::new(Store::in_memory().unwrap());
+
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&h.store) == 3).await;
+    eventually("idle", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    let cursor = |k: &str| store.sync_state("test-acct", k).unwrap();
+    assert_eq!(cursor(CURSOR_UIDVALIDITY).as_deref(), Some("777"));
+    assert_eq!(cursor(CURSOR_LASTUID).as_deref(), Some("4"));
+    assert_eq!(cursor(CURSOR_HTML_BACKFILL).as_deref(), Some("1"));
+
+    let lunch = store.conversation_by_external("test-acct", "<root@x.test>").unwrap().expect("thread by root id");
+    assert_eq!(lunch.title, "Lunch plans");
+    assert_eq!(lunch.unread_count, 1);
+    assert!(lunch.participants.contains(&"bob@example.test".to_string()));
+    assert!(store.conversation_by_external("test-acct", "<old@x.test>").unwrap().is_none());
+
+    mailbox.lock().add(
+        email("<r2@x.test>", &["<root@x.test>", "<r1@x.test>"], "Ada Example <ada@example.test>", "Re: Lunch plans", "Great"),
+        false,
+    );
+    push.notify_waiters();
+    eventually("live message", || message_count(&h.store) == 4).await;
+    assert_eq!(cursor(CURSOR_LASTUID).as_deref(), Some("5"));
+
+    h.connector.mark_read(&lunch).await.unwrap();
+    eventually("seen flags", || {
+        let m = mailbox.lock();
+        [2u32, 3, 5].iter().all(|u| m.msgs.iter().any(|x| x.uid == *u && x.flags.contains(&"\\Seen".to_string())))
+    })
+    .await;
+
+    h.connector.send(&lunch, "See you there.\n.\nBye", None).await.unwrap();
+    {
+        let log = smtp_log.lock();
+        assert!(log.commands.contains(&"MAIL FROM:<me@example.test>".to_string()));
+        assert!(log.commands.contains(&"RCPT TO:<ada@example.test>".to_string()));
+        assert!(log.commands.contains(&"RCPT TO:<bob@example.test>".to_string()));
+        assert!(!log.commands.iter().any(|c| c.contains("RCPT TO:<me@example.test>")));
+        assert!(log.data.contains("Subject: Re: Lunch plans\n"));
+        assert!(log.data.contains("In-Reply-To: <r2@x.test>\n"));
+        assert!(log.data.contains("References: <root@x.test> <r1@x.test> <r2@x.test>\n"));
+        assert!(log.data.contains("From: Me Example <me@example.test>\n"));
+        assert!(log.data.contains("\n..\n"), "dot-stuffed: {}", log.data);
+    }
+    let (_, msgs) = store.conversation(&lunch.id).unwrap().unwrap();
+    let echo = msgs.iter().find(|m| m.outbound).expect("local echo");
+    assert_eq!(echo.body, "See you there.\n.\nBye");
+    assert!(echo.external_id.ends_with("@omnibox.local>"));
+
+    let env = MailEnvelope {
+        to: vec!["new@example.test".into()],
+        cc: vec!["cc@example.test".into()],
+        subject: "Fresh topic".into(),
+        in_reply_to: None,
+        references: vec![],
+    };
+    h.connector.send(&lunch, "Hello", Some(&env)).await.unwrap();
+    {
+        let log = smtp_log.lock();
+        assert!(log.commands.contains(&"RCPT TO:<cc@example.test>".to_string()));
+        assert!(log.data.contains("Subject: Fresh topic\n"));
+        assert!(log.data.contains("Cc: cc@example.test\n"));
+        assert!(!log.data.contains("In-Reply-To"));
+    }
+    let empty = MailEnvelope { subject: "x".into(), ..Default::default() };
+    assert!(h.connector.send(&lunch, "x", Some(&empty)).await.is_err());
+
+    h.task.abort();
+    let before = mailbox.lock().log.len();
+    mailbox.lock().add(email("<late@x.test>", &[], "Dee <dee@example.test>", "Later", "while offline"), false);
+    let h2 = start(store.clone(), &cfg);
+    eventually("resume", || store.conversation_by_external("test-acct", "<late@x.test>").unwrap().is_some()).await;
+    let log: Vec<String> = mailbox.lock().log[before..].to_vec();
+    assert!(log.iter().any(|l| l == "UID SEARCH UID 6:*"), "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("FETCH")), "no sequence backfill on resume: {log:?}");
+    assert_eq!(cursor(CURSOR_LASTUID).as_deref(), Some("6"));
+    h2.task.abort();
+}
+
+#[tokio::test]
+async fn uidvalidity_change_rebackfills() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 1, ..Default::default() }));
+    mailbox.lock().add(email("<a@x.test>", &[], "A <a@example.test>", "A", "a"), false);
+    let push = Arc::new(Notify::new());
+    let port = fake_imap(mailbox.clone(), push).await;
+    let cfg = config(port, 1, 10);
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.upsert_account(&cfg.account()).unwrap();
+    store.set_sync_state("test-acct", CURSOR_UIDVALIDITY, "999").unwrap();
+    store.set_sync_state("test-acct", CURSOR_LASTUID, "500").unwrap();
+    let h = start(store.clone(), &cfg);
+    eventually("rebackfill", || message_count(&store) == 1).await;
+    eventually("cursor reset", || store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref() == Some("1")).await;
+    assert_eq!(store.sync_state("test-acct", CURSOR_UIDVALIDITY).unwrap().as_deref(), Some("1"));
+    h.task.abort();
+}
+
+#[tokio::test]
+async fn wrong_password_reports_error_without_crashing() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 1, ..Default::default() }));
+    let port = fake_imap(mailbox, Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 10);
+    let bad = MemorySecrets::default();
+    bad.set("test-acct.imap", "wrong").unwrap();
+    let connector = Arc::new(ImapConnector::new(&cfg, Arc::new(bad)).unwrap().plaintext_for_tests());
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.upsert_account(&cfg.account()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ctx = Context::new(store, &cfg.account(), tx);
+    let c = connector.clone();
+    let task = tokio::spawn(async move { c.run(ctx).await });
+    let detail = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(EngineEvent::Status { state: ConnectorState::Error, detail, .. }) = rx.recv().await {
+                return detail.unwrap_or_default();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(detail.contains("login failed"), "{detail}");
+    assert!(!task.is_finished());
+    task.abort();
+}
+
+async fn scripted(script: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock.write_all(script).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn hostile_servers_produce_errors() {
+    for script in [
+        &b"garbage\r\n"[..],
+        b"* OK hi\r\n* 1 FETCH (BODY[] {99999999999999})\r\n",
+        b"* OK hi\r\n* 1 FETCH (BODY[] {50})\r\nshort",
+        b"* OK hi\r\n* 1 FETCH (BODY[] {184467440737095516150})\r\n",
+        b"* OK hi\r\n",
+        b"",
+    ] {
+        let port = scripted(script).await;
+        let outcome = async {
+            let mut c = ImapClient::connect("127.0.0.1", port, Security::Plain).await?;
+            c.select("INBOX").await?;
+            anyhow::Ok(())
+        };
+        let r = tokio::time::timeout(Duration::from_secs(5), outcome).await;
+        assert!(matches!(r, Ok(Err(_))), "script {:?} should fail cleanly", String::from_utf8_lossy(script));
+    }
+    assert!(ImapClient::connect("", 993, Security::Plain).await.is_err());
+    assert!(ImapClient::connect("127.0.0.1", 0, Security::Plain).await.is_err());
+}
+
+#[tokio::test]
+async fn account_test_reports_receive_and_send() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 1, ..Default::default() }));
+    mailbox.lock().add(email("<a@x.test>", &[], "A <a@example.test>", "A", "a"), false);
+    let imap_port = fake_imap(mailbox, Arc::new(Notify::new())).await;
+    let smtp_port = fake_smtp(Arc::new(Mutex::new(SmtpLog::default()))).await;
+    let cfg = config(imap_port, smtp_port, 10);
+    let ok = crate::setup::test_mail_with(
+        cfg.imap.as_ref().unwrap(),
+        cfg.smtp.as_ref(),
+        "INBOX",
+        &ResolvedSecret::Password("pw".into()),
+        Some(Security::Plain),
+    )
+    .await;
+    assert!(ok.can_receive && ok.can_send, "{ok:?}");
+    assert_eq!(ok.message_count, Some(1));
+    let bad = crate::setup::test_mail_with(
+        cfg.imap.as_ref().unwrap(),
+        cfg.smtp.as_ref(),
+        "INBOX",
+        &ResolvedSecret::Password("nope".into()),
+        Some(Security::Plain),
+    )
+    .await;
+    assert!(!bad.succeeded());
+    assert!(bad.receive_error.unwrap().contains("login failed"));
+}
+
+#[tokio::test]
+async fn polls_when_idle_is_refused() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 3, no_idle: true, ..Default::default() }));
+    mailbox.lock().add(email("<p1@x.test>", &[], "A <a@example.test>", "Poll", "first"), false);
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 10);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 1).await;
+    eventually("idle refused", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    mailbox.lock().add(email("<p2@x.test>", &[], "A <a@example.test>", "Poll 2", "second"), false);
+    let conv = store.conversation_by_external("test-acct", "<p1@x.test>").unwrap().unwrap();
+    h.connector.mark_read(&conv).await.unwrap();
+    eventually("poll picked up new mail", || message_count(&store) == 2).await;
+    assert!(mailbox.lock().log.iter().any(|l| l == "NOOP"));
+    h.task.abort();
+}

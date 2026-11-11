@@ -1,0 +1,40 @@
+[package]
+name = "birdsong-local"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+birdsong-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+sha1.workspace = true
+hex.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+notify = { version = "8", features = ["macos_kqueue"] }
+unicode_names2 = "2"
+unicode-properties = { version = "0.1", default-features = false, features = ["emoji"] }
+unicode-normalization = "0.1"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSDate", "NSString", "NSError", "NSPredicate", "NSObject", "NSEnumerator"] }
+objc2-event-kit = { version = "0.3", features = ["EKEventStore", "EKEvent", "EKCalendarItem", "EKObject", "EKCalendar", "EKTypes", "block2", "objc2-app-kit"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSColor", "NSColorSpace", "NSRunningApplication", "objc2-core-foundation", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

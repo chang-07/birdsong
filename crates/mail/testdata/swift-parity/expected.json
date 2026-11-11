@@ -1,0 +1,335 @@
+[
+  {
+    "attachments" : [
+
+    ],
+    "file" : "000.eml",
+    "messageID" : "<a1@x.test>",
+    "text" : "body",
+    "threadKey" : "<a1@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "001.eml",
+    "messageID" : "<a2@x.test>",
+    "text" : "body",
+    "threadKey" : "<r1@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "002.eml",
+    "messageID" : "<a3@x.test>",
+    "text" : "body",
+    "threadKey" : "<r1@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "003.eml",
+    "messageID" : "<a4@x.test>",
+    "text" : "body",
+    "threadKey" : "<folded@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "004.eml",
+    "messageID" : "<a5@x.test>",
+    "text" : "body",
+    "threadKey" : "<first@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "005.eml",
+    "messageID" : "<a6@x.test>",
+    "text" : "body",
+    "threadKey" : "<p@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "006.eml",
+    "messageID" : "<a7@x.test>",
+    "text" : "body",
+    "threadKey" : "<p7@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "007.eml",
+    "messageID" : "bare-id@x.test",
+    "text" : "body",
+    "threadKey" : "bare-id@x.test"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "008.eml",
+    "messageID" : "<s@x.test>",
+    "text" : "body",
+    "threadKey" : "<s@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "009.eml",
+    "messageID" : "<a9@x.test>",
+    "text" : "body",
+    "threadKey" : "<nested@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "010.eml",
+    "messageID" : "<a10@x.test>",
+    "text" : "body",
+    "threadKey" : "<a10@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "011.eml",
+    "messageID" : "<a11@x.test>",
+    "text" : "body",
+    "threadKey" : "<a b@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "012.eml",
+    "messageID" : "<a12@x.test>",
+    "text" : "body",
+    "threadKey" : "<ir@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "013.eml",
+    "messageID" : "<lower@x.test>",
+    "text" : "body",
+    "threadKey" : "<upper@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "014.eml",
+    "messageID" : null,
+    "text" : "body",
+    "threadKey" : "subject:Lunch"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "015.eml",
+    "messageID" : null,
+    "text" : "body",
+    "threadKey" : "subject:Hallo"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "016.eml",
+    "messageID" : null,
+    "text" : "body",
+    "threadKey" : "subject:Café"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "017.eml",
+    "messageID" : null,
+    "text" : "body",
+    "threadKey" : "subject:"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "018.eml",
+    "messageID" : null,
+    "text" : "body",
+    "threadKey" : "subject:"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "019.eml",
+    "messageID" : "<lf@x.test>",
+    "text" : "body",
+    "threadKey" : "<lfroot@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "020.eml",
+    "messageID" : "<a20@x.test>",
+    "text" : "body",
+    "threadKey" : "<réf@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "021.eml",
+    "messageID" : "<a21@x.test>",
+    "text" : "body",
+    "threadKey" : "<j1@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "022.eml",
+    "messageID" : "<a22-second@x.test>",
+    "text" : "body",
+    "threadKey" : "<a22-second@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "023.eml",
+    "messageID" : null,
+    "text" : "body",
+    "threadKey" : "<empty-mid@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "024.eml",
+    "messageID" : "<a24@x.test>",
+    "text" : "body",
+    "threadKey" : "<lowerref@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "025.eml",
+    "messageID" : "<a25@x.test>",
+    "text" : "body",
+    "threadKey" : "<r25@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "026.eml",
+    "messageID" : "<a26@x.test>",
+    "text" : "body",
+    "threadKey" : "<r26@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "027.eml",
+    "messageID" : "<a27@x.test>",
+    "text" : "body",
+    "threadKey" : "<spacebeforecolon@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "028.eml",
+    "messageID" : "<a28@x.test>",
+    "text" : "body",
+    "threadKey" : "<tab@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "029.eml",
+    "messageID" : "<a29@x.test>",
+    "text" : "body",
+    "threadKey" : "<lat�@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "030.eml",
+    "messageID" : "<a30@x.test>",
+    "text" : "",
+    "threadKey" : "<r30@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "031.eml",
+    "messageID" : null,
+    "text" : "",
+    "threadKey" : "<nobody@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "032.eml",
+    "messageID" : "<a32@x.test>",
+    "text" : "References: <inbody@x.test>",
+    "threadKey" : "<a32@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "033.eml",
+    "messageID" : "<b1@x.test>",
+    "text" : "Hello there  \r\n\r\nLine 2",
+    "threadKey" : "<b1@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "034.eml",
+    "messageID" : "<b2@x.test>",
+    "text" : "Plain link\n\nend",
+    "threadKey" : "<b2@x.test>"
+  },
+  {
+    "attachments" : [
+
+    ],
+    "file" : "035.eml",
+    "messageID" : "<b3@x.test>",
+    "text" : "Hi\nthere & you",
+    "threadKey" : "<b3@x.test>"
+  },
+  {
+    "attachments" : [
+      "f.pdf|application\/pdf|11"
+    ],
+    "file" : "036.eml",
+    "messageID" : "<b4@x.test>",
+    "text" : "Softbreak ✓",
+    "threadKey" : "<b4@x.test>"
+  }
+]

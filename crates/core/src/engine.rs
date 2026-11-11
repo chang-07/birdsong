@@ -212,13 +212,22 @@ impl Engine {
     }
 }
 
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn supervise(connector: Arc<dyn Connector>, ctx: Context) {
     let mut backoff = Duration::from_secs(2);
     loop {
         ctx.status(ConnectorState::Connecting, None);
         let c = connector.clone();
         let run_ctx = ctx.clone();
-        let outcome = tokio::spawn(async move { c.run(run_ctx).await }).await;
+        let mut inner = AbortOnDrop(tokio::spawn(async move { c.run(run_ctx).await }));
+        let outcome = (&mut inner.0).await;
         let detail = match outcome {
             Ok(Ok(())) => return,
             Ok(Err(e)) => format!("{e:#}"),
