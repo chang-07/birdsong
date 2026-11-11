@@ -62,6 +62,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             cx.update(|cx| cx.quit());
             return;
         }
+        if std::env::var_os("BIRDSONG_CLICK_PROBE").is_some() {
+            click_probe(window, &model, cx).await;
+            cx.update(|cx| cx.quit());
+            return;
+        }
         if std::env::var_os("BIRDSONG_KEY_PROBE").is_some() {
             key_probe(window, &model, cx).await;
             cx.update(|cx| cx.quit());
@@ -328,4 +333,58 @@ async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut Asyn
             wait(100).await;
         }
     }
+}
+
+async fn click_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    let report = |label: &str, cx: &mut AsyncApp| {
+        let _ = window.update(cx, |_, w, cx| {
+            for _ in 0..2 {
+                w.refresh();
+                w.draw(cx).clear(cx);
+            }
+            let ctx: Vec<String> = w.context_stack().iter().map(|c| format!("{c:?}")).collect();
+            let sel = model.read(cx).selected.clone().unwrap_or_default();
+            eprintln!("CLICK {label}: focus=[{}] selected={sel}", ctx.join(" > "));
+        });
+    };
+    let click = |x: f32, y: f32, cx: &mut AsyncApp| {
+        let _ = window.update(cx, |_, w, cx| {
+            let position = point(gpui_kit::px(x), gpui_kit::px(y));
+            w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }), cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+            w.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }),
+                cx,
+            );
+            w.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }),
+                cx,
+            );
+        });
+    };
+    model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+    wait(600).await;
+    report("launch", cx);
+    for (label, y) in [("click row 2", 170.), ("click row 1", 112.), ("click row 1 again", 112.)] {
+        click(384., y, cx);
+        wait(400).await;
+        report(label, cx);
+    }
+    for s in ["cmd-}", "cmd-shift-u", "cmd-k", "escape", "escape", "j", "k", "cmd-{", "cmd-l", "escape"] {
+        probe_key(window, s, cx);
+        wait(300).await;
+        report(&format!("after {s}"), cx);
+    }
+}
+
+fn probe_key(window: AnyWindowHandle, s: &'static str, cx: &mut AsyncApp) {
+    let Ok(k) = Keystroke::parse(s) else { return };
+    let label = s.to_string();
+    let _ = window.update(cx, move |_, w, cx| {
+        let handled = w.dispatch_keystroke(k, cx);
+        eprintln!("CLICK   key {label} handled={handled}");
+    });
 }

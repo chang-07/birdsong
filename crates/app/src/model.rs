@@ -26,7 +26,8 @@ pub enum Tab {
 
 #[derive(Clone, Debug)]
 pub enum ModelEvent {
-    SelectionChanged { auto: bool },
+    SelectionChanged,
+    Reselected,
     Toast(String),
 }
 
@@ -171,12 +172,15 @@ impl Model {
 
     fn select_with(&mut self, id: &str, auto: bool, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(id) && self.thread.is_some() {
+            if !auto {
+                cx.emit(ModelEvent::Reselected);
+            }
             return;
         }
         self.selected = Some(id.to_string());
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
         self.load_selection(cx);
-        cx.emit(ModelEvent::SelectionChanged { auto });
+        cx.emit(ModelEvent::SelectionChanged);
         cx.notify();
     }
 

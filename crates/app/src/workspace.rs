@@ -41,6 +41,8 @@ actions!(
         GoCalendar,
         ChatSwitcher,
         AgentSwitcher,
+        OpenNextChat,
+        OpenPrevChat,
     ]
 );
 
@@ -100,12 +102,17 @@ impl Workspace {
             }
         }));
         subs.push(cx.subscribe_in(&model, window, |this, _, ev: &ModelEvent, window, cx| match ev {
-            ModelEvent::SelectionChanged { auto } => {
+            ModelEvent::Reselected => {
+                if this.model.read(cx).mode == Mode::Inbox {
+                    this.composer.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+            ModelEvent::SelectionChanged => {
                 this.reveal_selection(cx);
                 this.composer.update(cx, |s, cx| s.set_value("", window, cx));
                 let from_keys = std::mem::take(&mut this.keyboard_nav) && this.list_focus.is_focused(window);
                 let m = this.model.read(cx);
-                if !auto && !from_keys && m.selected.is_some() && m.mode == Mode::Inbox {
+                if !from_keys && m.selected.is_some() && m.mode == Mode::Inbox {
                     this.composer.update(cx, |s, cx| s.focus(window, cx));
                 }
             }
@@ -404,6 +411,8 @@ impl Render for Workspace {
                 this.keyboard_nav = true;
                 this.model.update(cx, |m, cx| m.select_adjacent(1, cx))
             }))
+            .on_action(cx.listener(|this, _: &OpenNextChat, _, cx| this.model.update(cx, |m, cx| m.select_adjacent(1, cx))))
+            .on_action(cx.listener(|this, _: &OpenPrevChat, _, cx| this.model.update(cx, |m, cx| m.select_adjacent(-1, cx))))
             .on_action(cx.listener(|this, _: &PrevChat, _, cx| {
                 this.keyboard_nav = true;
                 this.model.update(cx, |m, cx| m.select_adjacent(-1, cx))
