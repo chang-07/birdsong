@@ -1075,8 +1075,8 @@ impl CalendarView {
 
     fn render_week(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if !self.scrolled {
-            if self.scroll.bounds().size.height > px(0.) {
-                let max = self.scroll.max_offset().y.max(px(0.));
+            let max = self.scroll.max_offset().y;
+            if self.scroll.bounds().size.height > px(0.) && max > px(0.) {
                 self.scroll.set_offset(point(px(0.), -px(8. * HOUR_HEIGHT).min(max)));
                 self.scrolled = true;
             }

@@ -15,8 +15,10 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         let shot = |name: &str, cx: &mut AsyncApp| {
             let path = dir.join(format!("{name}.png"));
             let _ = window.update(cx, |_, w, cx| {
-                w.refresh();
-                w.draw(cx).clear(cx);
+                for _ in 0..2 {
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                }
             });
             let _ = window.update(cx, |_, w, _| match w.render_to_image() {
                 Ok(img) => {
@@ -63,6 +65,36 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(200).await;
         shot("5-search", cx);
         model.update(cx, |m, cx| m.set_search(String::new(), cx));
+        model.update(cx, |m, cx| {
+            if let Some(c) = m.items.first().map(|i| i.conversation.clone()) {
+                let _ = m.engine.store.enqueue_draft(&birdsong_core::outbox::Draft {
+                    account_id: c.account_id.clone(),
+                    conversation_id: c.id.clone(),
+                    conversation_external_id: c.external_id.clone(),
+                    conversation_title: c.title.clone(),
+                    network: None,
+                    body: "Sounds good, I can do Thursday after 3.".into(),
+                    created_by: "agent".into(),
+                    envelope: None,
+                });
+            }
+            m.outbox_open = true;
+            m.load_outbox(cx);
+        });
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("13-outbox", cx);
+        let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.edit_first_draft_for_snapshot(w, cx)));
+        wait(300).await;
+        refresh(cx);
+        wait(200).await;
+        shot("14-outbox-edit", cx);
+        ws.update(cx, |ws, _| ws.outbox_edit = None);
+        model.update(cx, |m, cx| {
+            m.outbox_open = false;
+            cx.notify();
+        });
         ws.update(cx, |ws, cx| ws.open_calendar(cx));
         wait(500).await;
         refresh(cx);
@@ -122,8 +154,10 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
 fn capture(dir: &std::path::Path, name: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
     let path = dir.join(format!("{name}.png"));
     let _ = window.update(cx, |_, w, cx| {
-        w.refresh();
-        w.draw(cx).clear(cx);
+        for _ in 0..2 {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        }
     });
     let _ = window.update(cx, |_, w, _| match w.render_to_image() {
         Ok(img) => {
@@ -168,18 +202,22 @@ async fn media_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &En
         photo.attachments.first().cloned()
     });
     wait(900).await;
-    capture(dir, "7-thread-media", window, cx);
+    capture(dir, "media-1-thread", window, cx);
+    wait(900).await;
+    capture(dir, "media-1-thread", window, cx);
     if let Some(att) = photo
         && let Some(media) = crate::media::ready(&att)
     {
         let _ = window.update(cx, |_, w, cx| crate::media::open_viewer(att, media, w, cx));
         wait(400).await;
-        capture(dir, "8-image-viewer", window, cx);
+        capture(dir, "media-2-viewer", window, cx);
+        wait(2000).await;
+        capture(dir, "media-2-viewer", window, cx);
         cx.update(crate::media::close_viewer);
     }
     cx.update(crate::shortcuts::open);
     wait(400).await;
-    capture(dir, "9-shortcuts", window, cx);
+    capture(dir, "media-3-shortcuts", window, cx);
     cx.update(crate::shortcuts::close);
     wait(200).await;
 }

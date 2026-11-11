@@ -222,13 +222,14 @@ fn section(t: &Theme, title: &'static str, choices: &[Choice], accounts: &[Accou
         .flex_col()
         .gap(px(8.))
         .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(title))
-        .child(div().flex().flex_wrap().gap(px(8.)).children(tiles))
+        .child(div().grid().grid_cols(2).gap(px(8.)).children(tiles))
 }
 
 fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
     div()
         .id(SharedString::from(format!("tile-{}", choice.key())))
-        .w(px(278.))
+        .w_full()
+        .min_w_0()
         .p(px(10.))
         .rounded(px(11.))
         .bg(t.field)

@@ -390,7 +390,6 @@ impl Model {
         self.load_outbox(cx);
     }
 
-    #[allow(dead_code)]
     pub fn edit_draft(&mut self, id: &str, body: &str, cx: &mut Context<Self>) {
         if let Err(e) = self.store.edit_draft(id, body, "user") {
             self.error = Some(e.to_string());

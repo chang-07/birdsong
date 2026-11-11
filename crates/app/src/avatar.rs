@@ -126,6 +126,7 @@ pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&Sou
     let face = match lookup(handle) {
         Some(pic) => {
             let (fallback_name, fallback_handle) = (name.to_string(), handle.to_string());
+            let (loading_name, loading_handle) = (name.to_string(), handle.to_string());
             let source: ImageSource = match pic {
                 Pic::Bytes(img) => img.into(),
                 Pic::File(path) => path.into(),
@@ -135,6 +136,7 @@ pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&Sou
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
                 .with_fallback(move || initials_disc(&fallback_name, &fallback_handle, size).into_any_element())
+                .with_loading(move || initials_disc(&loading_name, &loading_handle, size).into_any_element())
                 .into_any_element()
         }
         None => initials_disc(name, handle, size).into_any_element(),

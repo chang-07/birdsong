@@ -1377,7 +1377,7 @@ impl AssistantView {
                             .flex_col()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().mb(px(6.)).size(px(26.)).rounded_full().bg(t.text))
+                            .child(div().mb(px(6.)).child(crate::quill::mark(30., t.text)))
                             .child(div().text_size(px(30.)).font_weight(FontWeight::SEMIBOLD).child(self.greeting(cx)))
                             .child(div().text_size(px(13.5)).text_color(t.text2.opacity(0.85)).child(self.subtitle(cx))),
                     )

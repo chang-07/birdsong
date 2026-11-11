@@ -1,9 +1,10 @@
-use birdsong_core::FeedFilter;
+use birdsong_core::{AccountKind, FeedFilter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 use gpui_kit::prelude::*;
 
-use crate::model::{Model, Tab};
+use crate::keymap::{KeyBindings, ShortcutAction};
+use crate::model::{Mode, Model, Tab};
 use crate::sources::SourceInfo;
 use crate::theme::Theme;
 
@@ -31,6 +32,14 @@ pub enum Command {
     ToggleRead,
     Mute,
     Calendar,
+    NewAsk,
+    Search,
+    Accounts,
+    Connect,
+    Shortcuts,
+    Summarize,
+    SuggestReply,
+    Ask(String),
 }
 
 pub enum PaletteEvent {
@@ -55,34 +64,47 @@ pub struct Palette {
     _subs: Vec<Subscription>,
 }
 
-const ACTIONS: &[(&str, &str)] = &[
-    ("Go to Inbox", "⌘2"),
-    ("Go to Chats", ""),
-    ("Go to Mail", ""),
-    ("Show unread", "⌘3"),
-    ("Show archive", "⌘4"),
-    ("Drafts to approve", "⇧⌘E"),
-    ("Archive conversation", "⌘E"),
-    ("Mark read / unread", "⇧⌘U"),
-    ("Mute conversation", "⇧⌘M"),
-    ("Show / hide sidebar", "⌃⌘S"),
-    ("Go to Calendar", "⌘5"),
-];
+fn hint(cx: &App, action: ShortcutAction) -> String {
+    if cx.has_global::<KeyBindings>() { cx.global::<KeyBindings>().hint(action).unwrap_or_default() } else { String::new() }
+}
 
-fn action_command(i: usize) -> Command {
-    match i {
-        0 => Command::Tab(Tab::Inbox),
-        1 => Command::Tab(Tab::Chats),
-        2 => Command::Tab(Tab::Mail),
-        3 => Command::Filter(FeedFilter::Unread),
-        4 => Command::Filter(FeedFilter::Archived),
-        5 => Command::Approvals,
-        6 => Command::Archive,
-        7 => Command::ToggleRead,
-        8 => Command::Mute,
-        10 => Command::Calendar,
-        _ => Command::ToggleSidebar,
+fn actions(m: &Model, cx: &App) -> Vec<Entry> {
+    use ShortcutAction as S;
+    let e = |title: String, detail: String, command: Command| Entry { title, detail, command };
+    let mut out = vec![];
+    if m.mode == Mode::Inbox
+        && let Some(c) = m.selected_conversation()
+    {
+        let name = m.items.iter().find(|i| i.conversation.id == c.id).map_or(c.title.clone(), |i| SourceInfo::of_item(i).title);
+        out.push(e(format!("Summarize {name}"), hint(cx, S::Summarize), Command::Summarize));
+        if c.kind != AccountKind::Email {
+            out.push(e("Suggest a reply".into(), hint(cx, S::SuggestReply), Command::SuggestReply));
+        }
+        out.push(e(if c.unread_count > 0 { "Mark as read" } else { "Mark as unread" }.into(), hint(cx, S::ToggleRead), Command::ToggleRead));
+        out.push(e(if c.archived { "Move to Inbox" } else { "Archive" }.into(), hint(cx, S::Archive), Command::Archive));
+        out.push(e(if c.muted { "Unmute" } else { "Mute" }.into(), hint(cx, S::Mute), Command::Mute));
     }
+    let pending = m.pending_outbox().count();
+    out.extend([
+        e("New ask".into(), hint(cx, S::NewAsk), Command::NewAsk),
+        e("Go to Inbox".into(), hint(cx, S::Inbox), Command::Tab(Tab::Inbox)),
+        e("Go to Chats".into(), String::new(), Command::Tab(Tab::Chats)),
+        e("Go to Mail".into(), String::new(), Command::Tab(Tab::Mail)),
+        e("Go to Calendar".into(), hint(cx, S::Calendar), Command::Calendar),
+        e(
+            "Drafts to approve".into(),
+            if pending > 0 { format!("{pending} waiting") } else { hint(cx, S::Approvals) },
+            Command::Approvals,
+        ),
+        e("Search messages".into(), hint(cx, S::Search), Command::Search),
+        e("Show unread".into(), hint(cx, S::Unread), Command::Filter(FeedFilter::Unread)),
+        e("Show archive".into(), hint(cx, S::Archived), Command::Filter(FeedFilter::Archived)),
+        e("Accounts".into(), hint(cx, S::Accounts), Command::Accounts),
+        e("Connect an account".into(), "Email, Beeper, iMessage".into(), Command::Connect),
+        e("Keyboard shortcuts".into(), hint(cx, S::Shortcuts), Command::Shortcuts),
+        e("Show / hide sidebar".into(), hint(cx, S::ToggleSidebar), Command::ToggleSidebar),
+    ]);
+    out
 }
 
 pub fn fuzzy(query: &str, text: &str) -> Option<i64> {
@@ -121,13 +143,8 @@ impl Palette {
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let q = self.input.read(cx).value().trim().to_lowercase();
         let m = self.model.read(cx);
-        let mut scored: Vec<(i64, Entry)> = ACTIONS
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (title, key))| {
-                fuzzy(&q, title).map(|s| (s + 50, Entry { title: (*title).into(), detail: (*key).into(), command: action_command(i) }))
-            })
-            .collect();
+        let mut scored: Vec<(i64, Entry)> =
+            actions(m, cx).into_iter().filter_map(|e| fuzzy(&q, &e.title).map(|s| (s + 50, e))).collect();
         for item in m.items.iter().take(400) {
             let info = SourceInfo::of_item(item);
             if let Some(s) = fuzzy(&q, &info.title) {
@@ -141,6 +158,10 @@ impl Palette {
         }
         scored.truncate(60);
         self.entries = scored.into_iter().map(|(_, e)| e).collect();
+        let raw = self.input.read(cx).value().trim().to_string();
+        if !raw.is_empty() {
+            self.entries.push(Entry { title: format!("Ask Birdsong: {raw}"), detail: "↵".into(), command: Command::Ask(raw) });
+        }
         self.index = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();

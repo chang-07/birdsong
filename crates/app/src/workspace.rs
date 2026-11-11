@@ -57,6 +57,7 @@ pub struct Workspace {
     model: Entity<Model>,
     search: Entity<InputState>,
     composer: Entity<TextareaState>,
+    pub(crate) outbox_edit: Option<(String, Entity<TextareaState>)>,
     thread_list: ListState,
     thread_key: Option<(String, usize)>,
     list_scroll: UniformListScrollHandle,
@@ -118,6 +119,7 @@ impl Workspace {
             model,
             search,
             composer,
+            outbox_edit: None,
             thread_list: ListState::new(0, ListAlignment::Bottom, px(800.)),
             thread_key: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -247,6 +249,20 @@ impl Workspace {
             Command::ToggleRead => self.model.update(cx, |m, cx| m.toggle_read(cx)),
             Command::Mute => self.model.update(cx, |m, cx| m.toggle_muted(cx)),
             Command::Calendar => self.open_calendar(cx),
+            Command::NewAsk => crate::assistant::new_ask(&self.model, cx),
+            Command::Search => {
+                self.model.update(cx, |m, cx| {
+                    m.mode = Mode::Inbox;
+                    cx.notify();
+                });
+                self.search.update(cx, |s, cx| s.focus(window, cx));
+            }
+            Command::Accounts => self.accounts.update(cx, |a, cx| a.open_accounts(window, cx)),
+            Command::Connect => self.accounts.update(cx, |a, cx| a.show_onboarding(1, window, cx)),
+            Command::Shortcuts => crate::shortcuts::open(cx),
+            Command::Summarize => crate::assistant::toggle_summary(&self.model, cx),
+            Command::SuggestReply => crate::assistant::suggest_reply(&self.model, cx),
+            Command::Ask(q) => crate::assistant::ask(&self.model, &q, cx),
         }
     }
 
@@ -622,33 +638,34 @@ impl Workspace {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(80.))
                                     .flex()
                                     .flex_col()
                                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                                     .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(subtitle)),
                             )
-                            .child(tool_button(t, "tb-summarize", "Summarize", cx.listener(
+                            .child(tool_button(t, "tb-summarize", "Summarize", "text-align-start", cx.listener(
                                 |this, _, _, cx| crate::assistant::toggle_summary(&this.model, cx),
                             )))
-                            .when(info.glyph != "@", |d| d.child(tool_button(t, "tb-suggest", "Suggest reply", cx.listener(
+                            .when(info.glyph != "@", |d| d.child(tool_button(t, "tb-suggest", "Suggest a reply", "sparkles", cx.listener(
                                 |this, _, _, cx| crate::assistant::suggest_reply(&this.model, cx),
                             ))))
-                            .child(tool_button(t, "tb-read", if unread { "Mark read" } else { "Mark unread" }, cx.listener(
+                            .child(tool_button(t, "tb-read", if unread { "Mark read" } else { "Mark unread" }, if unread { "mail-open" } else { "mail" }, cx.listener(
                                 |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx)),
                             )))
-                            .child(tool_button(t, "tb-archive", if archived { "Move to Inbox" } else { "Archive" }, cx.listener(
+                            .child(tool_button(t, "tb-archive", if archived { "Move to Inbox" } else { "Archive" }, if archived { "inbox" } else { "archive" }, cx.listener(
                                 |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_archived(cx)),
                             )))
-                            .child(tool_button(t, "tb-mute", if muted { "Unmute" } else { "Mute" }, cx.listener(
+                            .child(tool_button(t, "tb-mute", if muted { "Unmute" } else { "Mute" }, if muted { "bell" } else { "bell-off" }, cx.listener(
                                 |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx)),
                             )))
                     }))
                     .when(m.selected_conversation().is_none(), |d| d.child(div().flex_1()))
                     .child(
                         div()
-                            .w(px(220.))
-                            .flex_none()
+                            .w(px(200.))
+                            .min_w(px(110.))
+                            .flex_shrink(1.)
                             .child(Input::new(&self.search).small().cleanable(true)),
                     ),
             )
@@ -866,7 +883,36 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn begin_edit(&mut self, id: String, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
+        state.update(cx, |s, cx| {
+            s.set_value(body, window, cx);
+            s.focus(window, cx);
+        });
+        self.outbox_edit = Some((id, state));
+        cx.notify();
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn edit_first_draft_for_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let first = self.model.read(cx).pending_outbox().next().map(|i| (i.id.clone(), i.body.clone()));
+        if let Some((id, body)) = first {
+            self.begin_edit(id, body, window, cx);
+        }
+    }
+
+    fn save_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((id, state)) = self.outbox_edit.take() else { return };
+        let body = state.read(cx).value().trim().to_string();
+        let unchanged = self.model.read(cx).pending_outbox().any(|i| i.id == id && i.body == body);
+        if !body.is_empty() && !unchanged {
+            self.model.update(cx, |m, cx| m.edit_draft(&id, &body, cx));
+        }
+        cx.notify();
+    }
+
     fn render_outbox(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = self.outbox_edit.clone();
         let m = self.model.read(cx);
         let items: Vec<_> = m.pending_outbox().cloned().collect();
         div()
@@ -904,6 +950,9 @@ impl Workspace {
                     .when(items.is_empty(), |d| d.child(div().text_color(t.text3).child("Nothing waiting. Drafts the assistant writes land here.")))
                     .children(items.into_iter().map(|item| {
                         let (approve_id, reject_id) = (item.id.clone(), item.id.clone());
+                        let (edit_id, edit_body) = (item.id.clone(), item.body.clone());
+                        let editor = editing.as_ref().filter(|(id, _)| *id == item.id).map(|(_, s)| s.clone());
+                        let is_editing = editor.is_some();
                         let blocked = item.network.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("discord"));
                         div()
                             .p(px(12.))
@@ -922,19 +971,38 @@ impl Workspace {
                                     .child("·")
                                     .child(div().truncate().child(item.conversation_title.clone())),
                             )
-                            .child(div().text_size(px(13.)).child(item.body.clone()))
+                            .map(|d| match editor {
+                                Some(state) => d.child(
+                                    div().rounded(px(8.)).bg(t.raised).px(px(8.)).py(px(6.)).child(Textarea::new(&state).appearance(false)),
+                                ),
+                                None => d.child(div().text_size(px(13.)).child(item.body.clone())),
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .justify_end()
                                     .gap(px(8.))
-                                    .child(pill_button(t, SharedString::from(format!("rej-{}", item.id)), "Discard", false, cx.listener(
+                                    .when(is_editing, |d| {
+                                        d.child(pill_button(t, SharedString::from(format!("cancel-{}", item.id)), "Cancel", false, cx.listener(
+                                            |this, _, _, cx| {
+                                                this.outbox_edit = None;
+                                                cx.notify();
+                                            },
+                                        )))
+                                        .child(pill_button(t, SharedString::from(format!("save-{}", item.id)), "Save", true, cx.listener(
+                                            |this, _, _, cx| this.save_edit(cx),
+                                        )))
+                                    })
+                                    .when(!is_editing, |d| d.child(pill_button(t, SharedString::from(format!("edit-{}", item.id)), "Edit", false, cx.listener(
+                                        move |this, _, w, cx| this.begin_edit(edit_id.clone(), edit_body.clone(), w, cx),
+                                    ))))
+                                    .when(!is_editing, |d| d.child(pill_button(t, SharedString::from(format!("rej-{}", item.id)), "Discard", false, cx.listener(
                                         move |this, _, _, cx| {
                                             let id = reject_id.clone();
                                             this.model.update(cx, |m, cx| m.reject(&id, cx))
                                         },
-                                    )))
-                                    .when(!blocked, |d| {
+                                    ))))
+                                    .when(!blocked && !is_editing, |d| {
                                         d.child(pill_button(t, SharedString::from(format!("ok-{}", item.id)), "Approve & send", true, cx.listener(
                                             move |this, _, _, cx| {
                                                 let id = approve_id.clone();
@@ -952,20 +1020,22 @@ fn tool_button(
     t: &Theme,
     id: &'static str,
     label: &'static str,
+    icon: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .px(px(8.))
-        .h(px(26.))
+        .flex_none()
+        .size(px(28.))
         .flex()
         .items_center()
+        .justify_center()
         .rounded(px(7.))
-        .text_size(px(12.))
         .text_color(t.text2)
         .hover(|s| s.bg(t.hover).text_color(t.text))
         .cursor_pointer()
-        .child(label)
+        .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text2))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
         .on_click(on_click)
 }
 

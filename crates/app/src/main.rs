@@ -65,7 +65,7 @@ fn main() {
         }
     };
     let app_engine = engine.clone();
-    gpui_kit::application().run(move |cx| {
+    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
