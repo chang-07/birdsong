@@ -46,13 +46,6 @@ impl SourceInfo {
         if item.conversation.kind == AccountKind::Email { "Mail".into() } else { Self::of_item(item).name }
     }
 
-    pub fn network_color(name: &str) -> &'static str {
-        if name == "Mail" {
-            return "#9B9A97";
-        }
-        NETWORKS.iter().find(|n| n.1 == name).map_or("#9B9A97", |n| n.2)
-    }
-
     pub fn blocked_network(&self) -> bool {
         self.name.eq_ignore_ascii_case("discord")
     }

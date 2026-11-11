@@ -1,4 +1,4 @@
-use gpui_kit::{App, Global, Hsla, Rgba, WindowAppearance, rgb, rgba};
+use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb, rgba};
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -116,7 +116,7 @@ impl Theme {
 
 pub fn hex(s: &str) -> Hsla {
     let v = u32::from_str_radix(s.trim().trim_start_matches('#'), 16).unwrap_or(0x2383E2);
-    Rgba::from(rgb(v)).into()
+    rgb(v).into()
 }
 
 pub fn tint(s: &str, alpha: f32) -> Hsla {

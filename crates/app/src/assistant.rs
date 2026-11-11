@@ -23,17 +23,9 @@ use crate::model::{Mode, Model};
 use crate::moonrise::{self, Sky};
 use crate::sources::SourceInfo;
 use crate::theme::Theme;
-use crate::workspace::avatar;
+use crate::avatar::avatar;
 
 actions!(assistant, [NewAsk, Summarize, SuggestReply]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-1", NewAsk, None),
-        KeyBinding::new("cmd-shift-s", Summarize, None),
-        KeyBinding::new("cmd-shift-r", SuggestReply, None),
-    ]);
-}
 
 pub fn on_actions<E: InteractiveElement>(el: E, model: Entity<Model>) -> E {
     let (a, b, c) = (model.clone(), model.clone(), model);

@@ -8,10 +8,11 @@ use gpui_kit::component::Sizable;
 
 use crate::calendar::{CalendarView, CalendarViewEvent};
 use crate::accounts::{AccountsEvent, AccountsUi, OpenAccounts, ShowOnboarding};
+use crate::avatar::avatar;
 use crate::format;
 use crate::model::{Mode, Model, ModelEvent, Tab};
 use crate::palette::{Command, Palette, PaletteEvent};
-use crate::sources::{SourceInfo, initials};
+use crate::sources::SourceInfo;
 use crate::theme::{Theme, hex, sender_color, tint};
 
 actions!(
@@ -40,27 +41,13 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("cmd-k", OpenPalette, None),
-        KeyBinding::new("cmd-f", FocusSearch, None),
-        KeyBinding::new("cmd-shift-]", NextChat, None),
-        KeyBinding::new("cmd-shift-[", PrevChat, None),
         KeyBinding::new("j", NextChat, Some("ConversationList")),
         KeyBinding::new("k", PrevChat, Some("ConversationList")),
         KeyBinding::new("down", NextChat, Some("ConversationList")),
         KeyBinding::new("up", PrevChat, Some("ConversationList")),
         KeyBinding::new("e", Archive, Some("ConversationList")),
-        KeyBinding::new("cmd-e", Archive, None),
-        KeyBinding::new("cmd-shift-u", ToggleRead, None),
-        KeyBinding::new("cmd-shift-m", Mute, None),
-        KeyBinding::new("cmd-l", Reply, None),
         KeyBinding::new("r", Reply, Some("ConversationList")),
         KeyBinding::new("enter", Reply, Some("ConversationList")),
-        KeyBinding::new("cmd-ctrl-s", ToggleSidebar, None),
-        KeyBinding::new("cmd-shift-e", OpenApprovals, None),
-        KeyBinding::new("cmd-2", GoInbox, None),
-        KeyBinding::new("cmd-3", ShowUnread, None),
-        KeyBinding::new("cmd-4", ShowArchived, None),
-        KeyBinding::new("cmd-5", GoCalendar, None),
         KeyBinding::new("escape", Dismiss, Some("Workspace")),
         KeyBinding::new("cmd-enter", SendMessage, Some("Composer")),
     ]);
@@ -109,8 +96,6 @@ impl Workspace {
                 this.reveal_selection(cx);
                 this.composer.update(cx, |s, cx| s.set_value("", window, cx));
             }
-            ModelEvent::FocusSearch => this.search.update(cx, |s, cx| s.focus(window, cx)),
-            ModelEvent::FocusComposer => this.composer.update(cx, |s, cx| s.focus(window, cx)),
             ModelEvent::Toast(t) => this.show_toast(t.clone(), cx),
         }));
         subs.push(cx.observe(&model, |this, _, cx| {
@@ -286,10 +271,8 @@ impl Workspace {
                 m.outbox_open = false;
             } else if m.error.is_some() {
                 m.error = None;
-            } else if m.is_searching() {
-                return false;
             } else {
-                return true;
+                return !m.is_searching();
             }
             cx.notify();
             true
@@ -369,6 +352,8 @@ impl Render for Workspace {
                 )
             })
             .child(self.accounts.clone())
+            .children(crate::media::viewer_overlay(cx))
+            .children(crate::shortcuts::overlay(cx))
             .when_some(error, |d, e| d.child(self.render_banner(&t, e, true, cx)))
             .when_some(self.toast.clone(), |d, (text, _)| d.child(self.render_banner(&t, text, false, cx)))
     }
@@ -445,7 +430,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().size(px(15.)).rounded_full().bg(t.text))
+                    .child(crate::quill::mark(15., t.text))
                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Birdsong")),
             )
             .child(crate::assistant::sidebar_new_ask(&self.model, t, cx))
@@ -1007,39 +992,6 @@ fn pill_button(
         .on_click(on_click)
 }
 
-pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&SourceInfo>) -> impl IntoElement {
-    let color = sender_color(handle);
-    div()
-        .size(px(size))
-        .flex_none()
-        .relative()
-        .child(
-            div()
-                .size_full()
-                .rounded_full()
-                .bg(color)
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(size * 0.4))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(gpui_kit::white())
-                .child(initials(name)),
-        )
-        .children(badge.filter(|b| b.glyph != "@").map(|b| {
-            let s = (size * 0.42).max(11.);
-            div()
-                .absolute()
-                .right(px(-2.))
-                .bottom(px(-2.))
-                .size(px(s))
-                .rounded_full()
-                .bg(hex(&b.color))
-                .border_2()
-                .border_color(t.page)
-        }))
-}
-
 fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Model>) -> impl IntoElement {
     let c = &item.conversation;
     let info = SourceInfo::of_item(item);
@@ -1174,7 +1126,40 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
     let (quote, rest) = text::split_reply(&body);
     let (quote, rest) = (quote.map(str::to_string), rest.to_string());
     let reactions = msg.reactions.join(" ");
-    let attachments: Vec<String> = msg.attachments.iter().map(|a| a.filename.clone()).collect();
+    let show_body = crate::media::shows_body(&rest, &msg.attachments);
+    let media = crate::media::attachments(t, &msg.id, &msg.attachments, false);
+    let face = (group && !out).then(|| {
+        if last_of_run {
+            avatar(t, &msg.sender_name, &msg.sender_handle, 26., None).into_any_element()
+        } else {
+            div().w(px(26.)).flex_none().into_any_element()
+        }
+    });
+    let inset = if face.is_some() { 34. } else { 0. };
+    let bubble = (show_body || quote.is_some()).then(|| {
+        div()
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(px(16.))
+            .bg(if out { t.bubble_out } else { t.bubble_in })
+            .text_color(if out { t.bubble_out_text } else { t.text })
+            .text_size(px(13.5))
+            .line_height(px(19.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .children(quote.map(|q| {
+                div()
+                    .pl(px(8.))
+                    .border_l_2()
+                    .border_color(if out { t.bubble_out_text.opacity(0.4) } else { t.text4 })
+                    .text_size(px(12.))
+                    .opacity(0.75)
+                    .line_clamp(2)
+                    .child(q)
+            }))
+            .when(show_body, |d| d.child(rest))
+    });
     div()
         .w_full()
         .flex()
@@ -1196,7 +1181,7 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
         .when(group && first_of_run && !out, |d| {
             d.child(
                 div()
-                    .pl(px(12.))
+                    .pl(px(12. + inset))
                     .pb(px(3.))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -1205,35 +1190,19 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
             )
         })
         .child(
-            div().w_full().flex().when(out, |d| d.justify_end()).child(
+            div().w_full().flex().items_end().gap(px(8.)).when(out, |d| d.justify_end()).children(face).child(
                 div()
                     .max_w(relative(0.72))
-                    .px(px(12.))
-                    .py(px(7.))
-                    .rounded(px(16.))
-                    .bg(if out { t.bubble_out } else { t.bubble_in })
-                    .text_color(if out { t.bubble_out_text } else { t.text })
-                    .text_size(px(13.5))
-                    .line_height(px(19.))
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .children(quote.map(|q| {
-                        div()
-                            .pl(px(8.))
-                            .border_l_2()
-                            .border_color(if out { t.bubble_out_text.opacity(0.4) } else { t.text4 })
-                            .text_size(px(12.))
-                            .opacity(0.75)
-                            .line_clamp(2)
-                            .child(q)
-                    }))
-                    .when(!rest.is_empty(), |d| d.child(rest))
-                    .children(attachments.into_iter().map(|f| div().text_size(px(12.)).opacity(0.8).child(format!("📎 {f}")))),
+                    .when(out, |d| d.items_end())
+                    .children(media)
+                    .children(bubble),
             ),
         )
         .when(!reactions.is_empty(), |d| {
-            d.child(div().w_full().flex().when(out, |d| d.justify_end()).px(px(8.)).pt(px(2.)).child(reactions))
+            d.child(div().w_full().flex().when(out, |d| d.justify_end()).px(px(8.)).pl(px(8. + inset)).pt(px(2.)).child(reactions))
         })
         .when(last_of_run, |d| {
             d.child(
@@ -1242,6 +1211,7 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                     .flex()
                     .when(out, |d| d.justify_end())
                     .px(px(6.))
+                    .pl(px(6. + inset))
                     .pt(px(3.))
                     .text_size(px(10.5))
                     .text_color(t.text4)
@@ -1289,6 +1259,7 @@ fn email_card(t: &Theme, msg: &Message, last: bool) -> impl IntoElement {
                         .text_size(px(13.5))
                         .into_any_element(),
                     None => div().text_size(px(13.5)).line_height(px(21.)).text_color(t.text).child(body).into_any_element(),
-                }),
+                })
+                .children(crate::media::attachments(t, &msg.id, &msg.attachments, false)),
         )
 }

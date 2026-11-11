@@ -137,7 +137,7 @@ impl Palette {
         if q.is_empty() {
             scored.sort_by_key(|(_, e)| !matches!(e.command, Command::Open(_)));
         } else {
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|e| std::cmp::Reverse(e.0));
         }
         scored.truncate(60);
         self.entries = scored.into_iter().map(|(_, e)| e).collect();

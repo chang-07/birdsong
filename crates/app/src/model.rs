@@ -27,8 +27,6 @@ pub enum Tab {
 #[derive(Clone, Debug)]
 pub enum ModelEvent {
     SelectionChanged,
-    FocusSearch,
-    FocusComposer,
     Toast(String),
 }
 
@@ -60,7 +58,6 @@ pub struct Model {
     pub statuses: Vec<AccountStatus>,
     pub outbox: Vec<OutboxItem>,
     pub sidebar_hidden: bool,
-    pub palette_open: bool,
     pub outbox_open: bool,
     pub error: Option<String>,
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
@@ -110,7 +107,6 @@ impl Model {
             hits: vec![],
             outbox: vec![],
             sidebar_hidden: false,
-            palette_open: false,
             outbox_open: false,
             error: None,
             assistant,
@@ -394,6 +390,7 @@ impl Model {
         self.load_outbox(cx);
     }
 
+    #[allow(dead_code)]
     pub fn edit_draft(&mut self, id: &str, body: &str, cx: &mut Context<Self>) {
         if let Err(e) = self.store.edit_draft(id, body, "user") {
             self.error = Some(e.to_string());
@@ -469,8 +466,12 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     while let Some(first) = events.recv().await {
         let mut changed = false;
         let mut statuses = Vec::new();
+        let mut delivered = Vec::new();
         let mut take = |ev: EngineEvent, changed: &mut bool| match ev {
-            EngineEvent::Changed(_) => *changed = true,
+            EngineEvent::Changed(id) => {
+                *changed = true;
+                delivered.extend(id);
+            }
             EngineEvent::Status { account_id, state, detail } => statuses.push((account_id, state, detail)),
         };
         take(first, &mut changed);
@@ -483,6 +484,7 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
                 m.engine.apply_status(&id, state, detail);
             }
             m.on_engine(changed, cx);
+            crate::notify::delivered(&m.store, std::mem::take(&mut delivered), cx);
         });
         if ok.is_err() {
             return;
@@ -513,7 +515,7 @@ fn compute(
                 && let Some(kept) = feed.iter().find(|i| &i.conversation.id == sel)
             {
                 v.push(kept.clone());
-                v.sort_by(|a, b| b.conversation.last_activity.cmp(&a.conversation.last_activity));
+                v.sort_by_key(|i| std::cmp::Reverse(i.conversation.last_activity));
             }
             v
         }

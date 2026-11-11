@@ -1,13 +1,22 @@
-mod assistant;
-mod calendar;
 mod accounts;
+mod assistant;
+mod avatar;
+mod calendar;
+mod components;
+#[cfg(feature = "snapshot")]
+mod fixtures;
 mod format;
+mod keymap;
 mod keys;
+mod media;
 mod model;
 mod moonrise;
+mod notify;
 mod onboarding;
 mod palette;
+mod quill;
 mod setup;
+mod shortcuts;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod sources;
@@ -60,12 +69,25 @@ fn main() {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
-        assistant::bind_keys(cx);
         accounts::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus(vec![Menu { name: "Birdsong".into(), items: vec![MenuItem::action("Accounts…", accounts::OpenAccounts), MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding), MenuItem::action("Quit Birdsong", Quit)], disabled: false }]);
+        shortcuts::bind_keys(cx);
+        cx.set_menus(vec![Menu {
+            name: "Birdsong".into(),
+            items: vec![
+                MenuItem::action("Accounts…", accounts::OpenAccounts),
+                MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding),
+                MenuItem::action("Keyboard Shortcuts…", keymap::ShowShortcuts),
+                MenuItem::separator(),
+                MenuItem::action("Quit Birdsong", Quit),
+            ],
+            disabled: false,
+        }]);
         let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
+        media::install(app_engine.runtime().clone(), cx);
+        keymap::install(model.clone(), cx);
+        notify::install(&model, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
