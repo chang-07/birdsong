@@ -106,9 +106,16 @@ impl Workspace {
             }
             ModelEvent::Toast(t) => this.show_toast(t.clone(), cx),
         }));
-        subs.push(cx.observe(&model, |this, _, cx| {
+        subs.push(cx.observe_in(&model, window, |this, _, window, cx| {
             this.sync_thread(cx);
+            if this.focus.is_focused(window) && this.palette.is_none() && this.model.read(cx).mode == Mode::Inbox {
+                window.focus(&this.list_focus, cx);
+            }
             cx.notify();
+        }));
+        subs.push(cx.on_focus_lost(window, |this, window, cx| {
+            let target = if this.palette.is_none() && this.model.read(cx).mode == Mode::Inbox { &this.list_focus } else { &this.focus };
+            window.focus(target, cx);
         }));
         let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
         subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
@@ -283,6 +290,36 @@ impl Workspace {
         self.calendar.update(cx, |c, cx| c.load(cx));
     }
 
+    fn cycle_section(&mut self, offset: isize, window: &mut Window, cx: &mut Context<Self>) {
+        const KEYS: [&str; 6] = ["new", "inbox", "unread", "drafts", "archived", "calendar"];
+        let m = self.model.read(cx);
+        let current = match (m.outbox_open, m.mode, m.filter) {
+            (true, _, _) => "drafts",
+            (_, Mode::Assistant, _) => "new",
+            (_, Mode::Calendar, _) => "calendar",
+            (_, _, FeedFilter::Unread) => "unread",
+            (_, _, FeedFilter::Archived) => "archived",
+            _ => "inbox",
+        };
+        let index = KEYS.iter().position(|k| *k == current).unwrap_or(1) as isize;
+        let Some(&next) = KEYS.get((index + offset).clamp(0, KEYS.len() as isize - 1) as usize) else { return };
+        if next == current {
+            return;
+        }
+        self.model.update(cx, |m, _| m.outbox_open = false);
+        match next {
+            "new" => self.run(Command::NewAsk, window, cx),
+            "unread" => self.run(Command::Filter(FeedFilter::Unread), window, cx),
+            "drafts" => self.run(Command::Approvals, window, cx),
+            "archived" => self.run(Command::Filter(FeedFilter::Archived), window, cx),
+            "calendar" => self.open_calendar(cx),
+            _ => {
+                self.run(Command::Filter(FeedFilter::All), window, cx);
+                self.run(Command::Tab(Tab::Inbox), window, cx);
+            }
+        }
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.accounts.update(cx, |a, cx| a.dismiss(window, cx)) {
             return;
@@ -362,6 +399,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowArchived, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &GoCalendar, _, cx| this.open_calendar(cx)))
+            .on_action(cx.listener(|this, _: &crate::keymap::NextSection, w, cx| this.cycle_section(1, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::keymap::PrevSection, w, cx| this.cycle_section(-1, w, cx)))
             .map(|d| crate::assistant::on_actions(d, self.model.clone()))
             .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
             .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(0, w, cx))))

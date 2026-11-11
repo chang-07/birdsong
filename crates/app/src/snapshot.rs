@@ -34,6 +34,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         };
         refresh(cx);
         wait(400).await;
+        if std::env::var_os("BIRDSONG_KEY_PROBE").is_some() {
+            key_probe(window, &model, cx).await;
+            cx.update(|cx| cx.quit());
+            return;
+        }
         shot("1-inbox", cx);
         model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
         wait(500).await;
@@ -235,4 +240,47 @@ async fn media_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &En
     capture(dir, "media-3-shortcuts", window, cx);
     cx.update(crate::shortcuts::close);
     wait(200).await;
+}
+
+async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    let _sub = cx.update(|cx| {
+        cx.observe_keystrokes(|e, _, _| {
+            let ctx: Vec<String> = e.context_stack.iter().map(|c| format!("{c:?}")).collect();
+            let action = e.action.as_ref().map(|a| a.name()).unwrap_or("-");
+            eprintln!("PROBE {:?} -> {action}   [{}]", e.keystroke, ctx.join(" > "));
+        })
+    });
+    let strokes = [
+        "cmd-k", "escape", "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-2", "cmd-shift-]", "cmd-shift-[", "cmd-l",
+        "cmd-shift-u", "cmd-shift-u", "cmd-shift-m", "cmd-shift-m", "cmd-/", "escape", "cmd-shift-e", "escape", "cmd-f",
+        "escape", "cmd-ctrl-s", "cmd-ctrl-s", "alt-down", "alt-down", "alt-down", "alt-down", "alt-down", "alt-up", "alt-up", "alt-up", "alt-up", "alt-up", "alt-up", "cmd-n", "cmd-2", "j", "k", "cmd-5", "cmd-2", "j", "cmd-,", "escape", "j",
+    ];
+    for phase in ["list", "composer"] {
+        if phase == "composer" {
+            model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+            wait(400).await;
+            let second = model.read_with(cx, |m, _| m.items.get(1).map(|i| i.conversation.id.clone()));
+            if let Some(id) = second {
+                model.update(cx, |m, cx| m.select(&id, cx));
+            }
+        }
+        wait(600).await;
+        let _ = window.update(cx, |_, w, _| w.refresh());
+        wait(200).await;
+        eprintln!("PROBE ==== {phase}");
+        for s in strokes {
+            let _ = window.update(cx, |_, w, cx| {
+                if let Ok(k) = Keystroke::parse(s) {
+                    let handled = w.dispatch_keystroke(k, cx);
+                    let mode = format!("{:?}", model.read(cx).mode);
+                    eprintln!("PROBE   {s}: handled={handled} mode={mode}");
+                }
+            });
+            wait(150).await;
+            let _ = window.update(cx, |_, w, _| w.refresh());
+            wait(100).await;
+        }
+    }
 }
