@@ -11,7 +11,7 @@ use crate::accounts::{AccountsUi, Kind, button, wide};
 use crate::setup::Choice;
 use crate::theme::{Theme, hex};
 
-const EMAIL: [Choice; 5] = [Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
+const EMAIL: [Choice; 6] = [Choice::AppleMail, Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
 const CHATS: [Choice; 2] = [Choice::Beeper, Choice::Imessage];
 
 #[derive(Clone)]
@@ -44,6 +44,7 @@ pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
     match choice {
         Choice::Beeper => accounts.iter().any(|a| a.kind == ConfigKind::Beeper),
         Choice::Imessage => accounts.iter().any(|a| a.kind == ConfigKind::Imessage),
+        Choice::AppleMail => accounts.iter().any(|a| a.kind == ConfigKind::Applemail),
         Choice::Matrix => accounts.iter().any(|a| a.kind == ConfigKind::Matrix),
         Choice::Gmail => host(&|h| h == "imap.gmail.com"),
         Choice::Outlook => host(&|h| h == "outlook.office365.com"),

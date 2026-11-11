@@ -40,6 +40,7 @@ use crate::workspace::Workspace;
 fn factory(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
     match config.kind {
         ConfigKind::Imap => birdsong_mail::connector(config),
+        ConfigKind::Applemail => birdsong_mail::apple_mail(config),
         ConfigKind::Imessage | ConfigKind::Demo => birdsong_local::connector(config),
         ConfigKind::Matrix | ConfigKind::Beeper => birdsong_matrix::connector(config),
     }

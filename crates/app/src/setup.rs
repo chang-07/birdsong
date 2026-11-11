@@ -22,18 +22,20 @@ pub enum Choice {
     Icloud,
     Fastmail,
     OtherEmail,
+    AppleMail,
     Beeper,
     Imessage,
     Matrix,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 8] = [
+    pub const ALL: [Choice; 9] = [
         Choice::Gmail,
         Choice::Outlook,
         Choice::Icloud,
         Choice::Fastmail,
         Choice::OtherEmail,
+        Choice::AppleMail,
         Choice::Beeper,
         Choice::Imessage,
         Choice::Matrix,
@@ -46,6 +48,7 @@ impl Choice {
             Self::Icloud => "icloud",
             Self::Fastmail => "fastmail",
             Self::OtherEmail => "other",
+            Self::AppleMail => "applemail",
             Self::Beeper => "beeper",
             Self::Imessage => "imessage",
             Self::Matrix => "matrix",
@@ -59,6 +62,7 @@ impl Choice {
             Self::Fastmail => "Fastmail",
             Self::Outlook => "Outlook",
             Self::OtherEmail => "Other email",
+            Self::AppleMail => "Apple Mail",
             Self::Matrix => "Matrix",
             Self::Beeper => "Beeper",
             Self::Imessage => "iMessage",
@@ -72,6 +76,7 @@ impl Choice {
             Self::Fastmail => "Send and receive",
             Self::Outlook => "Outlook.com, Hotmail, Microsoft 365",
             Self::OtherEmail => "Any IMAP provider, found automatically",
+            Self::AppleMail => "Every account in Mail on this Mac, no sign-in",
             Self::Matrix => "matrix.org or your own homeserver",
             Self::Beeper => "WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal…",
             Self::Imessage => "Messages on this Mac",
@@ -85,6 +90,7 @@ impl Choice {
             Self::Matrix => "[m]",
             Self::Beeper => "B",
             Self::Imessage => "i",
+            Self::AppleMail => "✉",
         }
     }
 
@@ -98,6 +104,7 @@ impl Choice {
             Self::Matrix => "#4DAB6D",
             Self::Beeper => "#7B61FF",
             Self::Imessage => "#34C759",
+            Self::AppleMail => "#3B82F6",
         }
     }
 
@@ -109,7 +116,7 @@ impl Choice {
             Self::Outlook => "you@outlook.com",
             Self::OtherEmail => "you@example.com",
             Self::Matrix => "@you:matrix.org",
-            Self::Beeper | Self::Imessage => "",
+            Self::Beeper | Self::Imessage | Self::AppleMail => "",
         }
     }
 
@@ -119,7 +126,7 @@ impl Choice {
             Self::Icloud => Some("https://account.apple.com"),
             Self::Fastmail => Some("https://app.fastmail.com/settings/security/apppasswords"),
             Self::Outlook => Some("https://account.microsoft.com/security"),
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage => None,
+            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => None,
         }
     }
 
@@ -133,7 +140,7 @@ impl Choice {
             Self::Icloud => "icloud.com",
             Self::Fastmail => "fastmail.com",
             Self::Outlook => "outlook.com",
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage => "example.com",
+            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => "example.com",
         }
     }
 }
@@ -152,6 +159,7 @@ pub enum Flow {
     Password,
     Beeper,
     Imessage,
+    AppleMail,
 }
 
 pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
@@ -160,6 +168,7 @@ pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
         Choice::Outlook if !use_app_password => Flow::Microsoft,
         Choice::Beeper => Flow::Beeper,
         Choice::Imessage => Flow::Imessage,
+        Choice::AppleMail => Flow::AppleMail,
         _ => Flow::Password,
     }
 }
@@ -259,6 +268,14 @@ pub fn imessage_config() -> AccountConfig {
     local_config("imessage", ConfigKind::Imessage, "iMessage", "me")
 }
 
+pub fn applemail_config() -> AccountConfig {
+    local_config("applemail", ConfigKind::Applemail, "Apple Mail", "me")
+}
+
+pub fn applemail_access() -> bool {
+    birdsong_mail::applemail::Reader::new(birdsong_mail::applemail::default_root()).open().is_ok()
+}
+
 pub fn matrix_config(user_id: &str, homeserver: &str) -> AccountConfig {
     let host = host_of(homeserver);
     let mut c = local_config(
@@ -352,6 +369,7 @@ pub struct Setup {
     editing_google: bool,
     editing_microsoft: bool,
     imessage_access: bool,
+    mail_access: bool,
     connecting: bool,
     job: u64,
     status: Option<Status>,
@@ -409,6 +427,7 @@ impl Setup {
             show_server_fields: false,
             use_app_password: false,
             imessage_access: false,
+            mail_access: false,
             connecting: false,
             job: 0,
             status: None,
@@ -447,6 +466,9 @@ impl Setup {
         }
         if choice == Choice::Imessage {
             self.imessage_access = birdsong_local::imessage::has_access();
+        }
+        if choice == Choice::AppleMail {
+            self.mail_access = applemail_access();
         }
         let focus = match flow(choice, false) {
             Flow::Password => Some(self.f.address.clone()),
@@ -704,6 +726,15 @@ impl Setup {
         });
     }
 
+    fn connect_applemail(&mut self, cx: &mut Context<Self>) {
+        self.mail_access = applemail_access();
+        if !self.mail_access {
+            cx.notify();
+            return;
+        }
+        self.succeed(applemail_config(), "Connected. Recent mail from Apple Mail is loading.".into(), cx);
+    }
+
     fn connect_imessage(&mut self, cx: &mut Context<Self>) {
         self.imessage_access = birdsong_local::imessage::has_access();
         if !self.imessage_access {
@@ -843,6 +874,7 @@ impl Setup {
             Flow::Microsoft => self.render_microsoft(t, cx),
             Flow::Beeper => self.render_beeper(t, cx),
             Flow::Imessage => self.render_imessage(t, cx),
+            Flow::AppleMail => self.render_applemail(t, cx),
             Flow::Password => self.render_password(t, choice, cx),
         };
         div()
@@ -1106,6 +1138,55 @@ impl Setup {
                 !ready,
                 cx.listener(|this, _, w, cx| this.connect_beeper(w, cx)),
             )))
+            .into_any_element()
+    }
+
+    fn render_applemail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let access = self.mail_access;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(div().text_size(px(13.)).text_color(t.text2).child(
+                "Birdsong reads the mail that Apple Mail already downloads, for every account set up in Mail, with no separate sign-in. Replies go out through Mail, only after you approve them.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(step_row(t, 1, "Add your accounts in Mail (Mail › Settings › Accounts) and let them download."))
+                    .child(step_row(t, 2, "Give Birdsong Full Disk Access so it can read Mail's index."))
+                    .child(step_row(t, 3, "Keep Mail running when you want to send; Birdsong won't open it for you.")),
+            )
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(t.field)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_color(if access { t.live } else { t.text3 }).child(if access { "✓" } else { "•" }))
+                    .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(if access {
+                        "Birdsong can read Apple Mail"
+                    } else {
+                        "Can't read Mail yet: Full Disk Access is off or Mail has no accounts"
+                    }))
+                    .when(!access, |d| {
+                        d.child(button(t, "mail-fda-open", "Open Settings", Kind::Ghost, false, |_, _, cx| {
+                            cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        }))
+                        .child(button(t, "mail-fda-check", "Check again", Kind::Ghost, false, cx.listener(|this, _, _, cx| {
+                            this.mail_access = applemail_access();
+                            cx.notify();
+                        })))
+                    }),
+            )
+            .child(wide(button(t, "mail-connect", "Connect Apple Mail", Kind::Primary, !access, cx.listener(|this, _, _, cx| {
+                this.connect_applemail(cx)
+            }))))
+            .child(note(t, "Mail from the last 45 days loads first. Nothing is sent until you approve it."))
             .into_any_element()
     }
 

@@ -661,9 +661,52 @@ impl Commands {
         lines.split(|l| l.is_empty()).filter(|g| !g.is_empty()).map(|g| g.join("\n")).collect::<Vec<_>>().join("\n\n")
     }
 
+    fn wants_apple_mail(account: Option<&str>) -> Option<bool> {
+        let has = Self::config().ok()?.accounts.iter().any(|a| a.kind == ConfigKind::Applemail);
+        if !has {
+            return None;
+        }
+        let f = account.map(|f| f.trim().to_lowercase()).unwrap_or_default();
+        Some(f.is_empty() || f == "all" || f == "applemail" || f == "apple mail" || f == "mail")
+    }
+
+    fn apple_mail_block(limit: i64, unread_only: bool) -> Vec<String> {
+        let header = "## account=applemail  Apple Mail (read with read_mail message_id=…)".to_string();
+        let reader = birdsong_mail::applemail::Reader::new(birdsong_mail::applemail::default_root());
+        match reader.inbox_recent(limit, unread_only) {
+            Ok(rows) if rows.is_empty() => vec![format!("{header}\n{}", if unread_only { "(no unread)" } else { "(empty)" })],
+            Ok(rows) => {
+                let mut block = vec![header];
+                for r in rows {
+                    let date = chrono::DateTime::from_timestamp(r.received, 0)
+                        .map(|d| d.with_timezone(&chrono::Local).format("%a %b %-d %H:%M").to_string())
+                        .unwrap_or_default();
+                    let from = if r.sender_name.trim().is_empty() { r.sender.clone() } else { format!("{} <{}>", r.sender_name, r.sender) };
+                    let subject = if r.subject.is_empty() { "(no subject)".to_string() } else { r.subject.clone() };
+                    let mid = r.message_id.clone().unwrap_or_default();
+                    let mut line = format!("{}{date} · {from} — {subject} · message_id={mid}", if r.read { "" } else { "● " });
+                    let preview = snippet(&r.summary, &[], 110);
+                    if !preview.is_empty() {
+                        line.push_str("\n    ");
+                        line.push_str(&preview);
+                    }
+                    block.push(line);
+                }
+                block
+            }
+            Err(e) => vec![format!("{header}\nerror: {e}")],
+        }
+    }
+
     pub fn mail(&self, account: Option<&str>, limit: i64, unread_only: bool) -> Res<String> {
         let mut out = vec![];
-        for acct in self.mail_accounts(account)? {
+        let apple = Self::wants_apple_mail(account);
+        let only_apple = apple == Some(true) && account.is_some_and(|f| matches!(f.trim().to_lowercase().as_str(), "applemail" | "apple mail" | "mail"));
+        if apple == Some(true) {
+            out.extend(Self::apple_mail_block(limit, unread_only));
+        }
+        let imap = if only_apple { vec![] } else if apple == Some(true) { self.mail_accounts(account).unwrap_or_default() } else { self.mail_accounts(account)? };
+        for acct in imap {
             let header = format!("## account={}  {}", acct.id, acct.address);
             let r = (|| -> Res<Vec<String>> {
                 let mut c = Self::open(&acct)?;
@@ -764,7 +807,35 @@ impl Commands {
 
     pub fn read_mail(&self, account: Option<&str>, uid: Option<i64>, message_id: Option<&str>) -> Res<String> {
         const MAX_CHARS: usize = 8000;
-        let (acct, uid, m) = self.fetch_one(account, uid, message_id)?;
+        let mid = message_id.map(str::trim).filter(|m| !m.is_empty());
+        let apple_first = account.is_some_and(|f| matches!(f.trim().to_lowercase().as_str(), "applemail" | "apple mail"));
+        let fetched = if apple_first { None } else { Some(self.fetch_one(account, uid, message_id)) };
+        let (acct, uid, m) = match fetched {
+            Some(Ok(v)) => v,
+            other => {
+                if let (Some(mid), Some(true)) = (mid, Self::wants_apple_mail(None)) {
+                    let reader = birdsong_mail::applemail::Reader::new(birdsong_mail::applemail::default_root());
+                    if let Ok(Some((row, _, Some(src)))) = reader.find(mid) {
+                        let e = mime::parse(&src);
+                        let mut lines = vec![
+                            format!("account=applemail message_id={}{}", row.message_id.unwrap_or_default(), if row.read { "" } else { " · unread" }),
+                            format!("From: {}", e.from().map(|a| format!("{} <{}>", a.display_name(), a.address)).unwrap_or_else(|| row.sender.clone())),
+                            format!("To: {}", e.addresses("to").into_iter().map(|a| a.address).collect::<Vec<_>>().join(", ")),
+                            format!("Subject: {}", e.subject().unwrap_or(row.subject)),
+                            String::new(),
+                        ];
+                        let text = Self::clean_mail_text(&e.text);
+                        let g: Vec<&str> = text.graphemes(true).collect();
+                        lines.push(g.iter().take(MAX_CHARS).copied().collect());
+                        return Ok(lines.join("\n"));
+                    }
+                }
+                match other {
+                    Some(Err(e)) => return Err(e),
+                    _ => return fail(format!("message_id {} is not in Apple Mail's inbox or sent folders", mid.unwrap_or("?"))),
+                }
+            }
+        };
         let e = mime::parse(&m.source);
         let unread = if m.flags.iter().any(|f| f == "\\Seen") { "" } else { " · unread" };
         let mut lines = vec![

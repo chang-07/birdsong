@@ -14,6 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 birdsong-core.workspace = true
+birdsong-mail = { path = "../mail" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

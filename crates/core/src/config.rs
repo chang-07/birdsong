@@ -22,6 +22,7 @@ pub enum ConfigKind {
     Demo,
     Beeper,
     Imessage,
+    Applemail,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,7 +81,7 @@ impl AccountConfig {
 
     pub fn account_kind(&self) -> AccountKind {
         match self.kind {
-            ConfigKind::Imap => AccountKind::Email,
+            ConfigKind::Imap | ConfigKind::Applemail => AccountKind::Email,
             ConfigKind::Matrix | ConfigKind::Beeper | ConfigKind::Imessage => AccountKind::Matrix,
             ConfigKind::Demo => self.presents_as.unwrap_or(AccountKind::Email),
         }
