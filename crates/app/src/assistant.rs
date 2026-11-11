@@ -182,6 +182,10 @@ fn executable(p: &Path) -> bool {
 }
 
 pub fn claude_path() -> Option<PathBuf> {
+    #[cfg(feature = "snapshot")]
+    if let Some(p) = std::env::var_os("BIRDSONG_CLAUDE") {
+        return Some(PathBuf::from(p));
+    }
     let h = home();
     [h.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into(), h.join(".claude/local/claude")]
         .into_iter()
@@ -388,6 +392,32 @@ pub fn about_prompt(title: &str, external_id: &str, question: &str) -> String {
 
 pub fn decode_history(data: &[u8]) -> Vec<Session> {
     serde_json::from_slice(data).unwrap_or_default()
+}
+
+pub fn run_plain(prompt: &str) -> Result<String, String> {
+    let Some(claude) = claude_path() else { return Err("Claude Code isn't installed.".into()) };
+    let args: Vec<String> = [
+        "-p",
+        prompt,
+        "--output-format",
+        "text",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--mcp-config",
+        r#"{"mcpServers":{}}"#,
+        "--tools",
+        "",
+    ]
+    .map(String::from)
+    .to_vec();
+    let out = command(&claude, &args).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || text.is_empty() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg });
+    }
+    Ok(text)
 }
 
 pub fn run_oneshot(prompt: &str) -> Result<String, String> {

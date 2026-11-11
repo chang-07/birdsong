@@ -485,7 +485,9 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
                 m.engine.apply_status(&id, state, detail);
             }
             m.on_engine(changed, cx);
-            crate::notify::delivered(&m.store, std::mem::take(&mut delivered), cx);
+            let ids = std::mem::take(&mut delivered);
+            crate::agent::delivered(&m.store, ids.clone(), cx);
+            crate::notify::delivered(&m.store, ids, cx);
         });
         if ok.is_err() {
             return;

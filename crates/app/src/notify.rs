@@ -28,7 +28,7 @@ pub fn install(model: &Entity<Model>, cx: &mut App) {
     cx.observe(model, |m, cx| set_badge(m.read(cx).unread_total)).detach();
 }
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_none() && platform::bundled()
 }
 
@@ -36,6 +36,18 @@ pub fn set_badge(unread: i64) {
     if BADGE.swap(unread, Ordering::Relaxed) != unread {
         platform::badge((unread > 0).then(|| unread.to_string()).as_deref());
     }
+}
+
+pub fn app_active() -> bool {
+    platform::app_active()
+}
+
+pub fn post_text(id: &str, title: &str, subtitle: &str, body: &str) {
+    if !enabled() {
+        return;
+    }
+    let body: String = body.chars().take(180).collect();
+    platform::post(&Banner { id: id.into(), title: title.into(), subtitle: subtitle.into(), body, thread: "birdsong-drafts".into() });
 }
 
 pub fn banner_for(conv: &Conversation, last: &Message, now: i64) -> Option<Banner> {

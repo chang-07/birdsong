@@ -62,6 +62,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             cx.update(|cx| cx.quit());
             return;
         }
+        if std::env::var_os("BIRDSONG_AGENT_PROBE").is_some() {
+            agent_probe(window, &model, cx).await;
+            cx.update(|cx| cx.quit());
+            return;
+        }
         if std::env::var_os("BIRDSONG_CLICK_PROBE").is_some() {
             click_probe(window, &model, cx).await;
             cx.update(|cx| cx.quit());
@@ -387,4 +392,51 @@ fn probe_key(window: AnyWindowHandle, s: &'static str, cx: &mut AsyncApp) {
         let handled = w.dispatch_keystroke(k, cx);
         eprintln!("CLICK   key {label} handled={handled}");
     });
+}
+
+async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    cx.update(|_| crate::agent::force_for_probe());
+    model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+    wait(600).await;
+    let target = model.read_with(cx, |m, _| {
+        m.items.iter().find(|i| {
+            m.store.conversation(&i.conversation.id).ok().flatten().and_then(|(_, msgs)| msgs.last().map(|l| !l.outbound && !l.read)).unwrap_or(false)
+        })
+        .map(|i| i.conversation.id.clone())
+    });
+    let Some(id) = target else {
+        eprintln!("AGENT no unread inbound chat in the demo data");
+        return;
+    };
+    model.update(cx, |m, cx| {
+        m.mode = crate::model::Mode::Calendar;
+        cx.notify();
+    });
+    eprintln!("AGENT scheduling {id}");
+    cx.update(|cx| crate::agent::schedule(id.clone(), cx));
+    wait(8000).await;
+    let drafts = model.read_with(cx, |m, _| m.store.outbox(Some(birdsong_core::OutboxStatus::Pending)).unwrap_or_default());
+    for d in drafts.iter().filter(|d| d.created_by == "auto-draft") {
+        eprintln!("AGENT draft for {} [{}]: {}", d.conversation_title, d.network.clone().unwrap_or_default(), d.body);
+    }
+    cx.update(|cx| crate::agent::schedule(id.clone(), cx));
+    wait(5000).await;
+    let count = model.read_with(cx, |m, _| {
+        m.store.outbox(Some(birdsong_core::OutboxStatus::Pending)).unwrap_or_default().iter().filter(|d| d.created_by == "auto-draft").count()
+    });
+    eprintln!("AGENT auto-drafts after a second trigger: {count}");
+    let _ = window.update(cx, |_, w, _| w.remove_window());
+    wait(800).await;
+    let (windows, alive) = cx.update(|cx| (cx.windows().len(), crate::background::model(cx).is_some()));
+    eprintln!("AGENT after close: windows={windows} model_alive={alive}");
+    cx.update(|cx| {
+        if let Some(m) = crate::background::model(cx) {
+            crate::open_main_window(m, false, cx);
+        }
+    });
+    wait(800).await;
+    let windows = cx.update(|cx| cx.windows().len());
+    eprintln!("AGENT after reopen: windows={windows}");
 }

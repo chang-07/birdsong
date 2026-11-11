@@ -397,6 +397,7 @@ impl Render for Workspace {
             .text_color(t.text)
             .font_family(".SystemUIFont")
             .text_size(px(13.))
+            .on_action(|_: &crate::CloseWindow, w: &mut Window, _: &mut App| w.remove_window())
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(Scope::All, w, cx)))
             .on_action(cx.listener(|this, _: &ChatSwitcher, w, cx| this.open_palette(Scope::Chats, w, cx)))
             .on_action(cx.listener(|this, _: &AgentSwitcher, w, cx| this.open_palette(Scope::Agent, w, cx)))

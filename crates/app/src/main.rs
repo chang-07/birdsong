@@ -1,6 +1,8 @@
 mod accounts;
 mod assistant;
+mod agent;
 mod avatar;
+mod background;
 mod calendar;
 mod components;
 mod embeds;
@@ -68,12 +70,25 @@ fn main() {
         }
     };
     let app_engine = engine.clone();
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty()
+            && let Some(model) = background::model(cx)
+        {
+            open_main_window(model, false, cx);
+        }
+        cx.activate(true);
+    });
+    app.run(move |cx| {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
         accounts::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-+", keymap::ZoomIn, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
+            KeyBinding::new("cmd-+", keymap::ZoomIn, None),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         shortcuts::bind_keys(cx);
         cx.set_menus(vec![Menu {
@@ -83,6 +98,10 @@ fn main() {
                 MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding),
                 MenuItem::action("Keyboard Shortcuts…", keymap::ShowShortcuts),
                 MenuItem::separator(),
+                MenuItem::action("Auto-Draft Replies On/Off", agent::ToggleAutoDraft),
+                MenuItem::action("Open at Login On/Off", agent::ToggleOpenAtLogin),
+                MenuItem::separator(),
+                MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Quit Birdsong", Quit),
             ],
             disabled: false,
@@ -100,42 +119,51 @@ fn main() {
         keymap::install(model.clone(), cx);
         zoom::install(cx);
         notify::install(&model, cx);
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Birdsong".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(14.), px(16.))),
-            }),
-            window_min_size: Some(size(px(860.), px(520.))),
-            ..Default::default()
-        };
-        let opened = cx.open_window(options, |window, cx| {
-            apply_theme(Theme::for_appearance(window.appearance()), window, cx);
-            window.observe_window_appearance(|window, cx| {
-                apply_theme(Theme::for_appearance(window.appearance()), window, cx);
-                window.refresh();
-            })
-            .detach();
-            let view = cx.new(|cx| Workspace::new(model.clone(), window, cx));
-            #[cfg(feature = "snapshot")]
-            if let Ok(dir) = std::env::var("BIRDSONG_SNAPSHOT_DIR") {
-                snapshot::run(dir.into(), window.window_handle(), view.clone(), model.clone(), cx);
-            }
-            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-        });
-        if let Err(e) = opened {
-            eprintln!("Birdsong couldn't open its window: {e:#}");
-            cx.quit();
-        }
+        background::keep(&model, cx);
+        agent::install(&model, cx);
+        open_main_window(model, true, cx);
         cx.activate(true);
     });
     engine.stop_all();
     drop(rt);
 }
 
-actions!(birdsong_app, [Quit]);
+actions!(birdsong_app, [Quit, CloseWindow]);
+
+fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Birdsong".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.), px(16.))),
+        }),
+        window_min_size: Some(size(px(860.), px(520.))),
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        apply_theme(Theme::for_appearance(window.appearance()), window, cx);
+        window.observe_window_appearance(|window, cx| {
+            apply_theme(Theme::for_appearance(window.appearance()), window, cx);
+            window.refresh();
+        })
+        .detach();
+        let view = cx.new(|cx| Workspace::new(model.clone(), window, cx));
+        #[cfg(feature = "snapshot")]
+        if first && let Ok(dir) = std::env::var("BIRDSONG_SNAPSHOT_DIR") {
+            snapshot::run(dir.into(), window.window_handle(), view.clone(), model.clone(), cx);
+        }
+        let _ = first;
+        cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+    });
+    if let Err(e) = opened {
+        eprintln!("Birdsong couldn't open its window: {e:#}");
+        if first {
+            cx.quit();
+        }
+    }
+}
 
 pub fn apply_theme(theme: Theme, window: &mut Window, cx: &mut App) {
     use gpui_kit::component::theme::{Theme as Kit, ThemeMode};
