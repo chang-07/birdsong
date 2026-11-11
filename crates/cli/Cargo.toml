@@ -1,0 +1,36 @@
+[package]
+name = "birdsong-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "omnibox"
+path = "src/main.rs"
+
+[lib]
+name = "birdsong_cli"
+path = "src/lib.rs"
+
+[dependencies]
+birdsong-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+regex.workspace = true
+dirs.workspace = true
+base64 = "0.22"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+libc = "0.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

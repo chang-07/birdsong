@@ -1,0 +1,322 @@
+{
+ "tools": [
+  {
+   "description": "Find messages by words, a sender name or an email address across mail and chats Birdsong has synced plus iMessage. Use it first when Chang mentions a person or topic. Newest first; each hit ends with the exact read_chat/read_mail call that opens it.",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "default": 20,
+      "description": "Max results (default 20, max 50).",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "query": {
+      "description": "Words to find (all must match), a sender name, or an address.",
+      "type": "string"
+     },
+     "source": {
+      "default": "all",
+      "description": "Limit to chats or mail.",
+      "enum": [
+       "all",
+       "chats",
+       "mail"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [
+     "query"
+    ],
+    "type": "object"
+   },
+   "name": "search"
+  },
+  {
+   "description": "Recent chats, newest first: iMessage/SMS plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "default": 25,
+      "description": "Max results (default 25, max 100).",
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "network": {
+      "description": "Only this network, e.g. whatsapp, instagram, imessage, sms, discord, linkedin.",
+      "type": "string"
+     },
+     "query": {
+      "description": "Chat or person name, fuzzy and case-insensitive.",
+      "type": "string"
+     },
+     "source": {
+      "default": "all",
+      "description": "Only Beeper-bridged chats or only the Messages app.",
+      "enum": [
+       "all",
+       "beeper",
+       "imessage"
+      ],
+      "type": "string"
+     },
+     "unread_only": {
+      "default": false,
+      "description": "Only chats with unread messages.",
+      "type": "boolean"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "list_chats"
+  },
+  {
+   "description": "Read a chat's latest messages, oldest first, with a header giving its title, network and id. A name picks the best match and lists other matches.",
+   "inputSchema": {
+    "properties": {
+     "chat": {
+      "description": "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com), or a chat/person name.",
+      "type": "string"
+     },
+     "limit": {
+      "default": 30,
+      "description": "Max results (default 30, max 200).",
+      "maximum": 200,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "chat"
+    ],
+    "type": "object"
+   },
+   "name": "read_chat"
+  },
+  {
+   "description": "Newest inbox mail per account. Each account starts with an account=… line; each message shows ● if unread, uid, date, sender, subject and a preview. Pass account + uid to read_mail or draft_email_reply.",
+   "inputSchema": {
+    "properties": {
+     "account": {
+      "description": "Only this account (account=… value, address or label substring). Omit for all.",
+      "type": "string"
+     },
+     "limit": {
+      "default": 15,
+      "description": "Max results (default 15, max 50).",
+      "maximum": 50,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "unread_only": {
+      "default": false,
+      "description": "Only unread messages.",
+      "type": "boolean"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "list_mail"
+  },
+  {
+   "description": "Read one email: headers, attachments and plain text. Pass account + uid from list_mail, or message_id from search (account optional then).",
+   "inputSchema": {
+    "properties": {
+     "account": {
+      "description": "Mail account: the account=… value from list_mail/list_accounts (an address or label substring also works).",
+      "type": "string"
+     },
+     "message_id": {
+      "description": "message_id from a search hit.",
+      "type": "string"
+     },
+     "uid": {
+      "description": "uid from list_mail.",
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "read_mail"
+  },
+  {
+   "description": "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from. Discord sends are always refused.",
+   "inputSchema": {
+    "properties": {
+     "body": {
+      "description": "Message text, in Chang's voice.",
+      "type": "string"
+     },
+     "chat": {
+      "description": "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com), or a chat/person name.",
+      "type": "string"
+     }
+    },
+    "required": [
+     "chat",
+     "body"
+    ],
+    "type": "object"
+   },
+   "name": "draft_message"
+  },
+  {
+   "description": "Queue a new email for Chang's approval; nothing is sent until he approves it in Birdsong. To answer an existing email use draft_email_reply instead so it threads.",
+   "inputSchema": {
+    "properties": {
+     "account": {
+      "description": "Account to send from (account=… value from list_accounts). Required if more than one account can send.",
+      "type": "string"
+     },
+     "body": {
+      "description": "Plain-text body.",
+      "type": "string"
+     },
+     "cc": {
+      "description": "Email addresses.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "subject": {
+      "description": "Subject line.",
+      "type": "string"
+     },
+     "to": {
+      "description": "Email addresses.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     }
+    },
+    "required": [
+     "to",
+     "subject",
+     "body"
+    ],
+    "type": "object"
+   },
+   "name": "draft_email"
+  },
+  {
+   "description": "Queue a threaded reply to an email for Chang's approval; nothing is sent until he approves. Recipients and Re: subject are filled in from the original.",
+   "inputSchema": {
+    "properties": {
+     "account": {
+      "description": "Mail account: the account=… value from list_mail/list_accounts (an address or label substring also works).",
+      "type": "string"
+     },
+     "body": {
+      "description": "Plain-text reply body, without the quoted original.",
+      "type": "string"
+     },
+     "message_id": {
+      "description": "message_id from a search hit, instead of account + uid.",
+      "type": "string"
+     },
+     "reply_all": {
+      "default": false,
+      "description": "Also cc everyone else on the original.",
+      "type": "boolean"
+     },
+     "uid": {
+      "description": "uid from list_mail.",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "body"
+    ],
+    "type": "object"
+   },
+   "name": "draft_email_reply"
+  },
+  {
+   "description": "Mark conversations read in Birdsong (and send read receipts where the network supports it). Never sends a message. Pass chats (ids or exact names), or all: true.",
+   "inputSchema": {
+    "properties": {
+     "all": {
+      "default": false,
+      "description": "Mark every unread conversation.",
+      "type": "boolean"
+     },
+     "chats": {
+      "description": "Chat ids or names from list_chats.",
+      "items": {
+       "type": "string"
+      },
+      "type": "array"
+     },
+     "source": {
+      "default": "all",
+      "description": "With all, limit to chats or mail.",
+      "enum": [
+       "all",
+       "chats",
+       "mail"
+      ],
+      "type": "string"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "mark_read"
+  },
+  {
+   "description": "Calendar events from today through the next N days, from every connected calendar. Read-only.",
+   "inputSchema": {
+    "properties": {
+     "days": {
+      "default": 7,
+      "description": "Days ahead (default 7, max 60).",
+      "maximum": 60,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "list_events"
+  },
+  {
+   "description": "Drafts you or Chang queued, newest first, with status (pending/sent/rejected/failed) and body.",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "default": 20,
+      "description": "Max results (default 20, max 100).",
+      "maximum": 100,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "pending_only": {
+      "default": false,
+      "description": "Only drafts still waiting for approval.",
+      "type": "boolean"
+     }
+    },
+    "required": [],
+    "type": "object"
+   },
+   "name": "list_outbox"
+  },
+  {
+   "description": "Connected chat networks and mail accounts (with the account=… ids other tools take).",
+   "inputSchema": {
+    "properties": {},
+    "required": [],
+    "type": "object"
+   },
+   "name": "list_accounts"
+  }
+ ]
+}

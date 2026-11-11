@@ -1,0 +1,914 @@
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+
+use birdsong_core::config::ConfigKind;
+use birdsong_core::{AccountConfig, AccountKind, Configuration, Draft, FeedQuery, MailEnvelope, OutboxStatus, Store, paths};
+use chrono::Days;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::beeper::BeeperClient;
+use crate::calendar::{self, Access};
+use crate::error::{CliError, Res, fail};
+use crate::format::{self, describe, parse_iso, snippet, when};
+use crate::imap::{FetchedMessage, ImapClient};
+use crate::imessage::{IMessageReader, is_imessage_chat};
+use crate::matcher::{self, ChatCandidate, ChatMatch, DISTANT_PAST};
+use crate::mime::{self, EmailAddress};
+use crate::oauth::{self, Secret};
+use crate::read_requests;
+
+const BLOCKED: [&str; 1] = ["discord"];
+
+#[derive(Debug, Clone)]
+pub struct ChatRow {
+    pub candidate: ChatCandidate,
+    pub snippet: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Commands {
+    store: OnceCell<Store>,
+    beeper: OnceCell<Res<BeeperClient>>,
+    pub imessage: IMessageReader,
+}
+
+fn usize_of(n: i64) -> usize {
+    usize::try_from(n.max(0)).unwrap_or(usize::MAX)
+}
+
+fn join(v: &[String], sep: &str) -> String {
+    v.join(sep)
+}
+
+impl Commands {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_imessage(imessage: IMessageReader) -> Self {
+        Self { imessage, ..Self::default() }
+    }
+
+    fn client(&self) -> Res<&BeeperClient> {
+        self.beeper.get_or_init(BeeperClient::from_env).as_ref().map_err(Clone::clone)
+    }
+
+    pub fn store(&self) -> Res<&Store> {
+        if let Some(s) = self.store.get() {
+            return Ok(s);
+        }
+        std::fs::create_dir_all(paths::support_dir())?;
+        let s = Store::open(paths::database())?;
+        let _ = self.store.set(s);
+        self.store.get().ok_or_else(|| CliError::new("store unavailable"))
+    }
+
+    fn config() -> Res<Configuration> {
+        Ok(Configuration::load(&paths::config())?)
+    }
+
+    pub fn accounts(&self) -> Res<String> {
+        let mut lines = vec![];
+        match self.client().and_then(BeeperClient::accounts) {
+            Ok(accounts) => {
+                for a in accounts {
+                    let user = a.user.as_ref();
+                    let name = user.and_then(|u| u.full_name.clone()).or_else(|| user.and_then(|u| u.username.clone())).unwrap_or_default();
+                    lines.push(format!(
+                        "chat  {}  {}  [{}]",
+                        a.network.as_deref().unwrap_or("?"),
+                        name,
+                        a.status.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+            Err(e) => lines.push(format!("chat  Beeper unavailable: {e}")),
+        }
+        if IMessageReader::has_access() {
+            lines.push("chat  iMessage/SMS  (Messages app)".into());
+        }
+        if let Ok(cfg) = Self::config() {
+            for a in cfg.accounts.iter().filter(|a| a.kind == ConfigKind::Imap) {
+                let ro = if a.smtp.is_none() { "  (read-only, cannot send)" } else { "" };
+                lines.push(format!("mail  account={}  {}{ro}", a.id, a.address));
+            }
+        }
+        Ok(if lines.is_empty() { "(no accounts connected)".into() } else { lines.join("\n") })
+    }
+
+    fn beeper_chats(&self, limit: i64) -> Res<Vec<crate::beeper::BeeperChat>> {
+        let c = self.client()?;
+        match c.chats(limit) {
+            Ok(l) => Ok(l.items),
+            Err(_) if limit > 50 => Ok(c.chats(50)?.items),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn chat_rows(&self, source: Option<&str>, network: Option<&str>, limit: i64) -> (Vec<ChatRow>, Vec<String>) {
+        let imsg = ["imessage", "sms", "rcs", "messages"];
+        let mut src = source.unwrap_or("all").to_lowercase();
+        let mut net = network.map(str::to_lowercase);
+        if imsg.contains(&src.as_str()) {
+            src = "imessage".into();
+        } else if !["all", "beeper", ""].contains(&src.as_str()) {
+            net = net.or_else(|| Some(src.clone()));
+            src = "all".into();
+        }
+        if let Some(n) = net.clone()
+            && imsg.contains(&n.as_str()) {
+                src = "imessage".into();
+                net = if n == "sms" || n == "rcs" { Some(n) } else { None };
+            }
+        let mut rows = vec![];
+        let mut errors = vec![];
+        if src != "imessage" {
+            match self.beeper_chats(limit) {
+                Ok(chats) => {
+                    for c in chats {
+                        let aliases = c
+                            .participants
+                            .as_ref()
+                            .map(|p| p.items.iter().filter(|u| u.is_self != Some(true)).filter_map(|u| u.full_name.clone().or_else(|| u.username.clone())).collect())
+                            .unwrap_or_default();
+                        rows.push(ChatRow {
+                            candidate: ChatCandidate {
+                                title: c.title.clone().unwrap_or_else(|| "(untitled)".into()),
+                                network: c.network.clone().unwrap_or_else(|| "Beeper".into()),
+                                last_activity: parse_iso(c.last_activity.as_deref()).unwrap_or(DISTANT_PAST),
+                                unread: c.unread_count.unwrap_or(0),
+                                aliases,
+                                id: c.id,
+                            },
+                            snippet: None,
+                        });
+                    }
+                }
+                Err(e) => errors.push(format!("(Beeper chats unavailable: {e})")),
+            }
+        }
+        if src != "beeper" {
+            match self.imessage.chats(limit) {
+                Ok(chats) => {
+                    for c in chats {
+                        rows.push(ChatRow {
+                            candidate: ChatCandidate {
+                                network: if c.service.is_empty() { "iMessage".into() } else { c.service.clone() },
+                                id: c.guid,
+                                title: c.title,
+                                last_activity: c.last_activity,
+                                unread: c.unread,
+                                aliases: c.participants,
+                            },
+                            snippet: None,
+                        });
+                    }
+                }
+                Err(e) => errors.push(format!("(iMessage unavailable: {e})")),
+            }
+        }
+        if let Some(n) = net.filter(|n| !n.is_empty()) {
+            rows.retain(|r| r.candidate.network.to_lowercase().contains(&n));
+        }
+        rows.sort_by_key(|r| std::cmp::Reverse(r.candidate.last_activity));
+        (rows, errors)
+    }
+
+    fn add_snippets(&self, rows: Vec<ChatRow>) -> Vec<ChatRow> {
+        let mut previews: HashMap<String, String> = HashMap::new();
+        if let Ok(feed) = self.store().and_then(|s| Ok(s.feed(&FeedQuery { limit: 500, ..FeedQuery::default() })?)) {
+            for f in feed.into_iter().filter(|f| !f.preview.is_empty()) {
+                let who = if f.last_outbound { "me".to_string() } else { f.preview_sender.clone() };
+                let text = if who.is_empty() { f.preview.clone() } else { format!("{who}: {}", f.preview) };
+                previews.insert(f.conversation.external_id.clone(), text);
+            }
+        }
+        rows.into_iter()
+            .map(|mut r| {
+                if is_imessage_chat(&r.candidate.id) {
+                    if let Some(m) = self.imessage.messages(&r.candidate.id, 1, 0).ok().and_then(|v| v.into_iter().last()) {
+                        r.snippet = Some(format!("{}: {}", m.sender_name, if m.text.is_empty() { "[attachment]" } else { &m.text }));
+                    }
+                } else {
+                    r.snippet = previews.get(&r.candidate.id).cloned();
+                }
+                r
+            })
+            .collect()
+    }
+
+    fn chat_line(r: &ChatRow) -> String {
+        let c = &r.candidate;
+        let unread = if c.unread > 0 { format!("● {} unread · ", c.unread) } else { String::new() };
+        let mut line = format!("{unread}[{}] {} · {} · id={}", c.network, c.title, when(c.last_activity), c.id);
+        if let Some(s) = r.snippet.as_ref().filter(|s| !s.is_empty()) {
+            line.push_str("\n    ");
+            line.push_str(&snippet(s, &[], 110));
+        }
+        line
+    }
+
+    pub fn chats(&self, limit: i64, unread_only: bool, source: Option<&str>, network: Option<&str>, query: Option<&str>) -> Res<String> {
+        let filtered = unread_only || network.is_some() || query.is_some();
+        let (mut rows, errors) = self.chat_rows(source, network, if filtered { limit.max(100) } else { limit });
+        if unread_only {
+            rows.retain(|r| r.candidate.unread > 0);
+        }
+        if let Some(q) = query.filter(|q| !q.is_empty()) {
+            let cands: Vec<ChatCandidate> = rows.iter().map(|r| r.candidate.clone()).collect();
+            let ranked: Vec<_> = matcher::rank(q, &cands).into_iter().filter(|r| r.1 >= 40).collect();
+            let mut by_id: HashMap<String, ChatRow> = HashMap::new();
+            for r in &rows {
+                by_id.entry(r.candidate.id.clone()).or_insert_with(|| r.clone());
+            }
+            let hits: Vec<ChatRow> = ranked.iter().filter_map(|(c, _)| by_id.get(&c.id).cloned()).collect();
+            if hits.is_empty() {
+                let near: Vec<String> = matcher::closest(q, &cands, 5).iter().map(describe).collect();
+                let first = format!(
+                    "No chat title matched \"{q}\".{}",
+                    if near.is_empty() { String::new() } else { format!(" Closest: {}", near.join("; ")) }
+                );
+                let mut out = vec![first, "To find messages by content or sender, use search.".into()];
+                out.extend(errors);
+                return Ok(out.join("\n"));
+            }
+            rows = hits;
+        }
+        let total = rows.len();
+        rows.truncate(usize_of(limit));
+        let shown = self.add_snippets(rows);
+        let mut out: Vec<String> = shown.iter().map(Self::chat_line).collect();
+        if shown.is_empty() {
+            out = vec![if unread_only { "No unread chats.".into() } else { "(no chats)".into() }];
+        }
+        if total > shown.len() {
+            out.push(format!("({} more; raise limit or pass query)", total - shown.len()));
+        }
+        out.extend(errors);
+        Ok(out.join("\n"))
+    }
+
+    pub fn resolve_chat(&self, query: &str, strict: bool) -> Res<(ChatCandidate, Vec<ChatCandidate>)> {
+        let q = query.trim();
+        if q.is_empty() {
+            return fail("chat is empty: pass a chat id from list_chats/search, or a chat name");
+        }
+        if is_imessage_chat(q)
+            && let Ok(Some(c)) = self.imessage.chat(q) {
+                let net = if c.service.is_empty() { "iMessage".to_string() } else { c.service.clone() };
+                let mut cand = ChatCandidate::new(c.guid, c.title, net, c.last_activity);
+                cand.unread = c.unread;
+                return Ok((cand, vec![]));
+            }
+        if q.contains(':') && !q.contains(' ')
+            && let Ok(c) = self.client().and_then(|cl| cl.chat(q)) {
+                let mut cand = ChatCandidate::new(
+                    c.id.clone(),
+                    c.title.clone().unwrap_or_else(|| c.id.clone()),
+                    c.network.clone().unwrap_or_else(|| "Beeper".into()),
+                    parse_iso(c.last_activity.as_deref()).unwrap_or(DISTANT_PAST),
+                );
+                cand.unread = c.unread_count.unwrap_or(0);
+                return Ok((cand, vec![]));
+            }
+        let (rows, errors) = self.chat_rows(None, None, 200);
+        let note = if errors.is_empty() { String::new() } else { format!(" {}", errors.join(" ")) };
+        let cands: Vec<ChatCandidate> = rows.into_iter().map(|r| r.candidate).collect();
+        match matcher::resolve(q, &cands, strict) {
+            ChatMatch::Found(c, others) => Ok((c, others)),
+            ChatMatch::Ambiguous(list) => fail(format!(
+                "\"{q}\" matches several chats; retry with one id: {}{note}",
+                list.iter().map(describe).collect::<Vec<_>>().join("; ")
+            )),
+            ChatMatch::None(closest) => {
+                let near = if closest.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Closest: {}.", closest.iter().map(describe).collect::<Vec<_>>().join("; "))
+                };
+                fail(format!("No chat matched \"{q}\".{near} Use list_chats query=… or search to find it.{note}"))
+            }
+        }
+    }
+
+    pub fn read(&self, chat: &str, limit: i64) -> Res<String> {
+        let (c, others) = self.resolve_chat(chat, false)?;
+        let unread = if c.unread > 0 { format!(" · {} unread", c.unread) } else { String::new() };
+        let mut lines = vec![format!("{} [{}] id={}{unread}", c.title, c.network, c.id)];
+        if !others.is_empty() {
+            lines.push(format!("(also matched: {})", others.iter().map(describe).collect::<Vec<_>>().join("; ")));
+        }
+        if is_imessage_chat(&c.id) {
+            let msgs = self.imessage.messages(&c.id, limit, 0)?;
+            for m in &msgs {
+                let files: String = m
+                    .attachments
+                    .iter()
+                    .map(|a| format!(" [{}: {}]", if a.mime_type.is_empty() { "file" } else { &a.mime_type }, a.filename))
+                    .collect();
+                lines.push(format!("{}  {}: {}{files}", when(m.date), m.sender_name, m.text));
+            }
+            if msgs.is_empty() {
+                lines.push("(no messages)".into());
+            }
+            return Ok(lines.join("\n"));
+        }
+        let mut items = self.client()?.messages(&c.id)?.items;
+        items.sort_by_key(|m| parse_iso(m.timestamp.as_deref()).unwrap_or(DISTANT_PAST));
+        let empty = items.is_empty();
+        let skip = items.len().saturating_sub(usize_of(limit));
+        for m in items.iter().skip(skip) {
+            let who = if m.is_sender.unwrap_or(false) { "me" } else { m.sender_name.as_deref().unwrap_or("?") };
+            let files: String = m
+                .attachments
+                .iter()
+                .flatten()
+                .map(|a| format!(" [{}: {}]", a.kind.as_deref().unwrap_or("file"), a.file_name.as_deref().unwrap_or("attachment")))
+                .collect();
+            let at = parse_iso(m.timestamp.as_deref()).map(when).unwrap_or_else(|| "?".into());
+            lines.push(format!("{at}  {who}: {}{files}", m.text.as_deref().unwrap_or("")));
+        }
+        if empty {
+            lines.push("(no messages)".into());
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn draft(&self, chat: &str, body: &str, created_by: &str) -> Res<String> {
+        if body.trim().is_empty() {
+            return fail("body is empty");
+        }
+        let chat_id = self.resolve_chat(chat, true)?.0.id;
+        if is_imessage_chat(&chat_id) {
+            let Some(c) = self.imessage.chat(&chat_id)? else { return fail(format!("no iMessage chat {chat_id}")) };
+            let item = self.store()?.enqueue_draft(&Draft {
+                account_id: "imessage".into(),
+                conversation_id: chat_id.clone(),
+                conversation_external_id: chat_id.clone(),
+                conversation_title: c.title.clone(),
+                network: Some("iMessage".into()),
+                body: body.into(),
+                created_by: created_by.into(),
+                envelope: None,
+            })?;
+            return Ok(format!("Queued draft {} [pending] to iMessage · {}. Not sent: Chang approves it in Birdsong's Drafts.", item.id, c.title));
+        }
+        let c = self.client()?.chat(&chat_id)?;
+        let net = c.network.clone().unwrap_or_else(|| "?".into());
+        let title = c.title.clone().unwrap_or_else(|| chat_id.clone());
+        let item = self.store()?.enqueue_draft(&Draft {
+            account_id: "beeper".into(),
+            conversation_id: chat_id.clone(),
+            conversation_external_id: chat_id.clone(),
+            conversation_title: title.clone(),
+            network: Some(net.clone()),
+            body: body.into(),
+            created_by: created_by.into(),
+            envelope: None,
+        })?;
+        let note = if BLOCKED.contains(&net.to_lowercase().as_str()) {
+            format!(" Note: {net} sends are blocked, so approval will refuse it.")
+        } else {
+            String::new()
+        };
+        Ok(format!("Queued draft {} [pending] to {net} · {title}. Not sent: Chang approves it in Birdsong's Drafts.{note}", item.id))
+    }
+
+    pub fn draft_email(&self, account: Option<&str>, to: &[String], cc: &[String], subject: &str, body: &str, created_by: &str) -> Res<String> {
+        let acct = self.sending_account(account)?;
+        if to.is_empty() {
+            return fail("to is empty: pass at least one recipient address");
+        }
+        let bad: Vec<String> = to.iter().chain(cc).filter(|a| !a.contains('@')).cloned().collect();
+        if !bad.is_empty() {
+            return fail(format!("not email addresses: {}. Look the address up with search first.", bad.join(", ")));
+        }
+        let env = MailEnvelope { to: to.to_vec(), cc: cc.to_vec(), subject: subject.into(), in_reply_to: None, references: vec![] };
+        self.queue_email(&acct, env, body, created_by)
+    }
+
+    fn sending_account(&self, account: Option<&str>) -> Res<AccountConfig> {
+        let all = self.mail_accounts(account)?;
+        if account.is_none_or(str::is_empty) && all.len() > 1 {
+            return fail(format!("pass account: one of {}", all.iter().map(|a| format!("{} ({})", a.id, a.address)).collect::<Vec<_>>().join(", ")));
+        }
+        let Some(acct) = all.into_iter().next() else { return fail("no mail account is set up") };
+        if acct.smtp.is_none() {
+            return fail(format!("{} cannot send (no SMTP settings); pick another account", acct.address));
+        }
+        Ok(acct)
+    }
+
+    pub fn draft_reply(&self, account: Option<&str>, uid: Option<i64>, message_id: Option<&str>, body: &str, reply_all: bool, created_by: &str) -> Res<String> {
+        let (acct, uid, m) = self.fetch_one(account, uid, message_id)?;
+        if acct.smtp.is_none() {
+            return fail(format!("{} cannot send (no SMTP settings)", acct.address));
+        }
+        let e = mime::parse(&m.source);
+        let me = acct.address.to_lowercase();
+        let reply_to = e.addresses("reply-to");
+        let reply_to: Vec<EmailAddress> = if reply_to.is_empty() { e.from().into_iter().collect() } else { reply_to };
+        let not_me = |v: Vec<EmailAddress>| -> Vec<String> { v.into_iter().map(|a| a.address).filter(|a| a.to_lowercase() != me).collect() };
+        let mut to = not_me(reply_to);
+        if to.is_empty() {
+            to = not_me(e.addresses("to"));
+        }
+        if to.is_empty() {
+            to = e.addresses("to").into_iter().map(|a| a.address).collect();
+        }
+        if to.is_empty() {
+            return fail(format!("could not work out who to reply to for uid {uid}; use draft_email with explicit to"));
+        }
+        let mut cc = vec![];
+        if reply_all {
+            cc = e
+                .addresses("to")
+                .into_iter()
+                .chain(e.addresses("cc"))
+                .map(|a| a.address)
+                .filter(|a| a.to_lowercase() != me && !to.iter().any(|t| t.to_lowercase() == a.to_lowercase()))
+                .collect();
+        }
+        let subj = e.subject().unwrap_or_default();
+        let subject = if subj.to_lowercase().starts_with("re:") { subj } else { format!("Re: {subj}") };
+        let mid = e.message_id();
+        let mut refs = e.references();
+        refs.extend(mid.clone());
+        let refs: Vec<String> = refs.iter().skip(refs.len().saturating_sub(10)).cloned().collect();
+        let env = MailEnvelope { to, cc, subject, in_reply_to: mid, references: refs };
+        self.queue_email(&acct, env, body, created_by)
+    }
+
+    fn queue_email(&self, acct: &AccountConfig, env: MailEnvelope, body: &str, created_by: &str) -> Res<String> {
+        if body.trim().is_empty() {
+            return fail("body is empty");
+        }
+        let to = join(&env.to, ", ");
+        let title = format!("{} → {to}", env.subject);
+        let cc = if env.cc.is_empty() { String::new() } else { format!(" cc {}", join(&env.cc, ", ")) };
+        let subject = env.subject.clone();
+        let conversation_id = env.in_reply_to.clone().unwrap_or_else(|| format!("new-{}", uuid::Uuid::new_v4().to_string().to_uppercase()));
+        let item = self.store()?.enqueue_draft(&Draft {
+            account_id: acct.id.clone(),
+            conversation_id,
+            conversation_external_id: env.in_reply_to.clone().unwrap_or_default(),
+            conversation_title: title,
+            network: Some("Mail".into()),
+            body: body.into(),
+            created_by: created_by.into(),
+            envelope: Some(env),
+        })?;
+        Ok(format!(
+            "Queued draft {} [pending] email from {} to {to}{cc}, subject \"{subject}\". Not sent: Chang approves it in Birdsong's Drafts.",
+            item.id, acct.address
+        ))
+    }
+
+    pub fn mark_read(&self, targets: &[String], all: bool, source: Option<&str>) -> Res<String> {
+        if !all && targets.is_empty() {
+            return fail("pass chats (ids or names from list_chats), or all: true");
+        }
+        let kind = match source.map(str::to_lowercase).as_deref() {
+            Some("mail" | "email") => Some(AccountKind::Email),
+            Some("chats" | "chat") => Some(AccountKind::Matrix),
+            _ => None,
+        };
+        let s = self.store()?;
+        let unread = s.unread_conversations(kind, None)?;
+        let mut found: Vec<birdsong_core::UnreadConversation> = vec![];
+        let mut missed: Vec<String> = vec![];
+        if all {
+            found = unread;
+        } else {
+            let cands: Vec<ChatCandidate> = unread
+                .iter()
+                .map(|u| {
+                    let mut c = ChatCandidate::new(u.id.clone(), u.title.clone(), if u.kind == AccountKind::Email { "Mail" } else { "chat" }, DISTANT_PAST);
+                    c.unread = u.unread;
+                    c
+                })
+                .collect();
+            for t in targets {
+                let mut matched = s.unread_conversations(kind, Some(std::slice::from_ref(t)))?;
+                if matched.is_empty()
+                    && let ChatMatch::Found(c, _) = matcher::resolve(t, &cands, true)
+                        && let Some(u) = unread.iter().find(|u| u.id == c.id) {
+                            matched = vec![u.clone()];
+                        }
+                if matched.is_empty() {
+                    missed.push(t.clone());
+                }
+                for u in matched {
+                    if !found.iter().any(|f| f.id == u.id) {
+                        found.push(u);
+                    }
+                }
+            }
+        }
+        let mut out = if found.is_empty() {
+            "Nothing marked: no unread conversation matched.".to_string()
+        } else {
+            let ids: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
+            read_requests::enqueue(&ids, &paths::support_dir())?;
+            let names = found.iter().take(12).map(|f| format!("{} ({})", f.title, f.unread)).collect::<Vec<_>>().join(", ");
+            let more = if found.len() > 12 { format!(" and {} more", found.len() - 12) } else { String::new() };
+            format!("Marked {} conversation{} as read in Birdsong: {names}{more}.", found.len(), if found.len() == 1 { "" } else { "s" })
+        };
+        if !missed.is_empty() {
+            out.push_str(&format!(" Not marked (already read, not synced into Birdsong, or no single match): {}.", missed.join(", ")));
+        }
+        Ok(out)
+    }
+
+    pub fn outbox(&self, pending_only: bool, limit: i64) -> Res<String> {
+        let items = self.store()?.outbox(if pending_only { Some(OutboxStatus::Pending) } else { None })?;
+        if items.is_empty() {
+            return Ok(if pending_only { "No pending drafts.".into() } else { "(outbox empty)".into() });
+        }
+        let limit = usize_of(limit);
+        let mut lines: Vec<String> = items
+            .iter()
+            .take(limit)
+            .map(|i| {
+                let mut line = format!("{}  [{}]  {} · {}", i.id, i.status.as_str(), i.network.as_deref().unwrap_or("?"), i.conversation_title);
+                if let Some(env) = i.envelope.as_ref().filter(|e| !e.cc.is_empty()) {
+                    line.push_str(&format!("  cc {}", env.cc.join(", ")));
+                }
+                line.push_str("\n    ");
+                line.push_str(&i.body.replace('\n', "\n    "));
+                if let Some(e) = &i.error {
+                    line.push_str(&format!("\n    error: {e}"));
+                }
+                line
+            })
+            .collect();
+        if items.len() > limit {
+            lines.push(format!("({} older; raise limit)", items.len() - limit));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn approve(&self, _id: &str) -> Res<String> {
+        fail("approve is not available from the CLI: Chang approves drafts in Birdsong's Drafts, so nothing is ever sent from here")
+    }
+
+    pub fn reject(&self, id: &str) -> Res<String> {
+        self.store()?.reject_draft(id, "user")?;
+        Ok(format!("rejected {id}"))
+    }
+
+    pub fn events(&self, days: i64) -> Res<String> {
+        let links = calendar::links(&paths::support_dir());
+        let access = calendar::access();
+        if access != Access::Granted && links.is_empty() {
+            return fail("no calendar is connected; open Omnibox › Calendar and link Google, Outlook or the Calendar app");
+        }
+        let now_ms = format::now_ms();
+        let start_day = format::local(now_ms).map(|d| d.date_naive());
+        let start = start_day.and_then(crate::tz::midnight).unwrap_or(now_ms);
+        let end = u64::try_from(days.max(1))
+            .ok()
+            .and_then(|d| start_day?.checked_add_days(Days::new(d)))
+            .and_then(crate::tz::midnight)
+            .unwrap_or(start);
+        let mut events = if access == Access::Granted { calendar::local_events(start, end) } else { vec![] };
+        let (remote, errors) = calendar::remote_events(&links, start, end);
+        let key = |e: &calendar::CalendarEvent| format!("{}|{}", e.title.to_lowercase(), e.start / 60_000);
+        let mut seen: HashSet<String> = events.iter().map(key).collect();
+        events.extend(remote.into_iter().filter(|e| seen.insert(key(e))));
+        events.sort_by_key(|e| e.start);
+        let fmt = |ms: i64, f: &str| format::local(ms).map(|d| d.format(f).to_string()).unwrap_or_default();
+        let mut lines: Vec<String> = events
+            .iter()
+            .map(|e| {
+                let day = fmt(e.start, "%a %b %-d");
+                let at = if e.all_day {
+                    format!("{day} all day")
+                } else {
+                    format!("{day} {}–{}", fmt(e.start, "%-I:%M %p"), fmt(e.end, "%-I:%M %p"))
+                };
+                let mut line = format!("{at}  {}  [{}]", e.title, e.calendar);
+                if let Some(loc) = e.location.as_ref().filter(|l| !l.is_empty()) {
+                    line.push_str(&format!("  @ {loc}"));
+                }
+                line
+            })
+            .collect();
+        if lines.is_empty() {
+            lines = vec![format!("No events in the next {days} days.")];
+        }
+        lines.extend(errors.iter().map(|e| format!("(could not read {e})")));
+        Ok(lines.join("\n"))
+    }
+
+    pub fn mail_accounts(&self, filter: Option<&str>) -> Res<Vec<AccountConfig>> {
+        let cfg = Self::config()?;
+        let all: Vec<AccountConfig> = cfg.accounts.into_iter().filter(|a| a.kind == ConfigKind::Imap).collect();
+        let f = filter.map(|f| f.to_lowercase().trim().to_string()).unwrap_or_default();
+        if f.is_empty() || f == "all" {
+            return Ok(all);
+        }
+        let exact: Vec<AccountConfig> = all
+            .iter()
+            .filter(|a| a.id.to_lowercase() == f || a.address.to_lowercase() == f || a.label.to_lowercase() == f)
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+        let hit: Vec<AccountConfig> = all
+            .iter()
+            .filter(|a| a.id.to_lowercase().contains(&f) || a.address.to_lowercase().contains(&f) || a.label.to_lowercase().contains(&f))
+            .cloned()
+            .collect();
+        if hit.is_empty() {
+            return fail(format!(
+                "no mail account matches \"{f}\"; accounts: {}",
+                all.iter().map(|a| format!("{} ({})", a.id, a.address)).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Ok(hit)
+    }
+
+    fn open(acct: &AccountConfig) -> Res<ImapClient> {
+        let Some(imap) = acct.imap.as_ref() else { return fail(format!("{} has no IMAP settings", acct.address)) };
+        let auth = oauth::imap_auth(acct)?;
+        let local = matches!(imap.host.as_str(), "127.0.0.1" | "localhost" | "::1");
+        let tls = !(local && std::env::var("BIRDSONG_IMAP_INSECURE_LOCAL").is_ok_and(|v| v == "1"));
+        let mut c = ImapClient::connect(&imap.host, imap.port_or(993), tls)?;
+        match &auth.secret {
+            Secret::AccessToken(t) => c.authenticate_oauth(&auth.username, t)?,
+            Secret::Password(p) => c.login(&auth.username, p)?,
+        }
+        c.select(acct.mailbox.as_deref().unwrap_or("INBOX"))?;
+        Ok(c)
+    }
+
+    pub fn clean_mail_text(text: &str) -> String {
+        let mut raw = text.to_string();
+        for (k, v) in [
+            ("&zwnj;", ""),
+            ("&nbsp;", " "),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("\u{200C}", ""),
+            ("\u{00A0}", " "),
+            ("\u{034F}", ""),
+            ("&amp;", "&"),
+        ] {
+            raw = raw.replace(k, v);
+        }
+        let lines: Vec<&str> = raw
+            .split(['\n', '\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'])
+            .map(|l| l.trim_matches(|c: char| c.is_whitespace()))
+            .collect();
+        lines.split(|l| l.is_empty()).filter(|g| !g.is_empty()).map(|g| g.join("\n")).collect::<Vec<_>>().join("\n\n")
+    }
+
+    pub fn mail(&self, account: Option<&str>, limit: i64, unread_only: bool) -> Res<String> {
+        let mut out = vec![];
+        for acct in self.mail_accounts(account)? {
+            let header = format!("## account={}  {}", acct.id, acct.address);
+            let r = (|| -> Res<Vec<String>> {
+                let mut c = Self::open(&acct)?;
+                let total = c.exists;
+                if total <= 0 {
+                    c.logout();
+                    return Ok(vec![format!("{header}\n(empty)")]);
+                }
+                let span = if unread_only { limit.saturating_mul(3).clamp(30, 60) } else { limit };
+                let first = total.saturating_sub(span).saturating_add(1).max(1);
+                let mut msgs = c.fetch(&format!("{first}:{total}"), false)?;
+                c.logout();
+                let mut block = vec![header.clone()];
+                msgs.sort_by_key(|m| std::cmp::Reverse(m.uid));
+                let mut shown = 0;
+                for m in &msgs {
+                    let seen = m.flags.iter().any(|f| f == "\\Seen");
+                    if unread_only && seen {
+                        continue;
+                    }
+                    if shown >= limit {
+                        break;
+                    }
+                    shown += 1;
+                    let e = mime::parse(&m.source);
+                    let from = e
+                        .from()
+                        .map(|a| match &a.name {
+                            Some(n) => format!("{n} <{}>", a.address),
+                            None => a.address.clone(),
+                        })
+                        .unwrap_or_else(|| "?".into());
+                    let date = e.date().map(when).unwrap_or_default();
+                    let subject = e.subject().unwrap_or_else(|| "(no subject)".into());
+                    let mut line = format!("{}uid {} · {date} · {from} — {subject}", if seen { "" } else { "● " }, m.uid);
+                    let preview = snippet(&Self::clean_mail_text(&e.text), &[], 110);
+                    if !preview.is_empty() {
+                        line.push_str("\n    ");
+                        line.push_str(&preview);
+                    }
+                    block.push(line);
+                }
+                if shown == 0 {
+                    block.push(if unread_only { format!("(no unread in the newest {span})") } else { "(empty)".into() });
+                }
+                Ok(block)
+            })();
+            match r {
+                Ok(block) => out.extend(block),
+                Err(e) => out.push(format!("{header}\nerror: {e}")),
+            }
+        }
+        Ok(if out.is_empty() { "(no mail accounts set up)".into() } else { out.join("\n") })
+    }
+
+    pub fn fetch_one(&self, account: Option<&str>, uid: Option<i64>, message_id: Option<&str>) -> Res<(AccountConfig, i64, FetchedMessage)> {
+        let accounts = self.mail_accounts(account)?;
+        if accounts.is_empty() {
+            return fail("no mail account is set up");
+        }
+        let mid = message_id.map(str::trim).unwrap_or("");
+        let uid = uid.filter(|u| *u > 0);
+        if let Some(uid) = uid {
+            if accounts.len() > 1 && mid.is_empty() {
+                return fail(format!(
+                    "uid is per account; pass account too (the account=… line above it in list_mail): {}",
+                    accounts.iter().map(|a| a.id.clone()).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if let [acct] = accounts.as_slice() {
+                let mut c = Self::open(acct)?;
+                let msgs = c.fetch(&uid.to_string(), true)?;
+                c.logout();
+                let Some(m) = msgs.into_iter().next() else {
+                    return fail(format!(
+                        "uid {uid} not found in {} ({}); run list_mail account={} for current uids",
+                        acct.id, acct.address, acct.id
+                    ));
+                };
+                return Ok((acct.clone(), uid, m));
+            }
+        }
+        if mid.is_empty() {
+            return fail("pass account + uid (from list_mail) or message_id (from search)");
+        }
+        for acct in &accounts {
+            let Ok(mut c) = Self::open(acct) else { continue };
+            let found = c.search_message_id(mid).ok().and_then(|v| v.into_iter().max());
+            if let Some(found) = found
+                && let Some(m) = c.fetch(&found.to_string(), true).ok().and_then(|v| v.into_iter().next()) {
+                    c.logout();
+                    return Ok((acct.clone(), found, m));
+                }
+            c.logout();
+        }
+        fail(format!("message_id {mid} is not in any inbox (it may be archived or in another folder)"))
+    }
+
+    pub fn read_mail(&self, account: Option<&str>, uid: Option<i64>, message_id: Option<&str>) -> Res<String> {
+        const MAX_CHARS: usize = 8000;
+        let (acct, uid, m) = self.fetch_one(account, uid, message_id)?;
+        let e = mime::parse(&m.source);
+        let unread = if m.flags.iter().any(|f| f == "\\Seen") { "" } else { " · unread" };
+        let mut lines = vec![
+            format!("account={} uid={uid}{unread}", acct.id),
+            format!("From: {}", e.from().map(|a| format!("{} <{}>", a.display_name(), a.address)).unwrap_or_else(|| "?".into())),
+            format!("To: {}", e.addresses("to").into_iter().map(|a| a.address).collect::<Vec<_>>().join(", ")),
+        ];
+        let cc: Vec<String> = e.addresses("cc").into_iter().map(|a| a.address).collect();
+        if !cc.is_empty() {
+            lines.push(format!("Cc: {}", cc.join(", ")));
+        }
+        lines.push(format!("Subject: {}", e.subject().unwrap_or_default()));
+        lines.push(format!("Date: {}", e.date().map(when).or_else(|| e.header("date").map(str::to_string)).unwrap_or_default()));
+        if !e.attachments.is_empty() {
+            lines.push(format!(
+                "Attachments: {}",
+                e.attachments.iter().map(|a| format!("{} ({}, {} B)", a.filename, a.mime_type, a.size)).collect::<Vec<_>>().join("; ")
+            ));
+        }
+        lines.push(String::new());
+        let text = Self::clean_mail_text(&e.text);
+        let g: Vec<&str> = text.graphemes(true).collect();
+        lines.push(g.iter().take(MAX_CHARS).copied().collect());
+        if g.len() > MAX_CHARS {
+            lines.push(format!("… ({} more characters cut)", g.len() - MAX_CHARS));
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn search(&self, query: &str, source: Option<&str>, limit: i64) -> Res<String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return fail("query is empty: pass words, a sender name, or an email address");
+        }
+        let want = source.unwrap_or("all").to_lowercase();
+        let want_mail = want != "chats" && want != "chat";
+        let want_chats = want != "mail" && want != "email";
+        let terms = format::search_terms(q);
+        let mut hits: Vec<(i64, String)> = vec![];
+        let mut errors = vec![];
+        match self.store().and_then(|s| Ok(s.search(q, limit.saturating_mul(3))?)) {
+            Ok(found) => {
+                for h in found {
+                    let m = &h.message;
+                    let is_mail = h.conversation_kind == AccountKind::Email;
+                    if if is_mail { !want_mail } else { !want_chats } {
+                        continue;
+                    }
+                    let who = if m.outbound {
+                        "me".to_string()
+                    } else if m.sender_name.is_empty() {
+                        m.sender_handle.clone()
+                    } else {
+                        m.sender_name.clone()
+                    };
+                    let text = match &m.subject {
+                        Some(s) if is_mail => format!("{s} — {}", m.body),
+                        _ => m.body.clone(),
+                    };
+                    let body = snippet(&text, &terms, 120);
+                    if is_mail {
+                        let from = if m.outbound {
+                            "me".to_string()
+                        } else if m.sender_handle.contains('@') && !m.sender_name.is_empty() && m.sender_name != m.sender_handle {
+                            format!("{} <{}>", m.sender_name, m.sender_handle)
+                        } else {
+                            who
+                        };
+                        hits.push((
+                            m.sent_at,
+                            format!(
+                                "mail · {} · {} · {from}\n    {body}\n    → read_mail account={} message_id={}",
+                                h.account_label,
+                                when(m.sent_at),
+                                m.account_id,
+                                m.external_id
+                            ),
+                        ));
+                    } else {
+                        hits.push((
+                            m.sent_at,
+                            format!(
+                                "chat · {} · {} · {who}\n    {body}\n    → read_chat chat={}",
+                                h.conversation_title,
+                                when(m.sent_at),
+                                h.conversation_external_id
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("(Birdsong store unavailable: {e})")),
+        }
+        if want_chats {
+            match self.imessage.search(q, limit) {
+                Ok(found) => {
+                    if !found.is_empty() {
+                        let titles: HashMap<String, String> = self
+                            .imessage
+                            .chats(1000)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .rev()
+                            .map(|c| (c.guid, c.title))
+                            .collect();
+                        for m in found {
+                            let title = titles.get(&m.chat_guid).cloned().unwrap_or_else(|| m.chat_guid.clone());
+                            hits.push((
+                                m.date,
+                                format!(
+                                    "chat · [iMessage] {title} · {} · {}\n    {}\n    → read_chat chat={}",
+                                    when(m.date),
+                                    m.sender_name,
+                                    snippet(&m.text, &terms, 120),
+                                    m.chat_guid
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("(iMessage unavailable: {e})")),
+            }
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        let total = hits.len();
+        let shown: Vec<String> = hits.into_iter().take(usize_of(limit)).map(|h| h.1).collect();
+        if shown.is_empty() {
+            let mut out = vec![format!(
+                "No messages matched \"{q}\". Search covers mail and chats Birdsong has synced plus iMessage. Try fewer or different words, a first name, or list_chats query=… to match a chat title."
+            )];
+            out.extend(errors);
+            return Ok(out.join("\n"));
+        }
+        let mut out = shown;
+        if total > out.len() {
+            out.push(format!("({} more; raise limit or add words)", total - out.len()));
+        }
+        out.extend(errors);
+        Ok(out.join("\n"))
+    }
+}

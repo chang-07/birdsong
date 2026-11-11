@@ -1,0 +1,149 @@
+use std::collections::HashMap;
+use std::io::Write;
+
+use crate::commands::Commands;
+use crate::error::{Res, fail};
+use crate::mcp::Server;
+
+pub const USAGE: &str = "usage: omnibox <command>
+  accounts
+  chats [--limit N] [--unread] [--source beeper|imessage] [--network NAME] [--query NAME]
+  read <chat id or name> [--limit N]
+  search <words...> [--source chats|mail] [--limit N]
+  mail [--account SUBSTR] [--limit N] [--unread]
+  mail-read <account> <uid>
+  draft <chat id or name> <body...>
+  mail-draft <account> --to a@x,b@y [--cc c@z] --subject S <body...>
+  mail-reply <account> <uid> [--all] <body...>
+  calendar [--days N]
+  outbox [--pending]
+  approve <id>
+  reject <id>
+  mcp                      stdio MCP server (read + draft only; no approve)";
+
+const BOOLEAN_FLAGS: [&str; 3] = ["all", "unread", "pending"];
+
+pub fn parse(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
+    let mut pos = vec![];
+    let mut flags = HashMap::new();
+    let mut it = args.iter().peekable();
+    while let Some(a) = it.next() {
+        if let Some(key) = a.strip_prefix("--") {
+            let takes = !BOOLEAN_FLAGS.contains(&key) && it.peek().is_some_and(|n| !n.starts_with("--"));
+            let value = if takes { it.next().cloned().unwrap_or_default() } else { "true".to_string() };
+            flags.insert(key.to_string(), value);
+        } else {
+            pos.push(a.clone());
+        }
+    }
+    (pos, flags)
+}
+
+fn int_flag(flags: &HashMap<String, String>, key: &str) -> Option<i64> {
+    flags.get(key).and_then(|v| v.parse::<i64>().ok())
+}
+
+fn list(s: Option<&String>) -> Vec<String> {
+    s.map(|s| s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect()).unwrap_or_default()
+}
+
+pub enum Outcome {
+    Print(String),
+    Usage(i32),
+    Mcp,
+}
+
+pub fn dispatch(cmd: &Commands, command: &str, rest: &[String]) -> Res<Outcome> {
+    let (pos, flags) = parse(rest);
+    let lim = |d: i64| int_flag(&flags, "limit").unwrap_or(d).max(1);
+    let joined = |from: usize| pos.iter().skip(from).cloned().collect::<Vec<_>>().join(" ");
+    let out = match command {
+        "mcp" => return Ok(Outcome::Mcp),
+        "accounts" => cmd.accounts()?,
+        "calendar" => cmd.events(int_flag(&flags, "days").unwrap_or(7))?,
+        "chats" => cmd.chats(
+            lim(40),
+            flags.contains_key("unread"),
+            flags.get("source").map(String::as_str),
+            flags.get("network").map(String::as_str),
+            flags.get("query").map(String::as_str),
+        )?,
+        "read" => {
+            if pos.is_empty() {
+                return fail("read needs a <chat id or name>");
+            }
+            cmd.read(&joined(0), lim(20))?
+        }
+        "search" => {
+            if pos.is_empty() {
+                return fail("search needs <words>");
+            }
+            cmd.search(&joined(0), flags.get("source").map(String::as_str), lim(20))?
+        }
+        "mail" => cmd.mail(flags.get("account").map(String::as_str), lim(15), flags.contains_key("unread"))?,
+        "mail-read" => {
+            let uid = pos.get(1).and_then(|u| u.parse::<i64>().ok());
+            match (pos.as_slice(), uid) {
+                ([account, _], Some(uid)) => cmd.read_mail(Some(account), Some(uid), None)?,
+                _ => return fail("mail-read needs <account> <uid>"),
+            }
+        }
+        "draft" => {
+            let Some(chat) = pos.first().filter(|_| pos.len() >= 2) else { return fail("draft needs <chatID> <body>") };
+            cmd.draft(chat, &joined(1), "cli")?
+        }
+        "mail-draft" => {
+            let (Some(account), Some(to), Some(subject)) = (pos.first().filter(|_| pos.len() >= 2), flags.get("to"), flags.get("subject")) else {
+                return fail("mail-draft needs <account> --to … --subject … <body>");
+            };
+            cmd.draft_email(Some(account), &list(Some(to)), &list(flags.get("cc")), subject, &joined(1), "cli")?
+        }
+        "mail-reply" => {
+            let uid = pos.get(1).and_then(|u| u.parse::<i64>().ok());
+            let (Some(account), Some(uid)) = (pos.first().filter(|_| pos.len() >= 3), uid) else {
+                return fail("mail-reply needs <account> <uid> <body>");
+            };
+            cmd.draft_reply(Some(account), Some(uid), None, &joined(2), flags.contains_key("all"), "cli")?
+        }
+        "outbox" => cmd.outbox(flags.contains_key("pending"), 20)?,
+        "approve" => {
+            let Some(id) = pos.first() else { return fail("approve needs an <id>") };
+            cmd.approve(id)?
+        }
+        "reject" => {
+            let Some(id) = pos.first() else { return fail("reject needs an <id>") };
+            cmd.reject(id)?
+        }
+        _ => return Ok(Outcome::Usage(1)),
+    };
+    Ok(Outcome::Print(out))
+}
+
+pub fn run(argv: &[String]) -> i32 {
+    let Some((command, rest)) = argv.split_first() else {
+        println!("{USAGE}");
+        return 0;
+    };
+    let cmd = Commands::new();
+    match dispatch(&cmd, command, rest) {
+        Ok(Outcome::Print(s)) => {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{s}");
+            let _ = out.flush();
+            0
+        }
+        Ok(Outcome::Usage(code)) => {
+            println!("{USAGE}");
+            code
+        }
+        Ok(Outcome::Mcp) => {
+            let server = Server { cmd };
+            server.run(std::io::stdin().lock(), std::io::stdout().lock());
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "error: {e}");
+            1
+        }
+    }
+}
