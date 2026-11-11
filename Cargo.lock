@@ -665,6 +665,7 @@ dependencies = [
  "gpui-pre-macos",
  "image",
  "parking_lot",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

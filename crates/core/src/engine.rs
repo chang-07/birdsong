@@ -76,7 +76,11 @@ impl Engine {
             st.retain(|s| s.account.id != account.id);
             st.push(AccountStatus { account: account.clone(), state: ConnectorState::Idle, detail: None });
         }
-        self.slots.write().insert(account.id.clone(), Slot { connector, task: None });
+        if let Some(old) = self.slots.write().insert(account.id.clone(), Slot { connector, task: None })
+            && let Some(t) = old.task
+        {
+            t.abort();
+        }
         Ok(())
     }
 
@@ -96,6 +100,13 @@ impl Engine {
         for id in ids {
             self.start(&id);
         }
+    }
+
+    pub fn restart(&self, account_id: &str) {
+        if let Some(t) = self.slots.write().get_mut(account_id).and_then(|s| s.task.take()) {
+            t.abort();
+        }
+        self.start(account_id);
     }
 
     pub fn add_and_start(&self, config: &AccountConfig) -> anyhow::Result<()> {
