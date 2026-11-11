@@ -7,6 +7,9 @@ use birdsong_mail::{AppCredentials, PasswordOutcome, ServerOverrides, UrlOpener}
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use tokio::runtime::Handle;
 
 use crate::accounts::{Kind, button, card, field, note, status_banner, step_row, suggested_color, wide};

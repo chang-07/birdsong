@@ -50,6 +50,23 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("2-chat", cx);
+        for _ in 0..2 {
+            let _ = window.update(cx, |_, w, cx| {
+                if let Ok(k) = Keystroke::parse("cmd-=") {
+                    w.dispatch_keystroke(k, cx);
+                }
+            });
+        }
+        wait(400).await;
+        refresh(cx);
+        wait(200).await;
+        shot("2-chat-zoom", cx);
+        let _ = window.update(cx, |_, w, cx| {
+            if let Ok(k) = Keystroke::parse("cmd-0") {
+                w.dispatch_keystroke(k, cx);
+            }
+        });
+        wait(300).await;
         model.update(cx, |m, cx| m.set_tab(Tab::Mail, cx));
         wait(500).await;
         let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));

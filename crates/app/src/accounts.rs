@@ -6,6 +6,9 @@ use gpui_kit::component::Sizable;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[allow(unused_imports)]
+use crate::zoom::px;
+
 use crate::keys::{KeyEvent, KeyImport};
 use crate::model::Model;
 use crate::onboarding::Onboarding;

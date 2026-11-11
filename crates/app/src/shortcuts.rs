@@ -1,6 +1,9 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[allow(unused_imports)]
+use crate::zoom::px;
+
 use crate::components::{Size, Variant, button, separator};
 use crate::keymap::{self, ALL, GROUPS, KeyBindings, ShortcutAction};
 use crate::theme::Theme;

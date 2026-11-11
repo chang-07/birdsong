@@ -15,6 +15,9 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -1040,6 +1043,10 @@ pub fn group_label(d: DateTime<Utc>, now: DateTime<Local>) -> &'static str {
     }
 }
 
+fn agent_backdrop(t: &Theme) -> impl IntoElement {
+    crate::pixels::backdrop(crate::pixels::Pattern::Agent, t.page, t.text, if t.dark { 0.12 } else { 0.08 })
+}
+
 pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let a = m.assistant.read(cx);
@@ -1590,9 +1597,11 @@ impl AssistantView {
         });
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(t.page)
+            .child(agent_backdrop(t))
             .child(
                 div().id("assistant-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
                     div().w_full().flex().justify_center().child(

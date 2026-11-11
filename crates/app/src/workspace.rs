@@ -3,6 +3,9 @@ use std::time::Duration;
 use birdsong_core::{AccountKind, FeedFilter, FeedItem, Message, text};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use gpui_kit::prelude::*;
 use gpui_kit::component::Sizable;
 
@@ -487,10 +490,20 @@ impl Workspace {
             .flex_col()
             .flex_none()
             .bg(t.sidebar)
+            .relative()
             .border_r_1()
             .border_color(t.divider)
             .px(px(8.))
             .pb(px(8.))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(120.))
+                    .child(crate::pixels::backdrop(crate::pixels::Pattern::Sidebar, t.sidebar, t.text, if t.dark { 0.13 } else { 0.09 })),
+            )
             .child(
                 div()
                     .window_control_area(WindowControlArea::Drag)
@@ -617,7 +630,7 @@ impl Workspace {
     }
 
     fn render_inbox(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport = window.viewport_size().width.to_f64() as f32;
+        let viewport = crate::zoom::unscale(window.viewport_size().width.to_f64() as f32);
         let sidebar = if self.model.read(cx).sidebar_hidden { 0. } else { 240. };
         let upper = (viewport - sidebar - 420.).clamp(280., 560.);
         let width = self.list_width.clamp(280., upper);
@@ -745,7 +758,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.drag_origin = Some((ev.position.x.to_f64() as f32, width));
+                            this.drag_origin = Some((crate::zoom::unscale(ev.position.x.to_f64() as f32), width));
                             cx.notify();
                         }),
                     )
@@ -754,7 +767,7 @@ impl Workspace {
                             if ev.pressed_button != Some(MouseButton::Left) {
                                 this.drag_origin = None;
                             } else {
-                                this.list_width = (w0 + ev.position.x.to_f64() as f32 - x0).clamp(280., upper);
+                                this.list_width = (w0 + crate::zoom::unscale(ev.position.x.to_f64() as f32) - x0).clamp(280., upper);
                             }
                             cx.notify();
                         }
@@ -864,7 +877,7 @@ impl Workspace {
     }
 
     fn render_thread(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = (crate::media::generation(), crate::embeds::generation());
+        let content = (crate::media::generation(), crate::embeds::generation() ^ crate::zoom::generation().rotate_left(32));
         if self.content_gen.replace(content) != content {
             self.thread_list.remeasure();
         }
@@ -903,8 +916,10 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
+            .relative()
             .flex()
             .flex_col()
+            .when(!email, |d| d.child(crate::pixels::backdrop(crate::pixels::Pattern::Chat, t.page, t.text, if t.dark { 0.11 } else { 0.07 })))
             .child(crate::assistant::summary_card(&self.model, t, cx))
             .child(thread)
             .child(

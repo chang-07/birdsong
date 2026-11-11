@@ -8,6 +8,9 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[allow(unused_imports)]
+use crate::zoom::px;
+
 use crate::accounts::{Kind, button, card, field, note, status_banner};
 use crate::setup::Status;
 use crate::theme::Theme;

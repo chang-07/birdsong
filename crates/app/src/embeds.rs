@@ -6,6 +6,9 @@ use std::time::Duration;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};

@@ -7,6 +7,9 @@ use std::time::Duration;
 use birdsong_core::Attachment;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use parking_lot::Mutex;
 
 use crate::theme::Theme;
@@ -378,7 +381,7 @@ fn tool(id: &'static str, label: &'static str) -> Stateful<Div> {
 impl Render for ImageViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let vp = window.viewport_size();
-        let (vw, vh) = (vp.width.to_f64() as f32, vp.height.to_f64() as f32 - 44.);
+        let (vw, vh) = (crate::zoom::unscale(vp.width.to_f64() as f32), crate::zoom::unscale(vp.height.to_f64() as f32) - 44.);
         let (fw, fh) = fit(self.media.width, self.media.height, (vw - 48.).max(80.), (vh - 32.).max(80.));
         let (w, h) = (fw * self.zoom, fh * self.zoom);
         let zoomed = self.zoom > 1.001;

@@ -3,6 +3,9 @@ use std::sync::{Arc, LazyLock};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use parking_lot::Mutex;
 
 type Marks = HashMap<(u32, u32), Arc<Image>>;

@@ -15,6 +15,7 @@ mod moonrise;
 mod notify;
 mod onboarding;
 mod palette;
+mod pixels;
 mod quill;
 mod setup;
 mod shortcuts;
@@ -23,6 +24,7 @@ mod snapshot;
 mod sources;
 mod theme;
 mod workspace;
+mod zoom;
 
 use std::sync::Arc;
 
@@ -71,7 +73,7 @@ fn main() {
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
         accounts::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-+", keymap::ZoomIn, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         shortcuts::bind_keys(cx);
         cx.set_menus(vec![Menu {
@@ -84,10 +86,19 @@ fn main() {
                 MenuItem::action("Quit Birdsong", Quit),
             ],
             disabled: false,
+        }, Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Zoom In", keymap::ZoomIn),
+                MenuItem::action("Zoom Out", keymap::ZoomOut),
+                MenuItem::action("Actual Size", keymap::ActualSize),
+            ],
+            disabled: false,
         }]);
         let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
         media::install(app_engine.runtime().clone(), cx);
         keymap::install(model.clone(), cx);
+        zoom::install(cx);
         notify::install(&model, cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {

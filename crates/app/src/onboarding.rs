@@ -4,6 +4,9 @@ use birdsong_core::{AccountConfig, ConfigKind};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+#[allow(unused_imports)]
+use crate::zoom::px;
+
 use crate::accounts::{AccountsUi, Kind, button, wide};
 use crate::setup::Choice;
 use crate::theme::{Theme, hex};

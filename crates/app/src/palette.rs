@@ -1,6 +1,9 @@
 use birdsong_core::{AccountKind, FeedFilter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
 use gpui_kit::prelude::*;
 
 use crate::keymap::{KeyBindings, ShortcutAction};
