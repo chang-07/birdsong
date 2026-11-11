@@ -30,6 +30,7 @@ pub enum Command {
     Archive,
     ToggleRead,
     Mute,
+    Calendar,
 }
 
 pub enum PaletteEvent {
@@ -65,6 +66,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("Mark read / unread", "⇧⌘U"),
     ("Mute conversation", "⇧⌘M"),
     ("Show / hide sidebar", "⌃⌘S"),
+    ("Go to Calendar", "⌘5"),
 ];
 
 fn action_command(i: usize) -> Command {
@@ -78,6 +80,7 @@ fn action_command(i: usize) -> Command {
         6 => Command::Archive,
         7 => Command::ToggleRead,
         8 => Command::Mute,
+        10 => Command::Calendar,
         _ => Command::ToggleSidebar,
     }
 }

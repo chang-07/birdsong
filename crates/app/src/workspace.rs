@@ -6,6 +6,7 @@ use gpui_kit::*;
 use gpui_kit::prelude::*;
 use gpui_kit::component::Sizable;
 
+use crate::calendar::{CalendarView, CalendarViewEvent};
 use crate::format;
 use crate::model::{Mode, Model, ModelEvent, Tab};
 use crate::palette::{Command, Palette, PaletteEvent};
@@ -32,6 +33,7 @@ actions!(
         ShowArchived,
         Dismiss,
         SendMessage,
+        GoCalendar,
     ]
 );
 
@@ -57,6 +59,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-2", GoInbox, None),
         KeyBinding::new("cmd-3", ShowUnread, None),
         KeyBinding::new("cmd-4", ShowArchived, None),
+        KeyBinding::new("cmd-5", GoCalendar, None),
         KeyBinding::new("escape", Dismiss, Some("Workspace")),
         KeyBinding::new("cmd-enter", SendMessage, Some("Composer")),
     ]);
@@ -72,6 +75,7 @@ pub struct Workspace {
     focus: FocusHandle,
     list_focus: FocusHandle,
     palette: Option<Entity<Palette>>,
+    calendar: Entity<CalendarView>,
     toast: Option<(String, u64)>,
     toast_gen: u64,
     list_width: f32,
@@ -110,6 +114,14 @@ impl Workspace {
             this.sync_thread(cx);
             cx.notify();
         }));
+        let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
+        subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe(&calendar, |this, _, ev: &CalendarViewEvent, cx| match ev {
+            CalendarViewEvent::Ask(_prompt) => this.model.update(cx, |m, cx| {
+                m.mode = Mode::Assistant;
+                cx.notify();
+            }),
+        }));
         let list_focus = cx.focus_handle();
         window.focus(&list_focus, cx);
         Self {
@@ -122,6 +134,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             list_focus,
             palette: None,
+            calendar,
             toast: None,
             toast_gen: 0,
             list_width: 380.,
@@ -238,7 +251,16 @@ impl Workspace {
             Command::Archive => self.model.update(cx, |m, cx| m.toggle_archived(cx)),
             Command::ToggleRead => self.model.update(cx, |m, cx| m.toggle_read(cx)),
             Command::Mute => self.model.update(cx, |m, cx| m.toggle_muted(cx)),
+            Command::Calendar => self.open_calendar(cx),
         }
+    }
+
+    pub fn open_calendar(&mut self, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| {
+            m.mode = Mode::Calendar;
+            cx.notify();
+        });
+        self.calendar.update(cx, |c, cx| c.load(cx));
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,7 +298,8 @@ impl Render for Workspace {
         let error = m.error.clone();
         let body = match m.mode {
             Mode::Inbox => self.render_inbox(&t, window, cx).into_any_element(),
-            Mode::Assistant | Mode::Calendar => div()
+            Mode::Calendar => self.calendar.clone().into_any_element(),
+            Mode::Assistant => div()
                 .size_full()
                 .flex()
                 .items_center()
@@ -318,6 +341,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowUnread, w, cx| this.run(Command::Filter(FeedFilter::Unread), w, cx)))
             .on_action(cx.listener(|this, _: &ShowArchived, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+            .on_action(cx.listener(|this, _: &GoCalendar, _, cx| this.open_calendar(cx)))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             .child(div().flex_1().h_full().min_w_0().child(body))
             .when(outbox_open, |d| d.child(self.render_outbox(&t, cx)))
@@ -449,6 +473,17 @@ impl Workspace {
             .child(
                 row("nav-archive", "Archive", m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx))),
+            )
+            .child(
+                row(
+                    "nav-calendar",
+                    "Calendar",
+                    m.mode == Mode::Calendar,
+                    self.calendar.read(cx).next_event_label().map(|n| {
+                        div().text_size(px(11.5)).text_color(t.text3).child(n).into_any_element()
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
             )
             .child(
                 div()

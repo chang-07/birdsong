@@ -62,6 +62,12 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("5-search", cx);
+        model.update(cx, |m, cx| m.set_search(String::new(), cx));
+        ws.update(cx, |ws, cx| ws.open_calendar(cx));
+        wait(500).await;
+        refresh(cx);
+        wait(300).await;
+        shot("7-calendar", cx);
         let _ = model.update(cx, |m, cx| {
             m.set_search(String::new(), cx);
             m.set_tab(Tab::Chats, cx);
@@ -71,6 +77,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(300).await;
         shot("6-chat-dark", cx);
+        ws.update(cx, |ws, cx| ws.open_calendar(cx));
+        wait(500).await;
+        refresh(cx);
+        wait(300).await;
+        shot("8-calendar-dark", cx);
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();

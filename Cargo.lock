@@ -665,6 +665,7 @@ dependencies = [
  "gpui-pre-macos",
  "image",
  "parking_lot",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

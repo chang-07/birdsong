@@ -20,6 +20,9 @@ tokio.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
 

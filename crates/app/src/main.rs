@@ -1,3 +1,4 @@
+mod calendar;
 mod format;
 mod model;
 mod palette;
