@@ -20,10 +20,19 @@ pub enum Variant {
     Moon,
     Birds,
     Chunky,
+    GlowMoon,
 }
 
-pub const VARIANTS: [Variant; 7] =
-    [Variant::Off, Variant::Glow, Variant::Dots, Variant::Horizon, Variant::Moon, Variant::Birds, Variant::Chunky];
+pub const VARIANTS: [Variant; 8] = [
+    Variant::GlowMoon,
+    Variant::Off,
+    Variant::Glow,
+    Variant::Dots,
+    Variant::Horizon,
+    Variant::Moon,
+    Variant::Birds,
+    Variant::Chunky,
+];
 
 impl Variant {
     #[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
@@ -36,6 +45,7 @@ impl Variant {
             Variant::Moon => "moon",
             Variant::Birds => "birds",
             Variant::Chunky => "chunky",
+            Variant::GlowMoon => "glow-moon",
         }
     }
 
@@ -59,7 +69,7 @@ impl Variant {
 static VARIANT: AtomicU8 = AtomicU8::new(0);
 
 pub fn variant() -> Variant {
-    VARIANTS.get(VARIANT.load(Ordering::Relaxed) as usize).copied().unwrap_or(Variant::Off)
+    VARIANTS.get(VARIANT.load(Ordering::Relaxed) as usize).copied().unwrap_or(Variant::GlowMoon)
 }
 
 #[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
@@ -171,6 +181,13 @@ pub fn field(v: Variant, p: Pattern, c: &Cell) -> f32 {
                 }
             }
         },
+        Variant::GlowMoon => match p {
+            Pattern::Sidebar => field(Variant::Glow, p, c),
+            _ => {
+                let glow = ((y - 0.6) / 0.4).max(0.).powf(1.7) * (0.85 + 0.15 * (x * 9.4 + y * 3.).sin()) * 0.34;
+                glow.max(field(Variant::Moon, p, c))
+            }
+        },
         Variant::Chunky => match p {
             Pattern::Sidebar => y * 0.35,
             _ => 0.08 + y * 0.32,
@@ -265,6 +282,14 @@ mod tests {
 
     fn cell(x: usize, y: usize) -> Cell {
         Cell { x, y, cols: 300, rows: 200, pt: 3. }
+    }
+
+    #[test]
+    fn glow_moon_is_the_default_and_lights_moon_and_horizon() {
+        assert_eq!(variant(), Variant::GlowMoon);
+        assert!(field(Variant::GlowMoon, Pattern::Chat, &cell(10, 199)) > 0.25);
+        let lit = (250..300).flat_map(|x| (0..50).map(move |y| (x, y))).any(|(x, y)| field(Variant::GlowMoon, Pattern::Chat, &cell(x, y)) >= 1.);
+        assert!(lit);
     }
 
     #[test]
