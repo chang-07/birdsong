@@ -1,0 +1,330 @@
+use std::path::PathBuf;
+
+use birdsong_core::{AccountConfig, ConfigKind};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::accounts::{AccountsUi, Kind, button, wide};
+use crate::setup::Choice;
+use crate::theme::{Theme, hex};
+
+const EMAIL: [Choice; 5] = [Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
+const CHATS: [Choice; 2] = [Choice::Beeper, Choice::Imessage];
+
+#[derive(Clone)]
+pub struct Onboarding {
+    pub step: usize,
+    pub claude_ready: bool,
+    pub calendar_granted: bool,
+}
+
+pub fn claude_path() -> Option<PathBuf> {
+    let home = dirs_home();
+    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).map(|d| d.join("claude")).collect())
+        .unwrap_or_default();
+    if let Some(h) = home {
+        candidates.push(h.join(".local/bin/claude"));
+        candidates.push(h.join(".claude/local/claude"));
+    }
+    candidates.push("/opt/homebrew/bin/claude".into());
+    candidates.push("/usr/local/bin/claude".into());
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
+    let host = |pred: &dyn Fn(&str) -> bool| accounts.iter().any(|a| a.imap.as_ref().is_some_and(|i| pred(&i.host)));
+    match choice {
+        Choice::Beeper => accounts.iter().any(|a| a.kind == ConfigKind::Beeper),
+        Choice::Imessage => accounts.iter().any(|a| a.kind == ConfigKind::Imessage),
+        Choice::Matrix => accounts.iter().any(|a| a.kind == ConfigKind::Matrix),
+        Choice::Gmail => host(&|h| h == "imap.gmail.com"),
+        Choice::Outlook => host(&|h| h == "outlook.office365.com"),
+        Choice::Icloud => host(&|h| h.contains("mail.me.com")),
+        Choice::Fastmail => host(&|h| h == "imap.fastmail.com"),
+        Choice::OtherEmail => false,
+    }
+}
+
+impl Onboarding {
+    pub fn new(step: usize) -> Self {
+        let mut o = Self { step: step.min(2), claude_ready: false, calendar_granted: false };
+        o.refresh();
+        o
+    }
+
+    pub fn refresh(&mut self) {
+        self.claude_ready = claude_path().is_some();
+        self.calendar_granted =
+            self.calendar_granted || birdsong_local::calendar::access() == birdsong_local::CalendarAccess::Granted;
+    }
+
+    pub fn render(&self, t: &Theme, accounts: &[AccountConfig], _: &mut Window, cx: &mut Context<AccountsUi>) -> AnyElement {
+        let body = match self.step {
+            0 => self.welcome(t, cx).into_any_element(),
+            1 => self.connect(t, accounts, cx).into_any_element(),
+            _ => self.finish(t, cx).into_any_element(),
+        };
+        div()
+            .id("onboarding")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(t.page)
+            .flex()
+            .flex_col()
+            .child(div().h(px(28.)).flex_none().window_control_area(WindowControlArea::Drag))
+            .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(body))
+            .child(self.dots(t))
+            .into_any_element()
+    }
+
+    fn welcome(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+        div()
+            .p(px(40.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(14.))
+            .child(div().size(px(44.)).rounded_full().bg(t.text))
+            .child(div().text_size(px(34.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to Birdsong"))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .text_color(t.text2)
+                    .text_center()
+                    .child("Your chats and mail in one calm inbox, with an assistant that drafts replies.")
+                    .child("Nothing ever sends until you approve it."),
+            )
+            .child(div().pt(px(10.)).w(px(220.)).child(wide(button(t, "ob-start", "Get started", Kind::Primary, false, cx.listener(
+                |this, _, _, cx| this.set_step(1, cx),
+            )))))
+    }
+
+    fn panel(t: &Theme, width: f32) -> Div {
+        div()
+            .w(px(width))
+            .p(px(28.))
+            .rounded(px(18.))
+            .bg(t.raised)
+            .border_1()
+            .border_color(t.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+    }
+
+    fn connect(&self, t: &Theme, accounts: &[AccountConfig], cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+        let none = accounts.is_empty();
+        Self::panel(t, 620.)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Connect your inboxes"))
+                    .child(div().text_size(px(13.5)).text_color(t.text2).child(
+                        "Add as many as you like now, or more later from Accounts (⌘,). Passwords and tokens stay on this Mac.",
+                    )),
+            )
+            .child(section(t, "Email", &EMAIL, accounts, cx))
+            .child(section(t, "Chats", &CHATS, accounts, cx))
+            .when(!none, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child("Connected"))
+                        .children(accounts.iter().map(|a| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().text_color(t.live).font_weight(FontWeight::BOLD).child("✓"))
+                                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(a.label.clone()))
+                                .when(a.kind == ConfigKind::Imap, |d| {
+                                    d.child(div().text_size(px(12.5)).text_color(t.text3).child(a.address.clone()))
+                                })
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(button(t, "ob-skip", "Skip for now", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(2, cx))))
+                    .child(div().flex_1())
+                    .child(div().w(px(160.)).child(wide(button(t, "ob-continue", "Continue", Kind::Primary, none, cx.listener(
+                        |this, _, _, cx| this.set_step(2, cx),
+                    ))))),
+            )
+    }
+
+    fn finish(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+        let claude = if self.claude_ready {
+            ("Assistant ready", "Birdsong uses your Claude Code sign-in to summarize and draft replies.")
+        } else {
+            (
+                "Install Claude Code for the assistant",
+                "Run `curl -fsSL https://claude.ai/install.sh | bash` in Terminal, then `claude` once to sign in. Everything else works without it.",
+            )
+        };
+        let granted = self.calendar_granted;
+        Self::panel(t, 560.)
+            .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Almost there"))
+            .child(check_row(t, self.claude_ready, claude.0, claude.1, None))
+            .child(check_row(
+                t,
+                granted,
+                "Calendar",
+                "Optional. Shows your week next to your messages, read-only.",
+                (!granted).then(|| {
+                    button(t, "ob-cal", "Allow", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.request_calendar(cx))).into_any_element()
+                }),
+            ))
+            .child(check_row(
+                t,
+                true,
+                "You approve every send",
+                "The assistant can only queue drafts. They wait in Drafts to approve until you send them.",
+                None,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(button(t, "ob-back", "Back", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(1, cx))))
+                    .child(div().flex_1())
+                    .child(div().w(px(180.)).child(wide(button(t, "ob-open", "Open Birdsong", Kind::Primary, false, cx.listener(
+                        |this, _, w, cx| this.finish_onboarding(w, cx),
+                    ))))),
+            )
+    }
+
+    fn dots(&self, t: &Theme) -> impl IntoElement {
+        div().pb(px(24.)).flex().justify_center().gap(px(6.)).children((0..3).map(|i| {
+            let on = i == self.step;
+            div().h(px(6.)).w(px(if on { 18. } else { 6. })).rounded_full().bg(if on { t.text } else { t.border })
+        }))
+    }
+}
+
+fn section(t: &Theme, title: &'static str, choices: &[Choice], accounts: &[AccountConfig], cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+    let tiles: Vec<AnyElement> = choices.iter().map(|c| tile(t, *c, is_connected(*c, accounts), cx).into_any_element()).collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(title))
+        .child(div().flex().flex_wrap().gap(px(8.)).children(tiles))
+}
+
+fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+    div()
+        .id(SharedString::from(format!("tile-{}", choice.key())))
+        .w(px(278.))
+        .p(px(10.))
+        .rounded(px(11.))
+        .bg(t.field)
+        .border_1()
+        .border_color(t.border)
+        .hover(|s| s.bg(t.selected).border_color(t.text4))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(11.))
+        .on_click(cx.listener(move |this, _, w, cx| this.open_setup(Some(choice), w, cx)))
+        .child(
+            div()
+                .size(px(30.))
+                .flex_none()
+                .rounded(px(8.))
+                .bg(hex(choice.color_hex()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(gpui_kit::white())
+                .child(choice.glyph()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(choice.title()))
+                .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(choice.subtitle())),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if connected { t.live } else { t.text3 })
+                .child(if connected { "✓" } else { "+" }),
+        )
+}
+
+fn check_row(t: &Theme, ok: bool, title: &'static str, detail: &'static str, trailing: Option<AnyElement>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.))
+        .child(
+            div()
+                .size(px(18.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .when(ok, |d| d.bg(t.live).text_color(gpui_kit::white()).child("✓"))
+                .when(!ok, |d| d.border_1().border_color(t.text3)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(px(12.5)).text_color(t.text2).child(detail)),
+        )
+        .children(trailing)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::{Choice, ConfigKind, Onboarding, is_connected};
+    use birdsong_core::ServerConfig;
+
+    #[test]
+    fn connected_choices_follow_config() {
+        let mut gmail = crate::setup::local_config("g", ConfigKind::Imap, "Gmail", "a@gmail.com");
+        gmail.imap = Some(ServerConfig { host: "imap.gmail.com".into(), port: Some(993), user: "a".into(), password: None });
+        let beeper = crate::setup::beeper_config();
+        let accounts = vec![gmail, beeper];
+        assert!(is_connected(Choice::Gmail, &accounts));
+        assert!(is_connected(Choice::Beeper, &accounts));
+        assert!(!is_connected(Choice::Outlook, &accounts));
+        assert!(!is_connected(Choice::Imessage, &accounts));
+        assert!(!is_connected(Choice::OtherEmail, &accounts));
+    }
+
+    #[test]
+    fn step_is_clamped() {
+        assert_eq!(Onboarding::new(9).step, 2);
+    }
+}

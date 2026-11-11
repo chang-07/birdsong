@@ -1,9 +1,13 @@
 mod assistant;
 mod calendar;
+mod accounts;
 mod format;
+mod keys;
 mod model;
 mod moonrise;
+mod onboarding;
 mod palette;
+mod setup;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod sources;
@@ -57,9 +61,10 @@ fn main() {
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
         assistant::bind_keys(cx);
+        accounts::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.set_menus(vec![Menu { name: "Birdsong".into(), items: vec![MenuItem::action("Quit Birdsong", Quit)], disabled: false }]);
+        cx.set_menus(vec![Menu { name: "Birdsong".into(), items: vec![MenuItem::action("Accounts…", accounts::OpenAccounts), MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding), MenuItem::action("Quit Birdsong", Quit)], disabled: false }]);
         let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {

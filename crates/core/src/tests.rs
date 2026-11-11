@@ -96,3 +96,86 @@ fn config_round_trips_swift_keys() {
     assert_eq!(c.accounts[0].imap.as_ref().unwrap().port_or(993), 993);
     assert!(serde_json::to_string(&c).unwrap().contains("oauthClientID"));
 }
+
+mod engine_restart {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::*;
+
+    struct Live(Arc<AtomicUsize>);
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Pending {
+        account: Account,
+        live: Arc<AtomicUsize>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for Pending {
+        fn account(&self) -> &Account {
+            &self.account
+        }
+
+        async fn run(&self, _ctx: Context) -> anyhow::Result<()> {
+            self.live.fetch_add(1, Ordering::SeqCst);
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let _guard = Live(self.live.clone());
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn send(&self, _: &Conversation, _: &str, _: Option<&MailEnvelope>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    async fn wait_runs(runs: &AtomicUsize, want: usize) {
+        for _ in 0..200 {
+            if runs.load(Ordering::SeqCst) >= want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn re_adding_or_restarting_keeps_one_connector_running() {
+        let (live, runs) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (fl, fr) = (live.clone(), runs.clone());
+        let store = Arc::new(Store::in_memory().unwrap());
+        let (engine, _events) = Engine::new(
+            store,
+            tokio::runtime::Handle::current(),
+            Box::new(move |c: &AccountConfig| -> anyhow::Result<Arc<dyn Connector>> {
+                Ok(Arc::new(Pending { account: c.account(), live: fl.clone(), runs: fr.clone() }))
+            }),
+        );
+        let config: AccountConfig =
+            serde_json::from_value(serde_json::json!({"id": "d", "kind": "demo", "label": "Demo", "address": "demo"})).unwrap();
+        engine.add_and_start(&config).unwrap();
+        wait_runs(&runs, 1).await;
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        engine.add_and_start(&config).unwrap();
+        wait_runs(&runs, 2).await;
+        assert_eq!(live.load(Ordering::SeqCst), 1);
+        engine.restart("d");
+        wait_runs(&runs, 3).await;
+        assert_eq!((runs.load(Ordering::SeqCst), live.load(Ordering::SeqCst)), (3, 1));
+        engine.stop_all();
+        wait_runs(&runs, 3).await;
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+}

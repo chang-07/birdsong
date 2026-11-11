@@ -110,6 +110,8 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(300).await;
         shot("12-assistant-home-dark", cx);
+        let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+        crate::accounts::snapshot_scenes(window, &ws, &model, &shot, cx).await;
         let _ = cx.update(|cx| cx.quit());
     })
     .detach();

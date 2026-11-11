@@ -7,6 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::component::Sizable;
 
 use crate::calendar::{CalendarView, CalendarViewEvent};
+use crate::accounts::{AccountsEvent, AccountsUi, OpenAccounts, ShowOnboarding};
 use crate::format;
 use crate::model::{Mode, Model, ModelEvent, Tab};
 use crate::palette::{Command, Palette, PaletteEvent};
@@ -76,6 +77,7 @@ pub struct Workspace {
     list_focus: FocusHandle,
     palette: Option<Entity<Palette>>,
     calendar: Entity<CalendarView>,
+    pub(crate) accounts: Entity<AccountsUi>,
     toast: Option<(String, u64)>,
     toast_gen: u64,
     list_width: f32,
@@ -121,6 +123,10 @@ impl Workspace {
             CalendarViewEvent::Ask(prompt) => crate::assistant::ask(&this.model, prompt, cx),
         }));
         let assistant_view = cx.new(|cx| crate::assistant::AssistantView::new(model.clone(), window, cx));
+        let accounts = cx.new(|cx| AccountsUi::new(model.clone(), cx));
+        subs.push(cx.subscribe_in(&accounts, window, |this, _, ev: &AccountsEvent, window, cx| match ev {
+            AccountsEvent::Closed => window.focus(&this.list_focus, cx),
+        }));
         let list_focus = cx.focus_handle();
         window.focus(&list_focus, cx);
         Self {
@@ -134,6 +140,7 @@ impl Workspace {
             list_focus,
             palette: None,
             calendar,
+            accounts,
             toast: None,
             toast_gen: 0,
             list_width: 380.,
@@ -267,6 +274,9 @@ impl Workspace {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accounts.update(cx, |a, cx| a.dismiss(window, cx)) {
+            return;
+        }
         if self.palette.is_some() {
             self.close_palette(window, cx);
             return;
@@ -339,6 +349,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
             .on_action(cx.listener(|this, _: &GoCalendar, _, cx| this.open_calendar(cx)))
             .map(|d| crate::assistant::on_actions(d, self.model.clone()))
+            .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
+            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(0, w, cx))))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             .child(div().flex_1().h_full().min_w_0().child(body))
             .when(outbox_open, |d| d.child(self.render_outbox(&t, cx)))
@@ -356,6 +368,7 @@ impl Render for Workspace {
                         .child(div().id("palette-wrap").on_click(|_, _, cx| cx.stop_propagation()).child(p)),
                 )
             })
+            .child(self.accounts.clone())
             .when_some(error, |d, e| d.child(self.render_banner(&t, e, true, cx)))
             .when_some(self.toast.clone(), |d, (text, _)| d.child(self.render_banner(&t, text, false, cx)))
     }
@@ -524,6 +537,9 @@ impl Workspace {
             )))
             .child(
                 div()
+                    .id("sources-status")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
                     .pt(px(10.))
                     .px(px(6.))
                     .border_t_1()
