@@ -253,7 +253,7 @@ async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut Asyn
         })
     });
     let strokes = [
-        "cmd-k", "escape", "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-2", "cmd-shift-]", "cmd-shift-[", "cmd-l",
+        "cmd-k", "escape", "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-2", "cmd-}", "cmd-{", "cmd-l",
         "cmd-shift-u", "cmd-shift-u", "cmd-shift-m", "cmd-shift-m", "cmd-/", "escape", "cmd-shift-e", "escape", "cmd-f",
         "escape", "cmd-ctrl-s", "cmd-ctrl-s", "alt-down", "alt-down", "alt-down", "alt-down", "alt-down", "alt-up", "alt-up", "alt-up", "alt-up", "alt-up", "alt-up", "cmd-n", "cmd-2", "j", "k", "cmd-5", "cmd-2", "j", "cmd-,", "escape", "j",
     ];

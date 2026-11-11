@@ -303,9 +303,11 @@ impl Binding {
             k if k.chars().count() == 1 => k.to_lowercase(),
             _ => return None,
         };
+        let shifted = self.has(SHIFT).then(|| SHIFTED.iter().find(|(base, _)| *base == key)).flatten();
+        let key = shifted.map_or(key, |(_, s)| (*s).to_string());
         let mut out = String::new();
         for (flag, name) in [(CONTROL, "ctrl-"), (OPTION, "alt-"), (SHIFT, "shift-"), (COMMAND, "cmd-")] {
-            if self.has(flag) {
+            if self.has(flag) && !(flag == SHIFT && shifted.is_some()) {
                 out.push_str(name);
             }
         }
@@ -508,6 +510,16 @@ fn save(_: &[u8]) {}
 #[cfg(test)]
 mod tests {
     use super::{ALL, Binding, COMMAND, KeyBindings, S, SHIFT, decode, encode};
+
+    #[test]
+    fn shifted_punctuation_matches_macos_keystrokes() {
+        let b = |key: &str, modifiers| Binding { key: key.into(), modifiers }.keystroke();
+        assert_eq!(b("[", COMMAND | SHIFT).as_deref(), Some("cmd-{"));
+        assert_eq!(b("]", COMMAND | SHIFT).as_deref(), Some("cmd-}"));
+        assert_eq!(b("1", COMMAND | SHIFT).as_deref(), Some("cmd-!"));
+        assert_eq!(b("u", COMMAND | SHIFT).as_deref(), Some("shift-cmd-u"));
+        assert_eq!(b("[", COMMAND).as_deref(), Some("cmd-["));
+    }
     use gpui_kit::{Keystroke, OperatingSystem};
 
     #[test]
