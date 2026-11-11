@@ -1,0 +1,27 @@
+[package]
+name = "birdsong-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+sha1.workspace = true
+hex.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

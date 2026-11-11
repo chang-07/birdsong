@@ -1,0 +1,233 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::RwLock;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+
+use crate::config::AccountConfig;
+use crate::connector::{Connector, ConnectorState, Context, EngineEvent};
+use crate::model::Account;
+use crate::outbox::{OutboxError, OutboxItem, OutboxStatus, Policy};
+use crate::store::Store;
+
+pub type Factory = dyn Fn(&AccountConfig) -> anyhow::Result<Arc<dyn Connector>> + Send + Sync;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountStatus {
+    pub account: Account,
+    pub state: ConnectorState,
+    pub detail: Option<String>,
+}
+
+struct Slot {
+    connector: Arc<dyn Connector>,
+    task: Option<JoinHandle<()>>,
+}
+
+pub struct Engine {
+    pub store: Arc<Store>,
+    rt: Handle,
+    factory: Box<Factory>,
+    slots: RwLock<HashMap<String, Slot>>,
+    statuses: Arc<RwLock<Vec<AccountStatus>>>,
+    events: UnboundedSender<EngineEvent>,
+    pub policy: Policy,
+}
+
+impl Engine {
+    pub fn new(store: Arc<Store>, rt: Handle, factory: Box<Factory>) -> (Arc<Self>, UnboundedReceiver<EngineEvent>) {
+        let (tx, rx) = unbounded_channel();
+        let engine = Arc::new(Self {
+            store,
+            rt,
+            factory,
+            slots: RwLock::new(HashMap::new()),
+            statuses: Arc::new(RwLock::new(Vec::new())),
+            events: tx,
+            policy: Policy::default(),
+        });
+        (engine, rx)
+    }
+
+    pub fn runtime(&self) -> &Handle {
+        &self.rt
+    }
+
+    pub fn statuses(&self) -> Vec<AccountStatus> {
+        self.statuses.read().clone()
+    }
+
+    pub fn apply_status(&self, account_id: &str, state: ConnectorState, detail: Option<String>) {
+        if let Some(s) = self.statuses.write().iter_mut().find(|s| s.account.id == account_id) {
+            s.state = state;
+            s.detail = detail;
+        }
+    }
+
+    pub fn register(&self, config: &AccountConfig) -> anyhow::Result<()> {
+        let connector = (self.factory)(config)?;
+        let account = connector.account().clone();
+        self.store.upsert_account(&account)?;
+        {
+            let mut st = self.statuses.write();
+            st.retain(|s| s.account.id != account.id);
+            st.push(AccountStatus { account: account.clone(), state: ConnectorState::Idle, detail: None });
+        }
+        self.slots.write().insert(account.id.clone(), Slot { connector, task: None });
+        Ok(())
+    }
+
+    pub fn start(&self, account_id: &str) {
+        let mut slots = self.slots.write();
+        let Some(slot) = slots.get_mut(account_id) else { return };
+        if slot.task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let connector = slot.connector.clone();
+        let ctx = Context::new(self.store.clone(), connector.account(), self.events.clone());
+        slot.task = Some(self.rt.spawn(supervise(connector, ctx)));
+    }
+
+    pub fn start_all(&self) {
+        let ids: Vec<String> = self.slots.read().keys().cloned().collect();
+        for id in ids {
+            self.start(&id);
+        }
+    }
+
+    pub fn add_and_start(&self, config: &AccountConfig) -> anyhow::Result<()> {
+        self.register(config)?;
+        self.start(&config.id);
+        Ok(())
+    }
+
+    pub fn remove_account(&self, id: &str) {
+        if let Some(slot) = self.slots.write().remove(id)
+            && let Some(t) = slot.task
+        {
+            t.abort();
+        }
+        self.statuses.write().retain(|s| s.account.id != id);
+        let _ = self.store.delete_account(id);
+        crate::secrets::delete_all(id);
+        let _ = self.events.send(EngineEvent::Changed(None));
+    }
+
+    pub fn stop_all(&self) {
+        for slot in self.slots.write().values_mut() {
+            if let Some(t) = slot.task.take() {
+                t.abort();
+            }
+        }
+    }
+
+    pub fn connector(&self, account_id: &str) -> Option<Arc<dyn Connector>> {
+        self.slots.read().get(account_id).map(|s| s.connector.clone())
+    }
+
+    pub fn touch(&self) {
+        let _ = self.events.send(EngineEvent::Changed(None));
+    }
+
+    pub fn mark_read(&self, conversation_id: &str, read: bool) {
+        let _ = self.store.mark_read(conversation_id, read);
+        self.touch();
+        if !read {
+            return;
+        }
+        let Ok(Some((conv, _))) = self.store.conversation(conversation_id) else { return };
+        if let Some(c) = self.connector(&conv.account_id) {
+            self.rt.spawn(async move {
+                if let Err(e) = c.mark_read(&conv).await {
+                    tracing::warn!("read receipt failed: {e:#}");
+                }
+            });
+        }
+    }
+
+    pub fn set_archived(&self, conversation_id: &str, archived: bool) {
+        let _ = self.store.set_archived(conversation_id, archived);
+        self.touch();
+    }
+
+    pub fn set_muted(&self, conversation_id: &str, muted: bool) {
+        let _ = self.store.set_muted(conversation_id, muted);
+        self.touch();
+    }
+
+    pub async fn send(&self, conversation_id: &str, body: &str) -> anyhow::Result<()> {
+        let (conv, _) = self
+            .store
+            .conversation(conversation_id)?
+            .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
+        let c = self
+            .connector(&conv.account_id)
+            .ok_or_else(|| anyhow::anyhow!("no connector is running for this account"))?;
+        c.send(&conv, body, None).await?;
+        self.touch();
+        Ok(())
+    }
+
+    pub async fn approve(&self, id: &str, approver: &str) -> Result<OutboxItem, OutboxError> {
+        let item = self.store.pending_item(id)?;
+        if let Some(net) = self.policy.blocks(item.network.as_deref()) {
+            self.store.set_outbox_status(id, OutboxStatus::Failed, Some(&format!("network {net} blocked by policy")))?;
+            self.store.audit(approver, "send-blocked", Some(&net));
+            return Err(OutboxError::NetworkBlocked(net));
+        }
+        self.store.set_outbox_status(id, OutboxStatus::Approved, None)?;
+        let result = self.dispatch(&item).await;
+        match result {
+            Ok(()) => {
+                self.store.set_outbox_status(id, OutboxStatus::Sent, None)?;
+                let detail = format!("{}:{}", item.network.as_deref().unwrap_or("?"), item.conversation_title);
+                self.store.audit(approver, "send", Some(&detail));
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                self.store.set_outbox_status(id, OutboxStatus::Failed, Some(&msg))?;
+                self.store.audit(approver, "send-failed", Some(&msg));
+                return Err(OutboxError::Dispatch(msg));
+            }
+        }
+        self.touch();
+        self.store.outbox_item(id)?.ok_or_else(|| OutboxError::NotFound(id.into()))
+    }
+
+    async fn dispatch(&self, item: &OutboxItem) -> anyhow::Result<()> {
+        let c = self
+            .connector(&item.account_id)
+            .ok_or_else(|| anyhow::anyhow!("no connector is running for account {}", item.account_id))?;
+        let conv = match self.store.conversation(&item.conversation_id)? {
+            Some((c, _)) => c,
+            None => self
+                .store
+                .conversation_by_external(&item.account_id, &item.conversation_external_id)?
+                .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?,
+        };
+        c.send(&conv, &item.body, item.envelope.as_ref()).await
+    }
+}
+
+async fn supervise(connector: Arc<dyn Connector>, ctx: Context) {
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        ctx.status(ConnectorState::Connecting, None);
+        let c = connector.clone();
+        let run_ctx = ctx.clone();
+        let outcome = tokio::spawn(async move { c.run(run_ctx).await }).await;
+        let detail = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(join) if join.is_panic() => "connector crashed and was restarted".to_string(),
+            Err(_) => return,
+        };
+        tracing::warn!(account = %ctx.account_id, "connector stopped: {detail}");
+        ctx.status(ConnectorState::Error, Some(detail));
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(300));
+    }
+}

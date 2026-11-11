@@ -1,0 +1,120 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::model::{Account, AccountKind, Conversation, IncomingMessage};
+use crate::outbox::MailEnvelope;
+use crate::store::Store;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ConnectorState {
+    #[default]
+    Idle,
+    Connecting,
+    Live,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    Changed(Option<String>),
+    Status { account_id: String, state: ConnectorState, detail: Option<String> },
+}
+
+#[derive(Clone)]
+pub struct Context {
+    pub store: Arc<Store>,
+    pub account_id: String,
+    pub kind: AccountKind,
+    events: UnboundedSender<EngineEvent>,
+}
+
+impl Context {
+    pub fn new(store: Arc<Store>, account: &Account, events: UnboundedSender<EngineEvent>) -> Self {
+        Self { store, account_id: account.id.clone(), kind: account.kind, events }
+    }
+
+    pub fn deliver(&self, m: IncomingMessage) -> bool {
+        self.deliver_batch(std::slice::from_ref(&m)) > 0
+    }
+
+    pub fn deliver_batch(&self, batch: &[IncomingMessage]) -> usize {
+        if batch.is_empty() {
+            return 0;
+        }
+        match self.store.ingest_batch(&self.account_id, self.kind, batch) {
+            Ok(ids) => {
+                let mut new = 0;
+                for id in ids.into_iter().flatten() {
+                    new += 1;
+                    self.changed(Some(id));
+                }
+                new
+            }
+            Err(e) => {
+                self.status(ConnectorState::Error, Some(format!("could not save messages: {e}")));
+                0
+            }
+        }
+    }
+
+    pub fn amend(&self, external_id: &str, body: &str) {
+        if let Ok(Some(c)) = self.store.amend_message(&self.account_id, external_id, body) {
+            self.changed(Some(c));
+        }
+    }
+
+    pub fn react(&self, external_id: &str, reactions: &[String]) {
+        if let Ok(Some(c)) = self.store.set_reactions(&self.account_id, external_id, reactions) {
+            self.changed(Some(c));
+        }
+    }
+
+    pub fn redact(&self, external_id: &str) {
+        if let Ok(Some(c)) = self.store.remove_message(&self.account_id, external_id) {
+            self.changed(Some(c));
+        }
+    }
+
+    pub fn rename(&self, thread_key: &str, title: &str) {
+        if self.store.rename_conversation(&self.account_id, thread_key, title).is_ok() {
+            self.changed(None);
+        }
+    }
+
+    pub fn poke(&self) {
+        self.changed(None);
+    }
+
+    pub fn status(&self, state: ConnectorState, detail: Option<String>) {
+        let _ = self.events.send(EngineEvent::Status { account_id: self.account_id.clone(), state, detail });
+    }
+
+    pub fn cursor(&self, key: &str) -> Option<String> {
+        self.store.sync_state(&self.account_id, key).ok().flatten()
+    }
+
+    pub fn set_cursor(&self, key: &str, value: &str) {
+        let _ = self.store.set_sync_state(&self.account_id, key, value);
+    }
+
+    fn changed(&self, id: Option<String>) {
+        let _ = self.events.send(EngineEvent::Changed(id));
+    }
+}
+
+#[async_trait]
+pub trait Connector: Send + Sync {
+    fn account(&self) -> &Account;
+
+    async fn run(&self, ctx: Context) -> anyhow::Result<()>;
+
+    async fn send(&self, conversation: &Conversation, body: &str, envelope: Option<&MailEnvelope>) -> anyhow::Result<()>;
+
+    async fn mark_read(&self, _conversation: &Conversation) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any;
+}
