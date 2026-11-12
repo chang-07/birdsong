@@ -191,7 +191,7 @@ fn watch(db: &Path) -> Option<Watch> {
     let wal = format!("{base}-wal");
     let names: HashSet<String> = [base.clone(), wal.clone()].into_iter().collect();
     let (tx, rx) = unbounded_channel();
-    let mut watcher = FileWatcher::new(
+    let watcher = FileWatcher::new(
         move |res: notify::Result<notify::Event>| {
             let Ok(event) = res else { return };
             if matches!(event.kind, EventKind::Access(_)) {
@@ -208,8 +208,8 @@ fn watch(db: &Path) -> Option<Watch> {
         notify::Config::default(),
     )
     .ok()?;
-    watcher.watch(&dir, RecursiveMode::NonRecursive).ok()?;
     let mut w = Watch { watcher, files: vec![db.to_path_buf(), dir.join(wal)], rx };
+    w.watcher.watch(db, RecursiveMode::NonRecursive).ok()?;
     w.rearm();
     Some(w)
 }
@@ -248,7 +248,11 @@ impl Connector for IMessageConnector {
                         w.rearm();
                     }
                 }
-                None => {}
+                None => {
+                    if let Some(w) = watcher.as_mut() {
+                        w.rearm();
+                    }
+                }
             }
             match self.sync_once(&ctx, LIVE_PASS).await {
                 Ok(_) if !healthy => {

@@ -61,7 +61,18 @@ fn boot() -> anyhow::Result<(Arc<Engine>, tokio::sync::mpsc::UnboundedReceiver<b
     Ok((engine, events, rt))
 }
 
+fn raise_file_limit() {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+            lim.rlim_cur = lim.rlim_max.min(10240);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
 fn main() {
+    raise_file_limit();
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
     let (engine, events, rt) = match boot() {
         Ok(v) => v,

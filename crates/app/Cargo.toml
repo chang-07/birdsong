@@ -8,6 +8,7 @@ name = "birdsong"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 birdsong-core.workspace = true
 birdsong-mail = { path = "../mail" }
 birdsong-local = { path = "../local" }
