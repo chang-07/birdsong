@@ -28,7 +28,15 @@ pub enum Tab {
 pub enum ModelEvent {
     SelectionChanged,
     Reselected,
+    ReplyStarted,
     Toast(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swipe {
+    pub id: String,
+    pub start: f32,
+    pub dx: f32,
 }
 
 #[derive(Default)]
@@ -61,6 +69,8 @@ pub struct Model {
     pub sidebar_hidden: bool,
     pub outbox_open: bool,
     pub error: Option<String>,
+    pub reply_to: Option<Message>,
+    pub swipe: Option<Swipe>,
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
     selection_gen: u64,
@@ -69,6 +79,9 @@ pub struct Model {
 }
 
 impl EventEmitter<ModelEvent> for Model {}
+
+pub const SWIPE_TRIGGER: f32 = 56.;
+pub const SWIPE_MAX: f32 = 72.;
 
 pub fn needs_you(item: &FeedItem, now: i64) -> bool {
     let c = &item.conversation;
@@ -111,6 +124,8 @@ impl Model {
             outbox_open: false,
             error: None,
             assistant,
+            reply_to: None,
+            swipe: None,
             reload_gen: 0,
             selection_gen: 0,
             search_gen: 0,
@@ -178,6 +193,7 @@ impl Model {
             return;
         }
         self.selected = Some(id.to_string());
+        self.reply_to = None;
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
         self.load_selection(cx);
         cx.emit(ModelEvent::SelectionChanged);
@@ -324,12 +340,67 @@ impl Model {
         cx.emit(ModelEvent::Toast(if muted { "Muted".into() } else { "Unmuted".into() }));
     }
 
+    pub fn start_reply(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some((_, msgs)) = self.thread.as_ref() else { return };
+        let Some(m) = msgs.iter().find(|m| m.id == message_id) else { return };
+        self.reply_to = Some(m.clone());
+        cx.emit(ModelEvent::ReplyStarted);
+        cx.notify();
+    }
+
+    pub fn cancel_reply(&mut self, cx: &mut Context<Self>) -> bool {
+        let had = self.reply_to.take().is_some();
+        if had {
+            cx.notify();
+        }
+        had
+    }
+
+    pub fn reply_threads(&self) -> bool {
+        self.reply_to.as_ref().is_some_and(|m| self.engine.threads_replies(&m.account_id))
+    }
+
+    pub fn swipe_to(&mut self, id: &str, x: f32, cx: &mut Context<Self>) {
+        match &mut self.swipe {
+            Some(s) if s.id == id => {
+                let dx = (x - s.start).clamp(-SWIPE_MAX, SWIPE_MAX);
+                if (dx - s.dx).abs() >= 0.5 {
+                    s.dx = dx;
+                    cx.notify();
+                }
+            }
+            _ => self.swipe = Some(Swipe { id: id.to_string(), start: x, dx: 0. }),
+        }
+    }
+
+    pub fn swipe_by(&mut self, id: &str, delta: f32, start: bool, cx: &mut Context<Self>) {
+        match &mut self.swipe {
+            Some(s) if s.id == id => {
+                s.dx = (s.dx + delta).clamp(-SWIPE_MAX, SWIPE_MAX);
+                cx.notify();
+            }
+            _ if start => self.swipe = Some(Swipe { id: id.to_string(), start: 0., dx: delta }),
+            _ => {}
+        }
+    }
+
+    pub fn end_swipe(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.swipe.take() else { return };
+        if s.dx.abs() >= SWIPE_TRIGGER {
+            self.start_reply(&s.id, cx);
+        }
+        cx.notify();
+    }
+
     pub fn send(&mut self, body: String, cx: &mut Context<Self>) {
         let Some(c) = self.selected_conversation() else { return };
         let id = c.id.clone();
+        let reply = self.reply_to.take().filter(|m| m.conversation_id == id).map(|m| m.id);
         let engine = self.engine.clone();
         let rt = engine.runtime().clone();
-        let task = cx.background_executor().spawn(async move { rt.spawn(async move { engine.send(&id, &body).await }).await });
+        let task = cx
+            .background_executor()
+            .spawn(async move { rt.spawn(async move { engine.send_reply(&id, &body, reply.as_deref()).await }).await });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let err = match result {

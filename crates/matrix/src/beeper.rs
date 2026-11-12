@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use birdsong_core::{Account, Attachment, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, now_millis, text};
+use birdsong_core::{Account, Attachment, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, Message, now_millis, text};
 use parking_lot::Mutex;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::Method;
@@ -494,6 +494,15 @@ struct BeeperInner {
 }
 
 impl BeeperConnector {
+    async fn deliver(&self, conversation: &Conversation, body: &str, reply_to: Option<&str>) -> anyhow::Result<()> {
+        self.inner.client.send(&conversation.external_id, body, reply_to).await?;
+        let inner = self.inner.clone();
+        let chat = conversation.external_id.clone();
+        let body = body.to_string();
+        tokio::spawn(async move { inner.refresh(&chat, &body).await });
+        Ok(())
+    }
+
     pub fn new(account: Account, client: BeeperClient) -> Self {
         Self::with_options(account, client, Duration::from_secs(20), 50)
     }
@@ -584,12 +593,15 @@ impl birdsong_core::Connector for BeeperConnector {
     }
 
     async fn send(&self, conversation: &Conversation, body: &str, _envelope: Option<&MailEnvelope>) -> anyhow::Result<()> {
-        self.inner.client.send(&conversation.external_id, body, None).await?;
-        let inner = self.inner.clone();
-        let chat = conversation.external_id.clone();
-        let body = body.to_string();
-        tokio::spawn(async move { inner.refresh(&chat, &body).await });
-        Ok(())
+        self.deliver(conversation, body, None).await
+    }
+
+    async fn reply(&self, conversation: &Conversation, body: &str, to: &Message) -> anyhow::Result<()> {
+        self.deliver(conversation, body, Some(&to.external_id)).await
+    }
+
+    fn threads_replies(&self) -> bool {
+        true
     }
 
     async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {

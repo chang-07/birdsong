@@ -476,6 +476,11 @@ async fn sends_reads_and_resolves_names_through_the_client_server_api() {
     let put = log.iter().find(|r| r.method == "PUT").expect("send request");
     assert!(put.path.starts_with("/_matrix/client/v3/rooms/%21plain%3Aexample%2Eorg/send/m.room.message/omnibox-"));
     assert_eq!(put.json(), json!({"msgtype": "m.text", "body": "hello there"}));
+    let target = messages(&store, "acct-net", "!plain:example.org").into_iter().find(|m| m.external_id == "$p1").unwrap();
+    c.reply(&conv, "sure", &target).await.unwrap();
+    let log = m.log.lock().clone();
+    let reply = log.iter().rev().find(|r| r.method == "PUT").unwrap();
+    assert_eq!(reply.json(), json!({"msgtype": "m.text", "body": "sure", "m.relates_to": {"m.in_reply_to": {"event_id": "$p1"}}}));
     let receipt = log.iter().find(|r| r.path.contains("/receipt/m.read/")).expect("receipt");
     assert!(receipt.path.ends_with("/receipt/m.read/%24p1"));
     assert_eq!(ctx.cursor("enc.!plain:example.org").as_deref(), Some("0"));
@@ -820,6 +825,11 @@ async fn beeper_backfill_maps_chats_messages_and_reactions() {
     assert_eq!(posted, 1);
     c.mark_read(&conv).await.unwrap();
     assert!(m.log.lock().iter().any(|r| r.path == "/v1/chats/!c1:beeper.local/read"));
+    assert!(c.threads_replies());
+    c.reply(&conv, "on it", by_id["b1"]).await.unwrap();
+    let log = m.log.lock().clone();
+    let sent = log.iter().rev().find(|r| r.method == "POST" && r.path.ends_with("/messages")).unwrap();
+    assert_eq!(sent.json(), json!({"text": "on it", "replyToMessageID": "b1"}));
 }
 
 #[tokio::test]

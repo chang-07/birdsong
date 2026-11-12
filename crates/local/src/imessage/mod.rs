@@ -50,6 +50,10 @@ pub struct Item {
     pub attachments: Vec<Attachment>,
 }
 
+pub fn apple_date_raw(ms: Millis) -> i64 {
+    (((ms as f64) / 1000.0 - APPLE_EPOCH_UNIX) * 1_000_000_000.0) as i64
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tapback {
     pub row_id: i64,
@@ -257,7 +261,7 @@ impl Reader {
         let names = self.contacts();
         let db = self.open()?;
         let sql = "SELECT m.ROWID, m.guid, IFNULL(m.text,''), m.attributedBody, m.date, m.is_from_me, m.is_read,
-                   IFNULL(h.id,''), m.cache_has_attachments
+                   IFNULL(h.id,''), m.cache_has_attachments, IFNULL(m.thread_originator_guid,'')
             FROM chat c
             JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
             JOIN message m ON m.ROWID = cmj.message_id
@@ -275,11 +279,12 @@ impl Reader {
                 int(r, 6) != 0,
                 text(r, 7),
                 int(r, 8) != 0,
+                text(r, 9),
             ))
         })?;
         let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
         let mut out = Vec::with_capacity(pending.len());
-        for (rowid, guid, raw, attributed, date, from_me, is_read, handle, has_files) in pending.into_iter().rev() {
+        for (rowid, guid, raw, attributed, date, from_me, is_read, handle, has_files, origin) in pending.into_iter().rev() {
             let files = if has_files {
                 Self::rows(
                     &db,
@@ -305,9 +310,14 @@ impl Reader {
             } else {
                 Vec::new()
             };
-            let body = clean_body(raw, attributed.as_deref());
+            let mut body = clean_body(raw, attributed.as_deref());
             if body.is_empty() && files.is_empty() {
                 continue;
+            }
+            if !origin.is_empty()
+                && let Some((who, quoted)) = Self::original(&db, &origin, &names)
+            {
+                body = birdsong_core::text::with_reply(&body, &who, &quoted);
             }
             out.push(Item {
                 row_id: rowid,
@@ -323,6 +333,39 @@ impl Reader {
             });
         }
         Ok(out)
+    }
+
+    fn original(db: &Connection, guid: &str, names: &ContactBook) -> Option<(String, String)> {
+        let rows = Self::rows(
+            db,
+            "SELECT IFNULL(m.text,''), m.attributedBody, m.is_from_me, IFNULL(h.id,'')
+             FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id WHERE m.guid = ?",
+            &[&guid],
+            |r| Some((text(r, 0), blob(r, 1), int(r, 2) != 0, text(r, 3))),
+        )
+        .ok()?;
+        let (raw, attributed, from_me, handle) = rows.into_iter().next()?;
+        let quoted = clean_body(raw, attributed.as_deref());
+        let quoted = if quoted.is_empty() { "Attachment".to_string() } else { quoted };
+        Some((if from_me { "You".into() } else { names.name(&handle) }, quoted))
+    }
+
+    pub fn receipts(&self, since: Millis) -> anyhow::Result<Vec<(String, Millis, Millis)>> {
+        let db = self.open()?;
+        let since = apple_date_raw(since);
+        Self::rows(
+            &db,
+            "SELECT guid, date_delivered, date_read FROM message
+             WHERE is_from_me = 1 AND date > ? AND (date_delivered > 0 OR date_read > 0)",
+            &[&since],
+            |r| {
+                let at = |i: usize| match int(r, i) {
+                    0 => 0,
+                    v => apple_date_millis(v),
+                };
+                Some((text(r, 0), at(1), at(2)))
+            },
+        )
     }
 
     pub fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Item>> {

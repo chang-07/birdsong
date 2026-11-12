@@ -17,12 +17,14 @@ const FIRST_PASS: i64 = 40;
 const LIVE_PASS: i64 = 20;
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const SAFETY_POLL: Duration = Duration::from_secs(15);
+const RECEIPT_WINDOW_MS: i64 = 3 * 24 * 3600 * 1000;
 
 #[derive(Default)]
 struct SyncState {
     last_row_id: HashMap<String, i64>,
     last_tapback: HashMap<String, i64>,
     reactions: HashMap<String, HashMap<String, BTreeMap<String, String>>>,
+    receipts: HashMap<String, (i64, i64)>,
 }
 
 struct Inner {
@@ -131,7 +133,20 @@ impl Inner {
         for (h, d) in avatars {
             self.avatars.register_image(&h, d);
         }
+        self.apply_receipts(ctx);
         Ok(delivered)
+    }
+
+    fn apply_receipts(&self, ctx: &Context) {
+        let since = birdsong_core::now_millis() - RECEIPT_WINDOW_MS;
+        let Ok(rows) = self.reader.receipts(since) else { return };
+        let fresh: Vec<(String, i64, i64)> = {
+            let mut st = self.state.lock();
+            rows.into_iter()
+                .filter(|(guid, d, r)| st.receipts.insert(guid.clone(), (*d, *r)) != Some((*d, *r)))
+                .collect()
+        };
+        ctx.receipts(&fresh);
     }
 
     fn apply_tapbacks(&self, ctx: &Context, chat_guid: &str) {

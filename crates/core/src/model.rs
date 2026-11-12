@@ -90,6 +90,28 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     pub html: Option<String>,
     pub reactions: Vec<String>,
+    pub receipt: Receipt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
+#[serde(rename_all = "lowercase", tag = "state", content = "at")]
+pub enum Receipt {
+    #[default]
+    None,
+    Delivered(Millis),
+    Read(Millis),
+}
+
+impl Receipt {
+    pub fn from_times(delivered: Millis, read: Millis) -> Self {
+        if read > 0 {
+            Self::Read(read)
+        } else if delivered > 0 {
+            Self::Delivered(delivered)
+        } else {
+            Self::None
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]

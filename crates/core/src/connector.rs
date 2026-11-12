@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::model::{Account, AccountKind, Conversation, IncomingMessage};
+use crate::model::{Account, AccountKind, Conversation, IncomingMessage, Message, Millis};
 use crate::outbox::MailEnvelope;
 use crate::store::Store;
 
@@ -71,6 +71,17 @@ impl Context {
         }
     }
 
+    pub fn receipts(&self, receipts: &[(String, Millis, Millis)]) {
+        if receipts.is_empty() {
+            return;
+        }
+        if let Ok(changed) = self.store.set_receipts(&self.account_id, receipts) {
+            for c in changed {
+                self.changed(Some(c));
+            }
+        }
+    }
+
     pub fn redact(&self, external_id: &str) {
         if let Ok(Some(c)) = self.store.remove_message(&self.account_id, external_id) {
             self.changed(Some(c));
@@ -111,6 +122,14 @@ pub trait Connector: Send + Sync {
     async fn run(&self, ctx: Context) -> anyhow::Result<()>;
 
     async fn send(&self, conversation: &Conversation, body: &str, envelope: Option<&MailEnvelope>) -> anyhow::Result<()>;
+
+    async fn reply(&self, conversation: &Conversation, body: &str, _to: &Message) -> anyhow::Result<()> {
+        self.send(conversation, body, None).await
+    }
+
+    fn threads_replies(&self) -> bool {
+        false
+    }
 
     async fn mark_read(&self, _conversation: &Conversation) -> anyhow::Result<()> {
         Ok(())

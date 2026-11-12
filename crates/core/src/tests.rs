@@ -179,3 +179,19 @@ mod engine_restart {
         assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 }
+
+#[test]
+fn receipts_update_once_and_read_back() {
+    let s = store();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "hi")).unwrap();
+    let conv = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let receipts = vec![("m1".to_string(), 5, 0), ("missing".to_string(), 1, 1)];
+    assert_eq!(s.set_receipts("a", &receipts).unwrap(), vec![conv.id.clone()]);
+    assert!(s.set_receipts("a", &receipts).unwrap().is_empty());
+    let (_, msgs) = s.conversation(&conv.id).unwrap().unwrap();
+    assert_eq!(msgs[0].receipt, Receipt::Delivered(5));
+    s.set_receipts("a", &[("m1".to_string(), 5, 9)]).unwrap();
+    let m = s.message(&msgs[0].id).unwrap().unwrap();
+    assert_eq!(m.receipt, Receipt::Read(9));
+    assert_eq!(Receipt::from_times(0, 0), Receipt::None);
+}

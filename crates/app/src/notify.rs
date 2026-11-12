@@ -203,6 +203,7 @@ mod tests {
             attachments: vec![],
             html: None,
             reactions: vec![],
+            receipt: Default::default(),
         }
     }
 

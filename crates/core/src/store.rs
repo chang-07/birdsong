@@ -59,6 +59,8 @@ impl Store {
             "ALTER TABLE outbox ADD COLUMN envelope TEXT",
             "ALTER TABLE messages ADD COLUMN html TEXT",
             "ALTER TABLE messages ADD COLUMN reactions TEXT",
+            "ALTER TABLE messages ADD COLUMN delivered_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = c.execute(alter, []);
         }
@@ -433,6 +435,30 @@ impl Store {
         })
     }
 
+    pub fn set_receipts(&self, account_id: &str, receipts: &[(String, Millis, Millis)]) -> Result<Vec<String>> {
+        self.write(|c| {
+            let mut changed: Vec<String> = Vec::new();
+            let mut s = c.prepare_cached(
+                "UPDATE messages SET delivered_at = ?1, read_at = ?2
+                 WHERE account_id = ?3 AND external_id = ?4 AND (delivered_at != ?1 OR read_at != ?2)
+                 RETURNING conversation_id",
+            )?;
+            for (ext, delivered, read) in receipts {
+                let conv: Option<String> = s.query_row(params![delivered, read, account_id, ext], |r| r.get(0)).optional()?;
+                if let Some(conv) = conv
+                    && !changed.contains(&conv)
+                {
+                    changed.push(conv);
+                }
+            }
+            Ok(changed)
+        })
+    }
+
+    pub fn message(&self, id: &str) -> Result<Option<Message>> {
+        self.read(|c| Ok(c.prepare_cached("SELECT * FROM messages WHERE id = ?1")?.query_row([id], message_row).optional()?))
+    }
+
     pub fn remove_message(&self, account_id: &str, external_id: &str) -> Result<Option<String>> {
         self.write(|c| {
             let conv: Option<String> = c
@@ -576,6 +602,7 @@ fn message_row(r: &Row) -> rusqlite::Result<Message> {
         attachments: serde_json::from_str(&attachments).unwrap_or_default(),
         html: r.get("html")?,
         reactions: reactions.map(|s| decode_list(&s)).unwrap_or_default(),
+        receipt: Receipt::from_times(r.get("delivered_at")?, r.get("read_at")?),
     })
 }
 

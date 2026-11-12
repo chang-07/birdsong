@@ -170,6 +170,14 @@ impl Engine {
     }
 
     pub async fn send(&self, conversation_id: &str, body: &str) -> anyhow::Result<()> {
+        self.send_reply(conversation_id, body, None).await
+    }
+
+    pub fn threads_replies(&self, account_id: &str) -> bool {
+        self.connector(account_id).is_some_and(|c| c.threads_replies())
+    }
+
+    pub async fn send_reply(&self, conversation_id: &str, body: &str, reply_to: Option<&str>) -> anyhow::Result<()> {
         let (conv, _) = self
             .store
             .conversation(conversation_id)?
@@ -177,7 +185,14 @@ impl Engine {
         let c = self
             .connector(&conv.account_id)
             .ok_or_else(|| anyhow::anyhow!("no connector is running for this account"))?;
-        c.send(&conv, body, None).await?;
+        let target = match reply_to {
+            Some(id) => self.store.message(id)?.filter(|m| m.conversation_id == conv.id),
+            None => None,
+        };
+        match target {
+            Some(m) => c.reply(&conv, body, &m).await?,
+            None => c.send(&conv, body, None).await?,
+        }
         self.touch();
         Ok(())
     }

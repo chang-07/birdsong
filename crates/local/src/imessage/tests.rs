@@ -383,3 +383,29 @@ fn smoke_real_chat_db_counts_only() {
         chats.len()
     );
 }
+
+#[tokio::test]
+async fn receipts_and_reply_quotes_reach_the_store() {
+    let w = world();
+    let avatars = Arc::new(AvatarDirectory::new(w.path.with_file_name("avatars")));
+    let c = IMessageConnector::for_tests(account(), Reader::with_contacts(&w.path, names()), avatars);
+    let (store, ctx, _rx) = harness();
+    let now = apple_date_raw(birdsong_core::now_millis());
+    let sent = w.fx.message(1, Msg { guid: "G-OUT", text: Some("on my way"), date: now - 60 * NS, from_me: true, ..Default::default() });
+    let reply = w.fx.message(1, Msg { guid: "G-RE", text: Some("sounds good"), handle: 1, date: now - 30 * NS, ..Default::default() });
+    w.fx.db.execute("UPDATE message SET thread_originator_guid = 'G-1' WHERE ROWID = ?1", [reply]).unwrap();
+    w.fx.db.execute("UPDATE message SET date_delivered = ?1 WHERE ROWID = ?2", [now - 50 * NS, sent]).unwrap();
+    c.sync_once(&ctx, 40).await.unwrap();
+
+    let conv = store.conversation_by_external("imessage-local", "iMessage;-;+15550100001").unwrap().unwrap();
+    let find = |ext: &str| store.conversation(&conv.id).unwrap().unwrap().1.into_iter().find(|m| m.external_id == ext).unwrap();
+    assert!(matches!(find("G-OUT").receipt, birdsong_core::Receipt::Delivered(_)));
+    assert_eq!(find("G-1").receipt, birdsong_core::Receipt::None);
+    let quoted = find("G-RE").body;
+    assert_eq!(birdsong_core::text::split_reply(&quoted), (Some("Test Alpha: hello from alpha"), "sounds good"));
+
+    w.fx.db.execute("UPDATE message SET date_read = ?1 WHERE ROWID = ?2", [now - 10 * NS, sent]).unwrap();
+    c.sync_once(&ctx, 20).await.unwrap();
+    let read_at = apple_date_millis(now - 10 * NS);
+    assert_eq!(find("G-OUT").receipt, birdsong_core::Receipt::Read(read_at));
+}

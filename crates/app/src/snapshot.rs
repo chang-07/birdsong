@@ -67,6 +67,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             cx.update(|cx| cx.quit());
             return;
         }
+        if std::env::var_os("BIRDSONG_REPLY_PROBE").is_some() {
+            reply_probe(&dir, window, &model, cx).await;
+            cx.update(|cx| cx.quit());
+            return;
+        }
         if std::env::var_os("BIRDSONG_CLICK_PROBE").is_some() {
             click_probe(window, &model, cx).await;
             cx.update(|cx| cx.quit());
@@ -439,4 +444,64 @@ async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
     wait(800).await;
     let windows = cx.update(|cx| cx.windows().len());
     eprintln!("AGENT after reopen: windows={windows}");
+}
+
+async fn reply_probe(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+    wait(600).await;
+    let target = model.read_with(cx, |m, _| {
+        m.items.iter().find(|i| i.conversation.title.contains("Engineering")).or(m.items.first()).map(|i| i.conversation.id.clone())
+    });
+    let Some(target) = target else { return };
+    model.update(cx, |m, cx| m.select(&target, cx));
+    wait(900).await;
+    model.update(cx, |m, cx| {
+        if let Some((_, msgs)) = m.thread.as_mut() {
+            let at = msgs.last().map_or(0, |x| x.sent_at) + 60_000;
+            if let Some(last) = msgs.iter_mut().rev().find(|x| x.outbound) {
+                last.receipt = birdsong_core::Receipt::Read(at);
+            }
+        }
+        cx.notify();
+    });
+    wait(300).await;
+    capture(dir, "reply-0-receipt", window, cx);
+    let size = window.update(cx, |_, w, _| w.viewport_size()).ok();
+    let Some(size) = size else { return };
+    let (w, h) = (size.width.to_f64() as f32, size.height.to_f64() as f32);
+    let (x, y) = (w * 0.62, h - 135.);
+    let send = |input: PlatformInput, cx: &mut AsyncApp| {
+        let _ = window.update(cx, |_, w, cx| {
+            w.dispatch_event(input, cx);
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+    };
+    let at = |dx: f32| point(gpui_kit::px(x + dx), gpui_kit::px(y));
+    send(PlatformInput::MouseMove(MouseMoveEvent { position: at(0.), ..Default::default() }), cx);
+    send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at(0.), click_count: 1, ..Default::default() }), cx);
+    for dx in [10., 25., 40.] {
+        send(PlatformInput::MouseMove(MouseMoveEvent { position: at(dx), pressed_button: Some(MouseButton::Left), ..Default::default() }), cx);
+    }
+    wait(200).await;
+    capture(dir, "reply-1-dragging", window, cx);
+    send(PlatformInput::MouseMove(MouseMoveEvent { position: at(80.), pressed_button: Some(MouseButton::Left), ..Default::default() }), cx);
+    send(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at(80.), click_count: 1, ..Default::default() }), cx);
+    wait(400).await;
+    let replying = model.read_with(cx, |m, _| m.reply_to.as_ref().map(|r| r.id.clone()));
+    eprintln!("REPLY after drag: {replying:?}");
+    capture(dir, "reply-2-banner", window, cx);
+    probe_key(window, "escape", cx);
+    wait(200).await;
+    let after = model.read_with(cx, |m, _| m.reply_to.is_some());
+    eprintln!("REPLY after escape: replying={after}");
+    send(PlatformInput::MouseMove(MouseMoveEvent { position: at(0.), ..Default::default() }), cx);
+    send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position: at(0.), click_count: 1, ..Default::default() }), cx);
+    send(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Right, position: at(0.), click_count: 1, ..Default::default() }), cx);
+    wait(400).await;
+    capture(dir, "reply-3-menu", window, cx);
+    let ctx = window.update(cx, |_, w, _| w.context_stack().iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" > ")).unwrap_or_default();
+    eprintln!("REPLY menu focus: {ctx}");
 }

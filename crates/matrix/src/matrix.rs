@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use birdsong_core::secrets::{self, Purpose};
-use birdsong_core::{Account, Attachment, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope};
+use birdsong_core::{Account, Attachment, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, Message};
 use parking_lot::Mutex;
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -329,7 +329,15 @@ impl birdsong_core::Connector for MatrixConnector {
     }
 
     async fn send(&self, conversation: &Conversation, body: &str, _envelope: Option<&MailEnvelope>) -> anyhow::Result<()> {
-        self.inner.send(&conversation.external_id, body).await
+        self.inner.send(&conversation.external_id, body, None).await
+    }
+
+    async fn reply(&self, conversation: &Conversation, body: &str, to: &Message) -> anyhow::Result<()> {
+        self.inner.send(&conversation.external_id, body, Some(&to.external_id)).await
+    }
+
+    fn threads_replies(&self) -> bool {
+        true
     }
 
     async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
@@ -1011,9 +1019,12 @@ impl Inner {
         encrypted
     }
 
-    async fn send(&self, room_id: &str, body: &str) -> anyhow::Result<()> {
+    async fn send(&self, room_id: &str, body: &str, reply_to: Option<&str>) -> anyhow::Result<()> {
         let txn = format!("omnibox-{}", uuid::Uuid::new_v4().to_string().to_uppercase());
-        let content = json!({ "msgtype": "m.text", "body": body });
+        let mut content = json!({ "msgtype": "m.text", "body": body });
+        if let (Some(event), Some(o)) = (reply_to, content.as_object_mut()) {
+            o.insert("m.relates_to".into(), json!({ "m.in_reply_to": { "event_id": event } }));
+        }
         if self.is_room_encrypted(room_id).await {
             let crypto = self
                 .crypto()

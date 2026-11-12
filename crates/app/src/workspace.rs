@@ -12,6 +12,8 @@ use gpui_kit::component::Sizable;
 use crate::calendar::{CalendarView, CalendarViewEvent};
 use crate::accounts::{AccountsEvent, AccountsUi, OpenAccounts, ShowOnboarding};
 use crate::avatar::avatar;
+use crate::model::SWIPE_MAX;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use crate::format;
 use crate::model::{Mode, Model, ModelEvent, Tab};
 use crate::palette::{Command, Palette, PaletteEvent, Scope};
@@ -116,6 +118,7 @@ impl Workspace {
                     this.composer.update(cx, |s, cx| s.focus(window, cx));
                 }
             }
+            ModelEvent::ReplyStarted => this.composer.update(cx, |s, cx| s.focus(window, cx)),
             ModelEvent::Toast(t) => this.show_toast(t.clone(), cx),
         }));
         subs.push(cx.observe_in(&model, window, |this, _, window, cx| {
@@ -354,6 +357,9 @@ impl Workspace {
         }
         if self.palette.is_some() {
             self.close_palette(window, cx);
+            return;
+        }
+        if self.model.update(cx, |m, cx| !m.outbox_open && m.cancel_reply(cx)) {
             return;
         }
         let handled = self.model.update(cx, |m, cx| {
@@ -934,7 +940,11 @@ impl Workspace {
             if c.kind == AccountKind::Email {
                 email_card(&theme, msg, ix + 1 == msgs.len()).into_any_element()
             } else {
-                chat_bubble(&theme, msg, prev, next, c.participants.len() > 2).into_any_element()
+                let receipt = (msgs.iter().rposition(|m| m.outbound) == Some(ix)).then(|| receipt_label(msg.receipt)).flatten();
+                let swipe = m.swipe.as_ref().filter(|s| s.id == msg.id).map_or(0., |s| s.dx);
+                let replying = m.reply_to.as_ref().is_some_and(|r| r.id == msg.id);
+                let look = BubbleLook { group: c.participants.len() > 2, swipe, receipt, replying };
+                chat_bubble(&theme, msg, prev, next, look, model.clone()).into_any_element()
             }
         })
         .flex_1()
@@ -959,6 +969,7 @@ impl Workspace {
                     .pb(px(16.))
                     .pt(px(6.))
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
+                    .children(self.reply_banner(t, cx))
                     .child(
                         div()
                             .rounded(px(12.))
@@ -971,6 +982,62 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn reply_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let m = self.model.read(cx);
+        let r = m.reply_to.as_ref()?;
+        let who = if r.outbound { "yourself".to_string() } else { r.sender_name.clone() };
+        let (_, rest) = text::split_reply(&r.body);
+        let snippet = text::plain(rest).replace('\n', " ");
+        let snippet = if snippet.is_empty() && !r.attachments.is_empty() { "Attachment".to_string() } else { snippet };
+        let note = (!m.reply_threads()).then_some("This network can't thread replies, so it sends as a normal message");
+        let model = self.model.clone();
+        Some(
+            div()
+                .mb(px(6.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(10.))
+                .bg(t.raised)
+                .border_l_2()
+                .border_color(t.primary)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text2)
+                                .child(format!("Replying to {who}")),
+                        )
+                        .child(div().truncate().text_size(px(12.5)).text_color(t.text3).child(snippet))
+                        .children(note.map(|n| div().text_size(px(11.)).text_color(t.text4).child(n))),
+                )
+                .child(
+                    div()
+                        .id("cancel-reply")
+                        .flex_none()
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .text_color(t.text3)
+                        .hover(|s| s.bg(t.hover))
+                        .cursor_pointer()
+                        .child("✕")
+                        .on_click(move |_, _, cx| {
+                            model.update(cx, |m, cx| {
+                                m.cancel_reply(cx);
+                            });
+                        }),
+                ),
+        )
     }
 
     fn begin_edit(&mut self, id: String, body: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1276,11 +1343,27 @@ fn search_row(t: &Theme, h: &birdsong_core::SearchHit, selected: bool, model: En
         )
 }
 
-fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&Message>, group: bool) -> impl IntoElement {
+fn receipt_label(r: birdsong_core::Receipt) -> Option<String> {
+    match r {
+        birdsong_core::Receipt::None => None,
+        birdsong_core::Receipt::Delivered(_) => Some("Delivered".into()),
+        birdsong_core::Receipt::Read(at) => Some(format!("Read {}", format::time(at))),
+    }
+}
+
+struct BubbleLook {
+    group: bool,
+    swipe: f32,
+    receipt: Option<String>,
+    replying: bool,
+}
+
+fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&Message>, look: BubbleLook, model: Entity<Model>) -> impl IntoElement {
+    let BubbleLook { group, swipe, receipt, replying } = look;
     let out = msg.outbound;
     let new_day = prev.is_none_or(|p| !format::same_day(p.sent_at, msg.sent_at));
     let first_of_run = new_day || prev.is_none_or(|p| p.sender_handle != msg.sender_handle || msg.sent_at - p.sent_at > 300_000);
-    let last_of_run = next.is_none_or(|n| n.sender_handle != msg.sender_handle || n.sent_at - msg.sent_at > 300_000);
+    let last_of_run = receipt.is_some() || next.is_none_or(|n| n.sender_handle != msg.sender_handle || n.sent_at - msg.sent_at > 300_000);
     let body = text::plain(&msg.body);
     let (quote, rest) = text::split_reply(&body);
     let (quote, rest) = (quote.map(str::to_string), rest.to_string());
@@ -1296,12 +1379,14 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
         }
     });
     let inset = if face.is_some() { 34. } else { 0. };
+    let copy = rest.clone();
     let bubble = (show_body || quote.is_some()).then(|| {
         div()
             .px(px(12.))
             .py(px(7.))
             .rounded(px(16.))
             .bg(if out { t.bubble_out } else { t.bubble_in })
+            .when(replying, |d| d.border_2().border_color(t.primary))
             .text_color(if out { t.bubble_out_text } else { t.text })
             .text_size(px(13.5))
             .line_height(px(19.))
@@ -1349,19 +1434,91 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                     .child(msg.sender_name.clone()),
             )
         })
-        .child(
-            div().w_full().flex().items_end().gap(px(8.)).when(out, |d| d.justify_end()).children(face).child(
-                div()
-                    .max_w(relative(0.72))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .when(out, |d| d.items_end())
-                    .children(media)
-                    .children(bubble)
-                    .children(embed),
-            ),
-        )
+        .child({
+            let id = msg.id.clone();
+            let (m1, m2, m3, m4, m5) = (model.clone(), model.clone(), model.clone(), model.clone(), model.clone());
+            let (id1, id2, id3, id4) = (id.clone(), id.clone(), id.clone(), id.clone());
+            let shift = swipe.abs().min(SWIPE_MAX);
+            let armed = swipe.abs() >= crate::model::SWIPE_TRIGGER;
+            div()
+                .id(SharedString::from(format!("msg-{id}")))
+                .w_full()
+                .relative()
+                .flex()
+                .items_end()
+                .gap(px(8.))
+                .when(out, |d| d.justify_end())
+                .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                    let x = crate::zoom::unscale(e.position.x.to_f64() as f32);
+                    m1.update(cx, |m, cx| {
+                        m.swipe = None;
+                        m.swipe_to(&id1, x, cx);
+                    });
+                })
+                .on_mouse_move(move |e: &MouseMoveEvent, _, cx| {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    let x = crate::zoom::unscale(e.position.x.to_f64() as f32);
+                    m2.update(cx, |m, cx| {
+                        if m.swipe.as_ref().is_some_and(|s| s.id == id2) {
+                            m.swipe_to(&id2, x, cx);
+                        }
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| m3.update(cx, |m, cx| m.end_swipe(cx)))
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| m4.update(cx, |m, cx| m.end_swipe(cx)))
+                .on_scroll(move |e: &ScrollEvent, _, cx| {
+                    let ScrollDelta::Pixels(d) = e.delta else { return };
+                    let (dx, dy) = (d.x.to_f64() as f32, d.y.to_f64() as f32);
+                    match e.touch_phase {
+                        TouchPhase::Ended => m5.update(cx, |m, cx| m.end_swipe(cx)),
+                        phase if dx.abs() > dy.abs() * 1.5 => {
+                            m5.update(cx, |m, cx| m.swipe_by(&id3, crate::zoom::unscale(dx), phase == TouchPhase::Started, cx))
+                        }
+                        _ => {}
+                    }
+                })
+                .context_menu(move |menu, _, _| {
+                    let (model, id, copy) = (model.clone(), id4.clone(), copy.clone());
+                    menu.item(PopupMenuItem::new("Reply").on_click(move |_, _, cx| {
+                        model.update(cx, |m, cx| m.start_reply(&id, cx));
+                    }))
+                    .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    }))
+                })
+                .when(shift > 4., |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .when(swipe > 0., |d| d.left(px(inset)))
+                            .when(swipe < 0., |d| d.right_0())
+                            .flex()
+                            .items_center()
+                            .text_size(px(16.))
+                            .text_color(if armed { t.primary } else { t.text4 })
+                            .opacity((shift / crate::model::SWIPE_TRIGGER).min(1.))
+                            .child("↩"),
+                    )
+                })
+                .children(face)
+                .child(
+                    div()
+                        .relative()
+                        .left(px(swipe))
+                        .max_w(relative(0.72))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .when(out, |d| d.items_end())
+                        .children(media)
+                        .children(bubble)
+                        .children(embed),
+                )
+        })
         .when(!reactions.is_empty(), |d| {
             d.child(div().w_full().flex().when(out, |d| d.justify_end()).px(px(8.)).pl(px(8. + inset)).pt(px(2.)).child(reactions))
         })
@@ -1376,7 +1533,10 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                     .pt(px(3.))
                     .text_size(px(10.5))
                     .text_color(t.text4)
-                    .child(format::time(msg.sent_at)),
+                    .child(match &receipt {
+                        Some(r) => format!("{} · {r}", format::time(msg.sent_at)),
+                        None => format::time(msg.sent_at),
+                    }),
             )
         })
 }
