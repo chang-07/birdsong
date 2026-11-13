@@ -452,7 +452,7 @@ async fn reply_probe(dir: &std::path::Path, window: AnyWindowHandle, model: &Ent
     model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
     wait(600).await;
     let target = model.read_with(cx, |m, _| {
-        m.items.iter().find(|i| i.conversation.title.contains("Engineering")).or(m.items.first()).map(|i| i.conversation.id.clone())
+        m.items.first().map(|i| i.conversation.id.clone())
     });
     let Some(target) = target else { return };
     model.update(cx, |m, cx| m.select(&target, cx));
@@ -480,6 +480,18 @@ async fn reply_probe(dir: &std::path::Path, window: AnyWindowHandle, model: &Ent
         });
     };
     let at = |dx: f32| point(gpui_kit::px(x + dx), gpui_kit::px(y));
+    if let Some(image) = crate::fixtures::write_landscape(dir) {
+        let drop_at = point(gpui_kit::px(w * 0.6), gpui_kit::px(h * 0.4));
+        let paths = ExternalPaths(vec![image].into());
+        send(PlatformInput::FileDrop(FileDropEvent::Entered { position: drop_at, paths }), cx);
+        send(PlatformInput::FileDrop(FileDropEvent::Pending { position: drop_at }), cx);
+        send(PlatformInput::FileDrop(FileDropEvent::Submit { position: drop_at }), cx);
+        wait(500).await;
+        let n = model.read_with(cx, |m, _| m.attachments.len());
+        eprintln!("REPLY attachments after drop: {n}");
+        capture(dir, "reply-5-attachment", window, cx);
+        model.update(cx, |m, cx| m.detach(0, cx));
+    }
     send(PlatformInput::MouseMove(MouseMoveEvent { position: at(0.), ..Default::default() }), cx);
     send(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at(0.), click_count: 1, ..Default::default() }), cx);
     for dx in [10., 25., 40.] {
@@ -504,4 +516,11 @@ async fn reply_probe(dir: &std::path::Path, window: AnyWindowHandle, model: &Ent
     capture(dir, "reply-3-menu", window, cx);
     let ctx = window.update(cx, |_, w, _| w.context_stack().iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(" > ")).unwrap_or_default();
     eprintln!("REPLY menu focus: {ctx}");
+    let item = point(gpui_kit::px(x + 30.), gpui_kit::px(y + 16.));
+    send(PlatformInput::MouseMove(MouseMoveEvent { position: item, ..Default::default() }), cx);
+    wait(500).await;
+    capture(dir, "reply-4-react", window, cx);
+    probe_key(window, "escape", cx);
+    probe_key(window, "escape", cx);
+    wait(200).await;
 }

@@ -173,6 +173,40 @@ impl Engine {
         self.send_reply(conversation_id, body, None).await
     }
 
+    pub async fn react(&self, message_id: &str, emoji: &str) -> anyhow::Result<()> {
+        let m = self.store.message(message_id)?.ok_or_else(|| anyhow::anyhow!("that message no longer exists"))?;
+        let (conv, _) = self
+            .store
+            .conversation(&m.conversation_id)?
+            .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
+        let c = self
+            .connector(&conv.account_id)
+            .ok_or_else(|| anyhow::anyhow!("no connector is running for this account"))?;
+        c.react(&conv, &m, emoji).await?;
+        if !m.reactions.iter().any(|r| r == emoji) {
+            let mut next = m.reactions.clone();
+            next.push(emoji.to_string());
+            let _ = self.store.set_reactions(&m.account_id, &m.external_id, &next);
+        }
+        self.touch();
+        Ok(())
+    }
+
+    pub async fn send_files(&self, conversation_id: &str, paths: &[std::path::PathBuf], caption: Option<&str>) -> anyhow::Result<()> {
+        let (conv, _) = self
+            .store
+            .conversation(conversation_id)?
+            .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
+        let c = self
+            .connector(&conv.account_id)
+            .ok_or_else(|| anyhow::anyhow!("no connector is running for this account"))?;
+        for (i, p) in paths.iter().enumerate() {
+            c.send_file(&conv, p, if i + 1 == paths.len() { caption } else { None }).await?;
+        }
+        self.touch();
+        Ok(())
+    }
+
     pub fn threads_replies(&self, account_id: &str) -> bool {
         self.connector(account_id).is_some_and(|c| c.threads_replies())
     }

@@ -217,6 +217,11 @@ impl Workspace {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let body = self.composer.read(cx).value().trim().to_string();
+        if !self.model.read(cx).attachments.is_empty() {
+            self.composer.update(cx, |s, cx| s.set_value("", window, cx));
+            self.model.update(cx, |m, cx| m.send_attachments(body, cx));
+            return;
+        }
         if body.is_empty() {
             return;
         }
@@ -957,6 +962,11 @@ impl Workspace {
             .relative()
             .flex()
             .flex_col()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                let paths = paths.paths().to_vec();
+                this.model.update(cx, |m, cx| m.attach(paths, cx));
+            }))
+            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(gpui_kit::hsla(0., 0., 0.5, 0.06)))
             .when(!email, |d| d.child(crate::pixels::backdrop(crate::pixels::Pattern::Chat, t.page, t.text, if t.dark { 0.11 } else { 0.07 })))
             .child(crate::assistant::summary_card(&self.model, t, cx))
             .child(thread)
@@ -968,8 +978,14 @@ impl Workspace {
                     .px(px(18.))
                     .pb(px(16.))
                     .pt(px(6.))
+                    .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Paste, _, cx| {
+                        if this.paste_files(cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
                     .children(self.reply_banner(t, cx))
+                    .children(self.attachment_tray(t, cx))
                     .child(
                         div()
                             .rounded(px(12.))
@@ -978,10 +994,120 @@ impl Workspace {
                             .bg(t.page)
                             .px(px(4.))
                             .py(px(2.))
-                            .child(Textarea::new(&self.composer).appearance(false)),
+                            .flex()
+                            .items_end()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .id("attach")
+                                    .flex_none()
+                                    .mb(px(5.))
+                                    .size(px(26.))
+                                    .rounded(px(13.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(17.))
+                                    .text_color(t.text3)
+                                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                                    .cursor_pointer()
+                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Attach a photo or file").build(w, cx))
+                                    .child("+")
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                            )
+                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false))),
                     ),
             )
             .into_any_element()
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+        let model = self.model.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                model.update(cx, |m, cx| m.attach(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn paste_files(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else { return false };
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()),
+                ClipboardEntry::Image(img) => {
+                    let ext = img.format.mime_type().rsplit('/').next().unwrap_or("png").replace("svg+xml", "svg");
+                    let dir = std::env::temp_dir().join("birdsong-paste");
+                    let path = dir.join(format!("Pasted image {}.{ext}", chrono::Local::now().format("%Y-%m-%d at %H.%M.%S")));
+                    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, &img.bytes).is_ok() {
+                        paths.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if paths.is_empty() {
+            return false;
+        }
+        self.model.update(cx, |m, cx| m.attach(paths, cx));
+        true
+    }
+
+    fn attachment_tray(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let files = self.model.read(cx).attachments.clone();
+        if files.is_empty() {
+            return None;
+        }
+        let model = self.model.clone();
+        Some(div().mb(px(6.)).flex().flex_wrap().gap(px(8.)).children(files.into_iter().enumerate().map(move |(i, path)| {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let image = matches!(
+                path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+                Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tiff" | "bmp")
+            );
+            let model = model.clone();
+            div()
+                .relative()
+                .child(if image {
+                    img(path.clone()).size(px(64.)).rounded(px(10.)).object_fit(ObjectFit::Cover).into_any_element()
+                } else {
+                    div()
+                        .h(px(64.))
+                        .max_w(px(200.))
+                        .px(px(12.))
+                        .rounded(px(10.))
+                        .bg(t.raised)
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .text_color(t.text2)
+                        .child(div().truncate().child(name))
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("detach-{i}")))
+                        .absolute()
+                        .top(px(-6.))
+                        .right(px(-6.))
+                        .size(px(20.))
+                        .rounded(px(10.))
+                        .bg(t.raised)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.))
+                        .text_color(t.text2)
+                        .cursor_pointer()
+                        .child("✕")
+                        .on_click(move |_, _, cx| model.update(cx, |m, cx| m.detach(i, cx))),
+                )
+        })))
     }
 
     fn reply_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1351,6 +1477,9 @@ fn receipt_label(r: birdsong_core::Receipt) -> Option<String> {
     }
 }
 
+const REACTIONS: [(&str, &str); 7] =
+    [("❤️", "Love"), ("👍", "Like"), ("😂", "Haha"), ("😮", "Wow"), ("😢", "Sad"), ("🙏", "Thanks"), ("🔥", "Fire")];
+
 struct BubbleLook {
     group: bool,
     swipe: f32,
@@ -1479,9 +1608,18 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                         _ => {}
                     }
                 })
-                .context_menu(move |menu, _, _| {
+                .context_menu(move |menu, window, cx| {
                     let (model, id, copy) = (model.clone(), id4.clone(), copy.clone());
-                    menu.item(PopupMenuItem::new("Reply").on_click(move |_, _, cx| {
+                    let (rmodel, rid) = (model.clone(), id.clone());
+                    menu.submenu("React", window, cx, move |sub, _, _| {
+                        REACTIONS.iter().fold(sub, |sub, (emoji, label)| {
+                            let (model, id) = (rmodel.clone(), rid.clone());
+                            sub.item(PopupMenuItem::new(format!("{emoji}  {label}")).on_click(move |_, _, cx| {
+                                model.update(cx, |m, cx| m.react(&id, emoji, cx));
+                            }))
+                        })
+                    })
+                    .item(PopupMenuItem::new("Reply").on_click(move |_, _, cx| {
                         model.update(cx, |m, cx| m.start_reply(&id, cx));
                     }))
                     .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {

@@ -783,6 +783,9 @@ fn beeper_handler(network: &'static str) -> Handler {
         if r.path.ends_with("/read") {
             return ok(json!({}));
         }
+        if r.path == "/v1/assets/upload/base64" {
+            return ok(json!({"uploadID": "up1", "fileName": "pic.png"}));
+        }
         if r.path == "/v1/accounts" {
             return ok(json!([{"accountID": "a1", "network": "whatsapp"}, {"network": "x"}]));
         }
@@ -830,6 +833,22 @@ async fn beeper_backfill_maps_chats_messages_and_reactions() {
     let log = m.log.lock().clone();
     let sent = log.iter().rev().find(|r| r.method == "POST" && r.path.ends_with("/messages")).unwrap();
     assert_eq!(sent.json(), json!({"text": "on it", "replyToMessageID": "b1"}));
+
+    c.react(&conv, by_id["b1"], "❤️").await.unwrap();
+    let log = m.log.lock().clone();
+    let reacted = log.iter().rev().find(|r| r.path.contains("/reactions")).unwrap();
+    assert_eq!((reacted.method.as_str(), reacted.path.as_str()), ("POST", "/v1/chats/!c1:beeper.local/messages/b1/reactions"));
+    assert_eq!(reacted.json(), json!({"reactionKey": "❤️"}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let pic = dir.path().join("pic.png");
+    std::fs::write(&pic, b"png-bytes").unwrap();
+    c.send_file(&conv, &pic, Some("look")).await.unwrap();
+    let log = m.log.lock().clone();
+    let upload = log.iter().find(|r| r.path == "/v1/assets/upload/base64").unwrap();
+    assert_eq!(upload.json(), json!({"content": "cG5nLWJ5dGVz", "fileName": "pic.png"}));
+    let sent = log.iter().rev().find(|r| r.method == "POST" && r.path.ends_with("/messages")).unwrap();
+    assert_eq!(sent.json(), json!({"attachment": {"uploadID": "up1"}, "text": "look"}));
 }
 
 #[tokio::test]

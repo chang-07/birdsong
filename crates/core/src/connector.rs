@@ -131,6 +131,14 @@ pub trait Connector: Send + Sync {
         false
     }
 
+    async fn react(&self, _conversation: &Conversation, _to: &Message, _emoji: &str) -> anyhow::Result<()> {
+        anyhow::bail!("reactions aren't supported for this account")
+    }
+
+    async fn send_file(&self, _conversation: &Conversation, _path: &std::path::Path, _caption: Option<&str>) -> anyhow::Result<()> {
+        anyhow::bail!("sending files isn't supported for this account")
+    }
+
     async fn mark_read(&self, _conversation: &Conversation) -> anyhow::Result<()> {
         Ok(())
     }

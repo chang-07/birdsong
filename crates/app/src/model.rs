@@ -70,6 +70,7 @@ pub struct Model {
     pub outbox_open: bool,
     pub error: Option<String>,
     pub reply_to: Option<Message>,
+    pub attachments: Vec<std::path::PathBuf>,
     pub swipe: Option<Swipe>,
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
@@ -125,6 +126,7 @@ impl Model {
             error: None,
             assistant,
             reply_to: None,
+            attachments: Vec::new(),
             swipe: None,
             reload_gen: 0,
             selection_gen: 0,
@@ -194,6 +196,7 @@ impl Model {
         }
         self.selected = Some(id.to_string());
         self.reply_to = None;
+        self.attachments.clear();
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
         self.load_selection(cx);
         cx.emit(ModelEvent::SelectionChanged);
@@ -390,6 +393,71 @@ impl Model {
             self.start_reply(&s.id, cx);
         }
         cx.notify();
+    }
+
+    pub fn attach(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.selected_conversation().is_none() {
+            return;
+        }
+        for p in paths {
+            if p.is_file() && !self.attachments.contains(&p) {
+                self.attachments.push(p);
+            }
+        }
+        cx.emit(ModelEvent::ReplyStarted);
+        cx.notify();
+    }
+
+    pub fn detach(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.attachments.len() {
+            self.attachments.remove(index);
+            cx.notify();
+        }
+    }
+
+    pub fn react(&mut self, message_id: &str, emoji: &str, cx: &mut Context<Self>) {
+        let (id, emoji) = (message_id.to_string(), emoji.to_string());
+        let engine = self.engine.clone();
+        let rt = engine.runtime().clone();
+        let task = cx.background_executor().spawn(async move { rt.spawn(async move { engine.react(&id, &emoji).await }).await });
+        self.report(task, "Couldn't react", cx);
+    }
+
+    pub fn send_attachments(&mut self, caption: String, cx: &mut Context<Self>) {
+        let Some(c) = self.selected_conversation() else { return };
+        let id = c.id.clone();
+        let files = std::mem::take(&mut self.attachments);
+        self.reply_to = None;
+        let engine = self.engine.clone();
+        let rt = engine.runtime().clone();
+        let caption = Some(caption).filter(|c| !c.is_empty());
+        let task = cx
+            .background_executor()
+            .spawn(async move { rt.spawn(async move { engine.send_files(&id, &files, caption.as_deref()).await }).await });
+        self.report(task, "Couldn't send", cx);
+        cx.notify();
+    }
+
+    fn report(
+        &mut self,
+        task: gpui_kit::Task<Result<anyhow::Result<()>, tokio::task::JoinError>>,
+        what: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let err = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = this.update(cx, |m, cx| {
+                if let Some(e) = err {
+                    m.error = Some(format!("{what}: {e}"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn send(&mut self, body: String, cx: &mut Context<Self>) {

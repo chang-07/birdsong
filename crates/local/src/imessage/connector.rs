@@ -298,6 +298,18 @@ impl Connector for IMessageConnector {
         Ok(())
     }
 
+    async fn send_file(&self, conversation: &Conversation, path: &Path, caption: Option<&str>) -> anyhow::Result<()> {
+        if !self.allow_send {
+            anyhow::bail!("sending is disabled for this connector");
+        }
+        super::send::send_imessage_file(path, &conversation.external_id).await?;
+        if let Some(c) = caption.filter(|c| !c.is_empty()) {
+            super::send_imessage(c, &conversation.external_id).await?;
+        }
+        self.kick.notify_one();
+        Ok(())
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

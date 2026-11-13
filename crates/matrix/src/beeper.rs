@@ -335,6 +335,32 @@ impl BeeperClient {
         self.send_unchecked(chat_id, text, reply_to).await
     }
 
+    pub async fn react(&self, chat_id: &str, message_id: &str, emoji: &str) -> anyhow::Result<()> {
+        let path = format!("/v1/chats/{}/messages/{}/reactions", encode_id(chat_id), encode_id(message_id));
+        self.request(Method::POST, &path, &[], Some(&json!({ "reactionKey": emoji }))).await?;
+        Ok(())
+    }
+
+    pub async fn send_file(&self, chat_id: &str, path: &std::path::Path, caption: Option<&str>) -> anyhow::Result<()> {
+        use base64::Engine as _;
+        let bytes = tokio::fs::read(path).await?;
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+        let content = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let up = self
+            .request(Method::POST, "/v1/assets/upload/base64", &[], Some(&json!({ "content": content, "fileName": name })))
+            .await?;
+        if let Some(e) = up.get("error").and_then(Value::as_str) {
+            anyhow::bail!("Beeper couldn't take the file: {e}");
+        }
+        let upload = s(&up, "uploadID").ok_or_else(|| anyhow::anyhow!("Beeper didn't return an upload ID"))?;
+        let mut body = json!({ "attachment": { "uploadID": upload } });
+        if let (Some(t), Some(o)) = (caption.filter(|t| !t.is_empty()), body.as_object_mut()) {
+            o.insert("text".into(), json!(t));
+        }
+        self.request(Method::POST, &format!("/v1/chats/{}/messages", encode_id(chat_id)), &[], Some(&body)).await?;
+        Ok(())
+    }
+
     pub async fn mark_read(&self, chat_id: &str) -> anyhow::Result<()> {
         self.request(Method::POST, &format!("/v1/chats/{}/read", encode_id(chat_id)), &[], None).await?;
         Ok(())
@@ -602,6 +628,19 @@ impl birdsong_core::Connector for BeeperConnector {
 
     fn threads_replies(&self) -> bool {
         true
+    }
+
+    async fn react(&self, conversation: &Conversation, to: &Message, emoji: &str) -> anyhow::Result<()> {
+        self.inner.client.react(&conversation.external_id, &to.external_id, emoji).await
+    }
+
+    async fn send_file(&self, conversation: &Conversation, path: &std::path::Path, caption: Option<&str>) -> anyhow::Result<()> {
+        self.inner.client.send_file(&conversation.external_id, path, caption).await?;
+        let inner = self.inner.clone();
+        let chat = conversation.external_id.clone();
+        let body = caption.filter(|c| !c.is_empty()).unwrap_or("\u{0}").to_string();
+        tokio::spawn(async move { inner.refresh(&chat, &body).await });
+        Ok(())
     }
 
     async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
