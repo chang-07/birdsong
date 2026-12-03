@@ -186,6 +186,10 @@ impl Connector for DemoConnector {
         &self.account
     }
 
+    fn finite(&self) -> bool {
+        !(self.live_interval.is_finite() && self.live_interval > 0.0)
+    }
+
     async fn run(&self, ctx: Context) -> anyhow::Result<()> {
         *self.context.lock() = Some(ctx.clone());
         ctx.status(ConnectorState::Connecting, None);

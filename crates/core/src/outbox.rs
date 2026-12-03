@@ -109,7 +109,7 @@ impl Store {
     }
 
     pub fn outbox(&self, status: Option<OutboxStatus>) -> Result<Vec<OutboxItem>> {
-        self.write(|c| {
+        self.read(|c| {
             let items = match status {
                 Some(s) => c
                     .prepare_cached("SELECT * FROM outbox WHERE status = ?1 ORDER BY created_at DESC")?
@@ -125,11 +125,11 @@ impl Store {
     }
 
     pub fn outbox_item(&self, id: &str) -> Result<Option<OutboxItem>> {
-        self.write(|c| Ok(c.prepare_cached("SELECT * FROM outbox WHERE id = ?1")?.query_row([id], outbox_row).optional()?))
+        self.read(|c| Ok(c.prepare_cached("SELECT * FROM outbox WHERE id = ?1")?.query_row([id], outbox_row).optional()?))
     }
 
     pub fn pending_outbox_count(&self) -> Result<i64> {
-        self.write(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE status = 'pending'", [], |r| r.get(0))?))
+        self.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM outbox WHERE status = 'pending'", [], |r| r.get(0))?))
     }
 
     pub fn set_outbox_status(&self, id: &str, status: OutboxStatus, error: Option<&str>) -> Result<()> {

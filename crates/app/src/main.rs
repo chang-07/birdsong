@@ -32,7 +32,7 @@ mod zoom;
 
 use std::sync::Arc;
 
-use birdsong_core::{AccountConfig, ConfigKind, Configuration, Connector, Engine, Store, paths};
+use birdsong_core::{AccountConfig, ConfigKind, Connector, Engine, Store, paths, storage};
 use gpui_kit::*;
 
 use crate::model::Model;
@@ -48,11 +48,44 @@ fn factory(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
     }
 }
 
-fn boot() -> anyhow::Result<(Arc<Engine>, tokio::sync::mpsc::UnboundedReceiver<birdsong_core::EngineEvent>, tokio::runtime::Runtime)> {
+struct Booted {
+    engine: Arc<Engine>,
+    events: tokio::sync::mpsc::UnboundedReceiver<birdsong_core::EngineEvent>,
+    rt: tokio::runtime::Runtime,
+    /// Set when config.json could not be read: the app runs without accounts and
+    /// refuses to save until the file is fixed.
+    config_problem: Option<String>,
+}
+
+/// A native alert, so a launch from Finder doesn't just vanish. `osascript` gets the
+/// text as arguments, never spliced into the script.
+fn alert(title: &str, message: &str) {
+    if cfg!(not(target_os = "macos")) || std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some() {
+        return;
+    }
+    let _ = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display alert (item 1 of argv) message (item 2 of argv) as critical",
+            "-e",
+            "end run",
+            title,
+            message,
+        ])
+        .output();
+}
+
+fn boot() -> anyhow::Result<Booted> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("birdsong-sync").build()?;
-    std::fs::create_dir_all(paths::support_dir())?;
+    let support = paths::support_dir();
+    storage::ensure_private_dir(&support)?;
     let store = Arc::new(Store::open(paths::database())?);
-    let config = Configuration::load(&paths::config())?;
+    if let Err(e) = storage::harden(&support) {
+        tracing::warn!("could not tighten permissions in {}: {e}", support.display());
+    }
+    let (config, config_problem) = accounts::read_config(&paths::config());
     if let Ok(n) = store.fail_interrupted_sends()
         && n > 0
     {
@@ -68,7 +101,26 @@ fn boot() -> anyhow::Result<(Arc<Engine>, tokio::sync::mpsc::UnboundedReceiver<b
         tracing::warn!("Birdsong agent chat unavailable: {e:#}");
     }
     engine.start_all();
-    Ok((engine, events, rt))
+    rt.spawn(async move {
+        loop {
+            let dir = paths::support_dir();
+            if let Err(e) = tokio::task::spawn_blocking(move || storage::maintain(&dir)).await {
+                tracing::warn!("cache cleanup failed: {e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
+    Ok(Booted { engine, events, rt, config_problem })
+}
+
+/// Another Birdsong holds the lock: bring it forward and leave. `BIRDSONG_ACTIVATING`
+/// stops the bundle we ask `open` to raise from doing the same to us.
+fn defer_to_running_instance() -> ! {
+    eprintln!("Birdsong is already running; switching to it.");
+    if cfg!(target_os = "macos") && std::env::var_os("BIRDSONG_ACTIVATING").is_none() {
+        let _ = std::process::Command::new("open").args(["--env", "BIRDSONG_ACTIVATING=1", "-b", "com.omnibox.app"]).output();
+    }
+    std::process::exit(0);
 }
 
 fn raise_file_limit() {
@@ -81,16 +133,36 @@ fn raise_file_limit() {
     }
 }
 
+/// Files Birdsong creates (caches, logs, stores) are owner-only from the start.
+fn private_umask() {
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
 fn main() {
     raise_file_limit();
+    private_umask();
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
-    let (engine, events, rt) = match boot() {
+    let _instance = match storage::acquire_instance_lock(&paths::support_dir()) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => defer_to_running_instance(),
+        Err(e) => {
+            tracing::warn!("could not take the single-instance lock: {e}");
+            None
+        }
+    };
+    let Booted { engine, events, rt, config_problem } = match boot() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Birdsong couldn't start: {e:#}");
+            alert("Birdsong couldn't start", &format!("{e:#}"));
             std::process::exit(1);
         }
     };
+    if let Some(problem) = &config_problem {
+        alert("Birdsong couldn't read your accounts", problem);
+    }
     let app_engine = engine.clone();
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     app.on_reopen(|cx| {
@@ -123,6 +195,7 @@ fn main() {
                 MenuItem::action("Auto-Draft Replies On/Off", agent::ToggleAutoDraft),
                 MenuItem::action("Open at Login On/Off", agent::ToggleOpenAtLogin),
                 MenuItem::action("Birdsong Check-ins On/Off", companion::ToggleCheckIns),
+                MenuItem::action("Link Previews On/Off", embeds::ToggleLinkPreviews),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Quit Birdsong", Quit),
@@ -138,6 +211,10 @@ fn main() {
             disabled: false,
         }]);
         let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
+        if let Some(problem) = &config_problem {
+            model.update(cx, |m, _| m.error = Some(problem.clone()));
+        }
+        embeds::install(&model, cx);
         media::install(app_engine.runtime().clone(), cx);
         keymap::install(model.clone(), cx);
         zoom::install(cx);
