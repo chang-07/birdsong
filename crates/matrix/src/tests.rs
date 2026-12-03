@@ -697,7 +697,7 @@ async fn setup_login_discovery_and_probe() {
     assert_eq!(setup::login(&m.base, "@me:example.org", "wrong").await.unwrap_err(), "Invalid password");
     assert!(setup::login("not a url", "@me:x", "p").await.is_err());
     let body = setup::login_body("@u:x", "p", None);
-    assert_eq!(body["initial_device_display_name"], "Omnibox");
+    assert_eq!(body["initial_device_display_name"], "Birdsong");
     assert_eq!(body["type"], "m.login.password");
     assert!(body.get("device_id").is_none());
     assert_eq!(setup::login_body("@u:x", "p", Some("D")).get("device_id"), Some(&json!("D")));

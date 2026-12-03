@@ -17,7 +17,7 @@ pub fn login_body(user_id: &str, password: &str, device_id: Option<&str>) -> Val
         "type": "m.login.password",
         "identifier": { "type": "m.id.user", "user": user_id },
         "password": password,
-        "initial_device_display_name": "Omnibox",
+        "initial_device_display_name": "Birdsong",
     });
     if let (Some(d), Some(o)) = (device_id, body.as_object_mut()) {
         o.insert("device_id".into(), json!(d));

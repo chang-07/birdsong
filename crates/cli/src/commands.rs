@@ -555,7 +555,7 @@ impl Commands {
         let links = calendar::links(&paths::support_dir());
         let access = calendar::access();
         if access != Access::Granted && links.is_empty() {
-            return fail("no calendar is connected; open Omnibox › Calendar and link Google, Outlook or the Calendar app");
+            return fail("no calendar is connected; open Birdsong › Calendar and link Google, Outlook or the Calendar app");
         }
         let now_ms = format::now_ms();
         let start_day = format::local(now_ms).map(|d| d.date_naive());
