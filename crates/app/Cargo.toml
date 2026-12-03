@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "birdsong"
+name = "birdsong-app"
 path = "src/main.rs"
 
 [dependencies]
@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 dirs.workspace = true
+plist = "1"
 url = "2"
 regex.workspace = true
 sha1.workspace = true

@@ -14,12 +14,14 @@ mod keymap;
 mod keys;
 mod media;
 mod mention;
+mod migrate;
 mod model;
 mod moonrise;
 mod notify;
 mod onboarding;
 mod palette;
 mod pixels;
+mod prefs;
 mod quill;
 mod setup;
 mod shortcuts;
@@ -34,6 +36,9 @@ use std::sync::Arc;
 
 use birdsong_core::{AccountConfig, ConfigKind, Connector, Engine, Store, paths, storage};
 use gpui_kit::*;
+
+/// Must match CFBundleIdentifier in Resources/Info.plist (a test checks).
+pub const BUNDLE_ID: &str = "work.chang.birdsong";
 
 use crate::model::Model;
 use crate::theme::Theme;
@@ -118,7 +123,7 @@ fn boot() -> anyhow::Result<Booted> {
 fn defer_to_running_instance() -> ! {
     eprintln!("Birdsong is already running; switching to it.");
     if cfg!(target_os = "macos") && std::env::var_os("BIRDSONG_ACTIVATING").is_none() {
-        let _ = std::process::Command::new("open").args(["--env", "BIRDSONG_ACTIVATING=1", "-b", "com.omnibox.app"]).output();
+        let _ = std::process::Command::new("open").args(["--env", "BIRDSONG_ACTIVATING=1", "-b", BUNDLE_ID]).output();
     }
     std::process::exit(0);
 }
@@ -144,6 +149,7 @@ fn main() {
     raise_file_limit();
     private_umask();
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    migrate::before_lock();
     let _instance = match storage::acquire_instance_lock(&paths::support_dir()) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => defer_to_running_instance(),
@@ -152,6 +158,7 @@ fn main() {
             None
         }
     };
+    migrate::after_lock(_instance.is_some());
     let Booted { engine, events, rt, config_problem } = match boot() {
         Ok(v) => v,
         Err(e) => {
@@ -270,4 +277,22 @@ pub fn apply_theme(theme: Theme, window: &mut Window, cx: &mut App) {
     use gpui_kit::component::theme::{Theme as Kit, ThemeMode};
     Kit::change(if theme.dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
     cx.set_global(theme);
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+    const INFO_PLIST: &str = include_str!("../../../Resources/Info.plist");
+
+    fn plist_string(key: &str) -> String {
+        let after = INFO_PLIST.split(&format!("<key>{key}</key>")).nth(1).unwrap();
+        after.split("<string>").nth(1).unwrap().split("</string>").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn info_plist_matches_the_code() {
+        assert_eq!(plist_string("CFBundleIdentifier"), super::BUNDLE_ID);
+        assert_eq!(plist_string("CFBundleExecutable"), "Birdsong");
+    }
 }

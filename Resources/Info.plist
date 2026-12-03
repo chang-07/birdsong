@@ -5,11 +5,11 @@
 	<key>CFBundleDisplayName</key>
 	<string>Birdsong</string>
 	<key>CFBundleExecutable</key>
-	<string>Omnibox</string>
+	<string>Birdsong</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.omnibox.app</string>
+	<string>work.chang.birdsong</string>
 	<key>CFBundleName</key>
 	<string>Birdsong</string>
 	<key>CFBundlePackageType</key>
