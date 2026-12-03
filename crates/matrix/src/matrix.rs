@@ -13,13 +13,28 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::crypto::{self, Crypto, ImportResult, SyncSlice};
-use crate::naming::{self, ENCRYPTED_PLACEHOLDER, INITIAL_SYNC_FILTER, localpart, str_field};
+use crate::naming::{self, ENCRYPTED_PLACEHOLDER, INCREMENTAL_SYNC_FILTER, INITIAL_SYNC_FILTER, localpart, str_field};
 use crate::transport::{Http, MatrixError, escape, is_not_found, matrix_error};
 use crate::{avatars, cryptolog, media, ssss};
+
+/// Most /messages pages fetched to close one room's gap per sync.
+const MAX_GAP_PAGES: usize = 10;
+const GAP_FILTER: &str = r#"{"lazy_load_members":true}"#;
+
+fn clear_olm_sessions(db: &Path) -> anyhow::Result<usize> {
+    let c = rusqlite::Connection::open(db)?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    let has_table: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session')", [], |r| r.get(0))?;
+    if !has_table {
+        anyhow::bail!("crypto store has no session table (schema changed)");
+    }
+    Ok(c.execute("DELETE FROM session", [])?)
+}
 
 pub mod keys {
     pub const SINCE: &str = "since";
     pub const OLM_RESET: &str = "olmreset1";
+    pub const OLM_RESET_MARKER: &str = "olmreset1.done";
     pub const SELF_SIGNED: &str = "selfsigned1";
     pub const BACKUP_BODY_FIX: &str = "backupbodyfix1";
     pub const BACKUP_VERSION: &str = "backup_version";
@@ -164,11 +179,22 @@ fn absorb(event: &Value, room: &mut RoomState, room_id: &str, effects: &mut Vec<
 struct Sink<'a> {
     ctx: &'a Context,
     batch: Vec<IncomingMessage>,
+    /// First save failure. While set, the caller must not advance its sync cursor.
+    error: Option<anyhow::Error>,
 }
 
 impl<'a> Sink<'a> {
     fn new(ctx: &'a Context) -> Self {
-        Self { ctx, batch: Vec::new() }
+        Self { ctx, batch: Vec::new(), error: None }
+    }
+
+    /// Flushes what is left and reports whether every batch was saved.
+    fn finish(&mut self) -> anyhow::Result<()> {
+        self.flush();
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn deliver(&mut self, m: IncomingMessage) {
@@ -180,7 +206,11 @@ impl<'a> Sink<'a> {
 
     fn flush(&mut self) {
         if !self.batch.is_empty() {
-            self.ctx.deliver_batch(&self.batch);
+            if let Err(e) = self.ctx.try_deliver_batch(&self.batch)
+                && self.error.is_none()
+            {
+                self.error = Some(e);
+            }
             self.batch.clear();
         }
     }
@@ -261,6 +291,11 @@ impl MatrixConnector {
                 resyncs: AtomicU64::new(0),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reset_olm_sessions_once(&self, ctx: &Context) {
+        self.inner.run_olm_reset(ctx).await;
     }
 
     pub fn homeserver(&self) -> &Url {
@@ -378,7 +413,12 @@ fn read_prefs_device(account_id: &str) -> Option<String> {
 }
 
 pub fn load_backup_credentials_file(dir: &Path) -> Option<BackupCredentials> {
-    let data = std::fs::read(dir.join(keys::BACKUP_CREDENTIALS_FILE)).ok()?;
+    let path = dir.join(keys::BACKUP_CREDENTIALS_FILE);
+    let data = std::fs::read(&path).ok()?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     let v: Value = serde_json::from_slice(&data).ok()?;
     Some(BackupCredentials { seed: str_field(&v, "seed")?.to_string(), version: str_field(&v, "version")?.to_string() })
 }
@@ -525,21 +565,7 @@ impl Inner {
             cryptolog::write("NO DEVICE ID — encryption cannot start");
             return Ok(());
         };
-        if ctx.cursor(keys::OLM_RESET).is_none() {
-            let db = self.crypto_dir.join(crypto::STORE_FILE);
-            if db.is_file() {
-                let cleared = tokio::task::spawn_blocking(move || -> rusqlite::Result<usize> {
-                    let c = rusqlite::Connection::open(db)?;
-                    c.busy_timeout(Duration::from_secs(5))?;
-                    c.execute("DELETE FROM session", [])
-                })
-                .await;
-                if let Ok(Ok(n)) = cleared {
-                    cryptolog::write(&format!("cleared {n} stale Olm sessions for re-establishment"));
-                }
-            }
-            ctx.set_cursor(keys::OLM_RESET, "1");
-        }
+        self.run_olm_reset(ctx).await;
         let crypto = Arc::new(Crypto::open(self.me(), &device, &self.crypto_dir, self.http.clone()).await?);
         *self.crypto.lock() = Some(crypto.clone());
         if let Some(creds) = self.load_backup_credentials() {
@@ -559,6 +585,31 @@ impl Inner {
             cryptolog::write("no backup credentials on hand — run recovery to enable uploads");
         }
         Ok(())
+    }
+
+    /// One-time clear of Olm sessions created by the old broken to-device path
+    /// (see commit 127a4a6). The SDK has no API to delete Olm sessions, so this
+    /// edits its table directly, but only once per crypto store: the marker lives
+    /// inside the crypto directory so removing and re-adding the account (which
+    /// drops sync_state) cannot wipe healthy sessions again. A store that
+    /// already ran it under the old `olmreset1` cursor just gets the marker.
+    async fn run_olm_reset(&self, ctx: &Context) {
+        let marker = self.crypto_dir.join(keys::OLM_RESET_MARKER);
+        if marker.exists() {
+            return;
+        }
+        let db = self.crypto_dir.join(crypto::STORE_FILE);
+        if ctx.cursor(keys::OLM_RESET).is_none() && db.is_file() {
+            let cleared = tokio::task::spawn_blocking(move || clear_olm_sessions(&db)).await;
+            match cleared {
+                Ok(Ok(n)) => cryptolog::write(&format!("cleared {n} stale Olm sessions for re-establishment")),
+                Ok(Err(e)) => cryptolog::write(&format!("skipped Olm session reset: {e}")),
+                Err(e) => cryptolog::write(&format!("skipped Olm session reset: {e}")),
+            }
+        }
+        if std::fs::create_dir_all(&self.crypto_dir).is_ok() && write_private(&marker, b"1").is_ok() {
+            ctx.set_cursor(keys::OLM_RESET, "1");
+        }
     }
 
     fn save_backup_credentials(&self, seed: &str, version: &str) {
@@ -583,7 +634,7 @@ impl Inner {
         let generation = self.resyncs.load(Ordering::SeqCst);
         let since = ctx.cursor(keys::SINCE).filter(|s| !s.is_empty());
         let query: Vec<(&str, &str)> = match &since {
-            Some(s) => vec![("timeout", "30000"), ("since", s.as_str())],
+            Some(s) => vec![("timeout", "30000"), ("since", s.as_str()), ("filter", INCREMENTAL_SYNC_FILTER)],
             None => vec![("timeout", "30000"), ("filter", INITIAL_SYNC_FILTER)],
         };
         let json = Value::Object(self.http.get("/_matrix/client/v3/sync", &query).await?);
@@ -596,7 +647,7 @@ impl Inner {
                 self.retry_pending_decryption().await;
             }
         }
-        self.process(ctx, &json).await;
+        self.process_inner(ctx, &json, since.is_some()).await?;
         if let Some(next) = str_field(&json, "next_batch")
             && self.resyncs.load(Ordering::SeqCst) == generation
         {
@@ -629,16 +680,29 @@ impl Inner {
     }
 
     async fn process(&self, ctx: &Context, json: &Value) {
-        let Some(rooms) = json.get("rooms") else { return };
+        let _ = self.process_inner(ctx, json, false).await;
+    }
+
+    /// Handles one sync response. With `backfill`, rooms whose timeline was cut
+    /// short (`limited`) are back-filled first. Errors mean something was not
+    /// saved and the caller must keep its `since` token.
+    async fn process_inner(&self, ctx: &Context, json: &Value, backfill: bool) -> anyhow::Result<()> {
+        let Some(rooms) = json.get("rooms") else { return Ok(()) };
         let mut sink = Sink::new(ctx);
+        let mut failure = None;
         if let Some(join) = rooms.get("join").and_then(Value::as_object) {
             for (room_id, room) in join {
-                if room.is_object() {
-                    self.process_joined(&mut sink, room_id, room).await;
+                if room.is_object()
+                    && let Err(e) = self.process_joined(&mut sink, room_id, room, backfill).await
+                {
+                    failure.get_or_insert(e);
                 }
             }
         }
-        sink.flush();
+        sink.finish()?;
+        if let Some(e) = failure {
+            return Err(e);
+        }
         if let Some(leave) = rooms.get("leave").and_then(Value::as_object) {
             let mut st = self.state.lock();
             for room_id in leave.keys() {
@@ -646,9 +710,50 @@ impl Inner {
                 st.joined.remove(room_id);
             }
         }
+        Ok(())
     }
 
-    async fn process_joined(&self, sink: &mut Sink<'_>, room_id: &str, room: &Value) {
+    /// Pages backwards from `prev_batch` until it reaches a message we already
+    /// hold, the room start, or `MAX_GAP_PAGES`. Returns events oldest first.
+    async fn fetch_gap(&self, ctx: &Context, room_id: &str, prev_batch: &str) -> anyhow::Result<Vec<Value>> {
+        let path = format!("/_matrix/client/v3/rooms/{}/messages", escape(room_id));
+        let mut token = prev_batch.to_string();
+        let mut newest_first: Vec<Value> = Vec::new();
+        'pages: for _ in 0..MAX_GAP_PAGES {
+            let query = [("dir", "b"), ("from", token.as_str()), ("limit", "100"), ("filter", GAP_FILTER)];
+            let page = Value::Object(self.http.get(&path, &query).await?);
+            let chunk = page.get("chunk").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            for event in chunk {
+                let known = str_field(event, "event_id").is_some_and(|id| {
+                    let key = birdsong_core::Store::identifier(&[&self.account_id, id]);
+                    ctx.store.message(&key).ok().flatten().is_some()
+                });
+                if known {
+                    break 'pages;
+                }
+                newest_first.push(event.clone());
+            }
+            match str_field(&page, "end") {
+                Some(end) if !chunk.is_empty() && end != token => token = end.to_string(),
+                _ => break,
+            }
+        }
+        newest_first.reverse();
+        Ok(newest_first)
+    }
+
+    async fn process_joined(&self, sink: &mut Sink<'_>, room_id: &str, room: &Value, backfill: bool) -> anyhow::Result<()> {
+        let limited = room.get("timeline").and_then(|t| t.get("limited")).and_then(Value::as_bool).unwrap_or(false);
+        let prev_batch = room.get("timeline").and_then(|t| str_field(t, "prev_batch"));
+        let gap = match prev_batch {
+            Some(prev) if backfill && limited => match self.fetch_gap(sink.ctx, room_id, prev).await {
+                Ok(g) => g,
+                // A room we cannot read history for must not stall every other room.
+                Err(e) if matrix_error(&e).is_some_and(|m| matches!(m.status, 403 | 404)) => Vec::new(),
+                Err(e) => return Err(e),
+            },
+            _ => Vec::new(),
+        };
         let timeline = naming::arr(room.get("timeline").unwrap_or(&Value::Null), "events");
         let state_events = naming::arr(room.get("state").unwrap_or(&Value::Null), "events");
         let mut effects = Vec::new();
@@ -675,9 +780,10 @@ impl Inner {
         if let Some(t) = rename {
             sink.rename(room_id, &t);
         }
-        for event in timeline {
+        for event in gap.iter().chain(timeline) {
             self.handle(sink, event, room_id).await;
         }
+        Ok(())
     }
 
     async fn handle(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use birdsong_core::{Millis, now_millis};
 use serde_json::Value;
 
+pub const INCREMENTAL_SYNC_FILTER: &str = r#"{"room":{"state":{"lazy_load_members":true}}}"#;
 pub const INITIAL_SYNC_FILTER: &str = r#"{"room":{"timeline":{"limit":40},"state":{"lazy_load_members":true}}}"#;
 pub const ENCRYPTED_PLACEHOLDER: &str = "🔒 Encrypted message — Omnibox cannot decrypt this yet.";
 
