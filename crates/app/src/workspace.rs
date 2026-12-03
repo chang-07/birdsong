@@ -1608,8 +1608,11 @@ impl Workspace {
                                     .text_color(t.text3)
                                     .child(item.network.clone().unwrap_or_else(|| "Message".into()))
                                     .child("·")
-                                    .child(div().truncate().child(item.conversation_title.clone())),
+                                    .child(div().truncate().child(
+                                        item.envelope.as_ref().map_or_else(|| item.conversation_title.clone(), |e| e.to.join(", ")),
+                                    )),
                             )
+                            .child(crate::assistant::draft_details_view(t, &item))
                             .map(|d| match editor {
                                 Some(state) => d.child(
                                     div().rounded(px(8.)).bg(t.raised).px(px(8.)).py(px(6.)).child(Textarea::new(&state).appearance(false)),

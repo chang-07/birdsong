@@ -21,22 +21,9 @@ pub struct Onboarding {
     pub calendar_granted: bool,
 }
 
+/// Same lookup the assistant uses, so "ready" here means the assistant can actually run.
 pub fn claude_path() -> Option<PathBuf> {
-    let home = dirs_home();
-    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).map(|d| d.join("claude")).collect())
-        .unwrap_or_default();
-    if let Some(h) = home {
-        candidates.push(h.join(".local/bin/claude"));
-        candidates.push(h.join(".claude/local/claude"));
-    }
-    candidates.push("/opt/homebrew/bin/claude".into());
-    candidates.push("/usr/local/bin/claude".into());
-    candidates.into_iter().find(|p| p.is_file())
-}
-
-fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
+    crate::assistant::claude_path()
 }
 
 pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
@@ -178,11 +165,14 @@ impl Onboarding {
 
     fn finish(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
         let claude = if self.claude_ready {
-            ("Assistant ready", "Birdsong uses your Claude Code sign-in to summarize and draft replies.")
+            (
+                "Assistant ready",
+                "Birdsong runs Claude Code with your sign-in to summarize and draft replies. When you use it, the text of the messages it reads is sent to Anthropic. Automatic drafting is off until you turn it on; Birdsong's check-in texts also use it.",
+            )
         } else {
             (
                 "Install Claude Code for the assistant",
-                "Run `curl -fsSL https://claude.ai/install.sh | bash` in Terminal, then `claude` once to sign in. Everything else works without it.",
+                "Run `curl -fsSL https://claude.ai/install.sh | bash` in Terminal, then `claude` once to sign in. The assistant sends the text of messages it reads to Anthropic. Everything else works without it.",
             )
         };
         let granted = self.calendar_granted;

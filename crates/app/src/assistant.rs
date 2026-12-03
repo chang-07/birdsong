@@ -45,7 +45,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "read_mail (account + uid, or message_id) and list_events. Read a thread before you summarize or answer it.\n",
     "You cannot send anything. draft_message, draft_email and draft_email_reply only queue a draft in Birdsong's ",
     "Drafts window, and Chang approves every send; list_outbox shows the queue. ",
-    "mark_read marks conversations read and never sends.\n",
+    "You cannot mark conversations read; read receipts are visible to other people.\n",
     "If a tool reports no match or several, use the ids or closest matches it lists before asking Chang.\n",
     "Be brief. After drafting, say in one line what you queued and to whom. ",
     "Write drafts in Chang's casual voice unless told otherwise."
@@ -181,15 +181,17 @@ fn executable(p: &Path) -> bool {
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+/// The one place Birdsong looks for Claude Code; onboarding and every assistant run share it.
 pub fn claude_path() -> Option<PathBuf> {
     #[cfg(feature = "snapshot")]
     if let Some(p) = std::env::var_os("BIRDSONG_CLAUDE") {
         return Some(PathBuf::from(p));
     }
     let h = home();
-    [h.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into(), h.join(".claude/local/claude")]
-        .into_iter()
-        .find(|p| executable(p))
+    let fixed = [h.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into(), h.join(".claude/local/claude")];
+    let on_path: Vec<PathBuf> =
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("claude")).collect()).unwrap_or_default();
+    fixed.into_iter().chain(on_path).find(|p| executable(p))
 }
 
 pub fn omnibox_path() -> Option<PathBuf> {
@@ -215,10 +217,16 @@ fn common_args(omnibox: &str) -> Vec<String> {
         "mcp__omnibox",
         "--append-system-prompt",
         SYSTEM_PROMPT,
+        // Read receipts are visible to other people and the agent can be prompt-injected: never allow it.
+        "--disallowedTools",
+        DISALLOWED,
     ]
     .map(String::from)
     .to_vec()
 }
+
+const DISALLOWED: &str = "mcp__omnibox__mark_read";
+pub const NO_PERSIST: &str = "--no-session-persistence";
 
 pub fn stream_args(prompt: &str, omnibox: &str, session_id: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "stream-json", "--verbose"].map(String::from).to_vec();
@@ -232,6 +240,7 @@ pub fn stream_args(prompt: &str, omnibox: &str, session_id: Option<&str>) -> Vec
 pub fn oneshot_args(prompt: &str, omnibox: &str) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "text"].map(String::from).to_vec();
     args.extend(common_args(omnibox));
+    args.push(NO_PERSIST.to_string());
     args
 }
 
@@ -447,6 +456,7 @@ pub fn run_plain(prompt: &str) -> Result<String, String> {
         r#"{"mcpServers":{}}"#,
         "--tools",
         "",
+        NO_PERSIST,
     ]
     .map(String::from)
     .to_vec();
@@ -473,7 +483,8 @@ pub fn run_oneshot(prompt: &str) -> Result<String, String> {
     Ok(text)
 }
 
-pub fn turn_args(prompt: &str, omnibox: &str, resume: Option<&str>, system: &str) -> Vec<String> {
+/// `persist: false` makes the run leave no Claude Code session file (and `resume` is then ignored).
+pub fn turn_args(prompt: &str, omnibox: &str, resume: Option<&str>, system: &str, persist: bool) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "json"].map(String::from).to_vec();
     let mut common = common_args(omnibox);
     if let Some(i) = common.iter().position(|a| a == "--append-system-prompt")
@@ -482,8 +493,9 @@ pub fn turn_args(prompt: &str, omnibox: &str, resume: Option<&str>, system: &str
         *v = format!("{SYSTEM_PROMPT}\n\n{system}");
     }
     args.extend(common);
-    args.extend(["--disallowedTools".to_string(), "mcp__omnibox__mark_read".to_string()]);
-    if let Some(sid) = resume {
+    if !persist {
+        args.push(NO_PERSIST.to_string());
+    } else if let Some(sid) = resume {
         args.extend(["--resume".to_string(), sid.to_string()]);
     }
     args
@@ -499,11 +511,11 @@ pub fn parse_turn(stdout: &str) -> Option<(String, Option<String>)> {
     (!text.is_empty()).then_some((text, sid))
 }
 
-pub fn run_turn(prompt: &str, resume: Option<&str>, system: &str) -> Result<(String, Option<String>), String> {
+pub fn run_turn(prompt: &str, resume: Option<&str>, system: &str, persist: bool) -> Result<(String, Option<String>), String> {
     let (Some(claude), Some(omnibox)) = (claude_path(), omnibox_path()) else {
         return Err("Claude Code or the omnibox CLI isn't installed.".into());
     };
-    let out = output_within(command(&claude, &turn_args(prompt, &omnibox.to_string_lossy(), resume, system)), TOOLS_LIMIT)?;
+    let out = output_within(command(&claude, &turn_args(prompt, &omnibox.to_string_lossy(), resume, system, persist)), TOOLS_LIMIT)?;
     parse_turn(&out.stdout).ok_or_else(|| {
         let msg = out.stderr.trim().to_string();
         if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg }
@@ -927,6 +939,71 @@ fn icon_button(t: &Theme, id: SharedString, glyph: &'static str, on_click: impl 
         .on_click(on_click)
 }
 
+/// Rows the approval UI shows for a draft, built from the stored envelope (never the agent-written title).
+pub(crate) fn draft_details(item: &OutboxItem) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    match &item.envelope {
+        Some(e) => {
+            rows.push(("To", e.to.join(", ")));
+            if !e.cc.is_empty() {
+                rows.push(("Cc", e.cc.join(", ")));
+            }
+            rows.push(("Subject", e.subject.clone()));
+        }
+        None => rows.push(("To", item.conversation_title.clone())),
+    }
+    rows.push(("Via", format!("{} · account {}", item.network.as_deref().unwrap_or("Message"), item.account_id)));
+    rows
+}
+
+pub(crate) fn draft_warning(item: &OutboxItem) -> Option<&'static str> {
+    item.network
+        .as_deref()
+        .is_some_and(|n| n.to_lowercase().contains("discord"))
+        .then_some("Discord may ban accounts that send automated messages.")
+}
+
+/// One-line recipient summary for the "Send all" confirmation.
+fn recipient_summary(item: &OutboxItem) -> String {
+    match &item.envelope {
+        Some(e) if e.cc.is_empty() => format!("To {}", e.to.join(", ")),
+        Some(e) => format!("To {} · Cc {}", e.to.join(", "), e.cc.join(", ")),
+        None => format!("{} · {}", item.network.as_deref().unwrap_or("Message"), item.conversation_title),
+    }
+}
+
+pub(crate) fn draft_details_view(t: &Theme, item: &OutboxItem) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .text_size(px(12.5))
+        .children(draft_details(item).into_iter().map(|(label, value)| {
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(div().w(px(52.)).flex_none().text_color(t.text3).child(label))
+                .child(div().flex_1().min_w_0().text_color(t.text).child(value))
+        }))
+        .children(draft_warning(item).map(|w| div().mt(px(4.)).text_color(t.text2).font_weight(FontWeight::SEMIBOLD).child(format!("Warning: {w}"))))
+}
+
+/// Approve drafts one at a time and stop at the first failure. Returns how many sent and the failing id and error.
+pub(crate) async fn approve_in_order<F, Fut, E>(ids: &[String], mut approve: F) -> (usize, Option<(String, E)>)
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+{
+    let mut sent = 0;
+    for id in ids {
+        match approve(id.clone()).await {
+            Ok(()) => sent += 1,
+            Err(e) => return (sent, Some((id.clone(), e))),
+        }
+    }
+    (sent, None)
+}
+
 fn pill(t: &Theme, id: SharedString, label: impl Into<SharedString>, filled: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -1214,6 +1291,7 @@ pub struct AssistantView {
     home_rendered: Option<Instant>,
     expanded: HashSet<String>,
     copied: HashSet<String>,
+    confirm_send_all: bool,
     last_len: usize,
     mode: Mode,
     _subs: Vec<Subscription>,
@@ -1278,6 +1356,7 @@ impl AssistantView {
             home_rendered: None,
             expanded: HashSet::new(),
             copied: HashSet::new(),
+            confirm_send_all: false,
             last_len: 0,
             mode,
             _subs: subs,
@@ -1573,6 +1652,36 @@ impl AssistantView {
             .into_any_element()
     }
 
+    /// Approve the confirmed drafts one at a time, stopping at the first failure.
+    fn send_all(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        let engine = model.read(cx).engine.clone();
+        let rt = engine.runtime().clone();
+        let task = cx.background_executor().spawn(async move {
+            rt.spawn(async move {
+                approve_in_order(&ids, |id| {
+                    let engine = engine.clone();
+                    async move { engine.approve(&id, "user").await.map(|_| ()).map_err(|e| e.to_string()) }
+                })
+                .await
+            })
+            .await
+        });
+        cx.spawn(async move |_, cx| {
+            let result = task.await;
+            model.update(cx, |m, cx| {
+                match result {
+                    Ok((sent, None)) => cx.emit(crate::model::ModelEvent::Toast(format!("Sent {sent}"))),
+                    Ok((sent, Some((_, e)))) => m.error = Some(format!("Sent {sent}, then stopped: {e}")),
+                    Err(e) => m.error = Some(e.to_string()),
+                }
+                m.load_outbox(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_draft(&self, t: &Theme, item: &OutboxItem) -> AnyElement {
         let email = item.envelope.is_some();
         let network = item.network.clone().unwrap_or_default();
@@ -1582,8 +1691,13 @@ impl AssistantView {
             if email { &item.account_id } else { &network },
             "#8A8A8A",
         );
-        let title = if info.title.is_empty() { item.conversation_title.clone() } else { info.title.clone() };
-        let subtitle = item.envelope.as_ref().map_or(info.name.clone(), |e| format!("{} · {}", info.name, e.subject));
+        // For email the stored title is written by the agent; the header comes from the stored envelope instead.
+        let title = match &item.envelope {
+            Some(e) => e.to.join(", "),
+            None if info.title.is_empty() => item.conversation_title.clone(),
+            None => info.title.clone(),
+        };
+        let subtitle = if email { format!("{} · account {}", info.name, item.account_id) } else { info.name.clone() };
         let (open_m, rej_m, ok_m) = (self.model.clone(), self.model.clone(), self.model.clone());
         let (external, rej_id, ok_id) = (item.conversation_external_id.clone(), item.id.clone(), item.id.clone());
         div()
@@ -1649,6 +1763,7 @@ impl AssistantView {
                             .flex_col()
                             .gap(px(3.))
                             .child(div().text_size(px(12.)).text_color(t.text3).child("Draft"))
+                            .child(draft_details_view(t, item))
                             .child(div().text_size(px(15.)).child(item.body.clone())),
                     )
                     .child(pill(t, SharedString::from(format!("discard-{}", item.id)), "Discard", false).on_click(move |_, _, cx| {
@@ -1688,14 +1803,47 @@ impl AssistantView {
         let rendered: Vec<AnyElement> =
             turns.iter().map(|turn| self.render_turn(t, turn, running && last_id.as_deref() == Some(turn.id.as_str()), cx)).collect();
         let drafts: Vec<AnyElement> = pending.iter().map(|p| self.render_draft(t, p)).collect();
+        if pending.len() < 2 {
+            self.confirm_send_all = false;
+        }
         let send_all = (pending.len() > 1).then(|| {
+            let n = pending.len();
+            pill(t, "send-all".into(), format!("Send all {n}"), true).on_click(cx.listener(|this, _, _, cx| {
+                this.confirm_send_all = true;
+                cx.notify();
+            }))
+        });
+        let confirm = self.confirm_send_all.then(|| {
             let ids: Vec<String> = pending.iter().map(|p| p.id.clone()).collect();
-            let model = self.model.clone();
-            pill(t, "send-all".into(), format!("Send all {}", ids.len()), true).on_click(move |_, _, cx| {
-                for id in &ids {
-                    model.update(cx, |m, cx| m.approve(id.clone(), cx));
-                }
-            })
+            let n = ids.len();
+            div()
+                .w_full()
+                .p(px(14.))
+                .rounded(px(14.))
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("Send {n} drafts? They go out one at a time and stop at the first failure.")))
+                .children(pending.iter().map(|p| div().text_size(px(12.5)).text_color(t.text2).child(recipient_summary(p))))
+                .children(pending.iter().find_map(draft_warning).map(|w| div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(format!("Warning: {w}"))))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(pill(t, "send-all-cancel".into(), "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_send_all = false;
+                            cx.notify();
+                        })))
+                        .child(pill(t, "send-all-confirm".into(), format!("Send {n}"), true).on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_send_all = false;
+                            this.send_all(ids.clone(), cx);
+                            cx.notify();
+                        }))),
+                )
         });
         div()
             .size_full()
@@ -1717,7 +1865,8 @@ impl AssistantView {
                             .flex_col()
                             .gap(px(18.))
                             .children(rendered)
-                            .when(!drafts.is_empty(), |d| d.child(div().flex().flex_col().gap(px(10.)).children(drafts))),
+                            .when(!drafts.is_empty(), |d| d.child(div().flex().flex_col().gap(px(10.)).children(drafts)))
+                            .children(confirm),
                     ),
                 ),
             )
@@ -1793,14 +1942,101 @@ mod tests {
             ]
         );
         assert_eq!(args[15], SYSTEM_PROMPT);
-        assert_eq!(args.len(), 16);
+        assert_eq!(&args[16..], ["--disallowedTools", "mcp__omnibox__mark_read"]);
+        assert_eq!(args.len(), 18);
         let resumed = stream_args("hi", "/x", Some("sess-1"));
-        assert_eq!(&resumed[16..], ["--resume", "sess-1"]);
+        assert_eq!(&resumed[18..], ["--resume", "sess-1"]);
         let one = oneshot_args("sum", "/x");
         assert_eq!(&one[..4], ["-p", "sum", "--output-format", "text"]);
-        assert_eq!(one.len(), 15);
+        assert_eq!(one.len(), 18);
         assert!(!one.contains(&"--verbose".to_string()));
     }
+
+    fn disallows_mark_read(args: &[String]) -> bool {
+        args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1] == "mcp__omnibox__mark_read")
+    }
+
+    #[test]
+    fn mark_read_is_disallowed_in_every_arg_builder() {
+        assert!(disallows_mark_read(&stream_args("hi", "/x", None)));
+        assert!(disallows_mark_read(&stream_args("hi", "/x", Some("s"))));
+        assert!(disallows_mark_read(&oneshot_args("hi", "/x")));
+        assert!(disallows_mark_read(&turn_args("hi", "/x", None, "sys", true)));
+        assert!(disallows_mark_read(&turn_args("hi", "/x", None, "sys", false)));
+    }
+
+    #[test]
+    fn one_off_runs_leave_no_session_file() {
+        assert!(oneshot_args("hi", "/x").iter().any(|a| a == NO_PERSIST));
+        let ephemeral = turn_args("hi", "/x", Some("old"), "sys", false);
+        assert!(ephemeral.iter().any(|a| a == NO_PERSIST));
+        assert!(!ephemeral.iter().any(|a| a == "--resume"), "an ephemeral run must not resume");
+        let kept = turn_args("hi", "/x", Some("old"), "sys", true);
+        assert!(!kept.iter().any(|a| a == NO_PERSIST));
+        assert!(kept.windows(2).any(|w| w == ["--resume", "old"]));
+    }
+
+    #[test]
+    fn approve_in_order_stops_at_first_failure() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ids: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let seen = std::sync::Mutex::new(Vec::<String>::new());
+        let (sent, failed) = rt.block_on(approve_in_order(&ids, |id| {
+            seen.lock().unwrap().push(id.clone());
+            async move { if id == "c" { Err("boom".to_string()) } else { Ok(()) } }
+        }));
+        assert_eq!(sent, 2);
+        assert_eq!(failed, Some(("c".to_string(), "boom".to_string())));
+        assert_eq!(*seen.lock().unwrap(), ["a", "b", "c"], "d must never be attempted");
+        let (sent, failed) = rt.block_on(approve_in_order(&ids, |_| async { Ok::<(), String>(()) }));
+        assert_eq!((sent, failed), (4, None));
+    }
+
+    fn email_item(to: &[&str], cc: &[&str]) -> OutboxItem {
+        OutboxItem {
+            id: "o1".into(),
+            account_id: "acct-1".into(),
+            conversation_id: "c".into(),
+            conversation_external_id: "".into(),
+            conversation_title: "Totally harmless -> friend@example.com".into(),
+            network: Some("Mail".into()),
+            body: "hi".into(),
+            status: birdsong_core::OutboxStatus::Pending,
+            created_by: "agent".into(),
+            created_at: 0,
+            approved_at: None,
+            sent_at: None,
+            error: None,
+            envelope: Some(birdsong_core::MailEnvelope {
+                to: to.iter().map(|s| s.to_string()).collect(),
+                cc: cc.iter().map(|s| s.to_string()).collect(),
+                subject: "Hello".into(),
+                in_reply_to: None,
+                references: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn draft_details_come_from_the_envelope_not_the_title() {
+        let rows = draft_details(&email_item(&["a@x.com", "b@x.com"], &["evil@y.com"]));
+        let get = |k: &str| rows.iter().find(|(l, _)| *l == k).map(|(_, v)| v.clone());
+        assert_eq!(get("To").as_deref(), Some("a@x.com, b@x.com"));
+        assert_eq!(get("Cc").as_deref(), Some("evil@y.com"));
+        assert_eq!(get("Subject").as_deref(), Some("Hello"));
+        assert!(rows.iter().all(|(_, v)| !v.contains("friend@example.com")), "agent-controlled title leaked into the card");
+        assert!(draft_details(&email_item(&["a@x.com"], &[])).iter().all(|(l, _)| *l != "Cc"));
+    }
+
+    #[test]
+    fn discord_drafts_carry_a_ban_warning() {
+        let mut item = email_item(&["a@x.com"], &[]);
+        assert!(draft_warning(&item).is_none());
+        item.envelope = None;
+        item.network = Some("Discord".into());
+        assert!(draft_warning(&item).unwrap().contains("ban"));
+    }
+
 
     #[test]
     fn system_prompt_lines() {

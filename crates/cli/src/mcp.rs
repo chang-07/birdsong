@@ -130,7 +130,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "mark_read",
-            "Mark conversations read in Birdsong (and send read receipts where the network supports it). Never sends a message. Pass chats (ids or exact names), or all: true.",
+            "Mark conversations read in Birdsong. This can send read receipts that other people see on networks like Beeper and iMessage. Never sends a message. Pass chats (ids or exact names), or all: true.",
             json!({
                 "chats": prop("array", "Chat ids or names from list_chats.", json!({"items": {"type": "string"}})),
                 "all": prop("boolean", "Mark every unread conversation.", json!({"default": false})),

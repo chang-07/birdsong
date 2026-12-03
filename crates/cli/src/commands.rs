@@ -373,7 +373,7 @@ impl Commands {
         if to.is_empty() {
             return fail("to is empty: pass at least one recipient address");
         }
-        let bad: Vec<String> = to.iter().chain(cc).filter(|a| !a.contains('@')).cloned().collect();
+        let bad: Vec<String> = to.iter().chain(cc).filter(|a| !valid_address(a)).cloned().collect();
         if !bad.is_empty() {
             return fail(format!("not email addresses: {}. Look the address up with search first.", bad.join(", ")));
         }
@@ -975,5 +975,62 @@ impl Commands {
         }
         out.extend(errors);
         Ok(out.join("\n"))
+    }
+}
+
+/// Strict check for one bare `local@domain` address. Rejects whitespace, control characters (CR/LF),
+/// display names, and list separators so one entry can never smuggle in a second recipient.
+pub fn valid_address(a: &str) -> bool {
+    if a.is_empty() || a.len() > 254 || a.chars().any(|c| c.is_control() || c.is_whitespace() || !c.is_ascii()) {
+        return false;
+    }
+    let Some((local, domain)) = a.split_once('@') else { return false };
+    if local.is_empty() || local.len() > 64 || local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    if !local.chars().all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+/=?^_`{|}~.-".contains(c)) {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| {
+            !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::valid_address;
+
+    #[test]
+    fn accepts_plain_addresses() {
+        for a in ["a@b.co", "first.last+tag@mail.example.com", "o'brien@example.org"] {
+            assert!(valid_address(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn rejects_abuse() {
+        for a in [
+            "",
+            "nope",
+            "a@b",
+            "@b.com",
+            "a@",
+            "a@@b.com",
+            "a@b.com,evil@x.com",
+            "a@b.com;evil@x.com",
+            "a@b.com\nBcc: evil@x.com",
+            "a@b.com\r",
+            "a b@c.com",
+            "Name <a@b.com>",
+            "a@b.com>",
+            "a@-b.com",
+            "a@b..com",
+            "..a@b.com",
+            "\"a\"@b.com",
+        ] {
+            assert!(!valid_address(a), "{a:?}");
+        }
     }
 }

@@ -20,7 +20,7 @@ const PERSONA: &str = concat!(
     "so write like a sharp friend texting: short, casual, lowercase is fine, a few short lines at most, no markdown headings, ",
     "no bullet walls, no preamble. Name people. Ignore the Birdsong chat itself when you list chats; it's this conversation.\n",
     "You can read everything and queue drafts, but you can't send: Chang approves drafts in Drafts to approve. ",
-    "Never say you sent something. Don't mark anything read unless Chang asks.\n",
+    "Never say you sent something. You can't mark anything read.\n",
     "Skip newsletters, promos, verification codes and group chatter that isn't aimed at Chang. Never invent facts, plans or promises."
 );
 
@@ -107,21 +107,25 @@ pub fn is_quiet(reply: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case(QUIET)
 }
 
-async fn turn(ctx: &Context, busy: &tokio::sync::Mutex<()>, prompt: String) -> Result<String, String> {
+/// `keep_session` is true only for chat turns the user started. Automatic check-ins run without a session
+/// file on disk, so they neither resume nor save one.
+async fn turn(ctx: &Context, busy: &tokio::sync::Mutex<()>, prompt: String, keep_session: bool) -> Result<String, String> {
     let _guard = busy.lock().await;
-    let resume = ctx.cursor("session").filter(|s| !s.is_empty());
+    let resume = ctx.cursor("session").filter(|s| !s.is_empty() && keep_session);
     let first = {
         let (p, r) = (prompt.clone(), resume.clone());
-        tokio::task::spawn_blocking(move || crate::assistant::run_turn(&p, r.as_deref(), PERSONA)).await.map_err(|e| e.to_string())?
+        tokio::task::spawn_blocking(move || crate::assistant::run_turn(&p, r.as_deref(), PERSONA, keep_session))
+            .await
+            .map_err(|e| e.to_string())?
     };
     let result = match first {
-        Err(_) if resume.is_some() => {
-            tokio::task::spawn_blocking(move || crate::assistant::run_turn(&prompt, None, PERSONA)).await.map_err(|e| e.to_string())?
-        }
+        Err(_) if resume.is_some() => tokio::task::spawn_blocking(move || crate::assistant::run_turn(&prompt, None, PERSONA, keep_session))
+            .await
+            .map_err(|e| e.to_string())?,
         other => other,
     };
     let (text, sid) = result?;
-    if let Some(sid) = sid {
+    if let (true, Some(sid)) = (keep_session, sid) {
         ctx.set_cursor("session", &sid);
     }
     Ok(text)
@@ -155,7 +159,7 @@ impl Companion {
             ctx.set_cursor("last_check", &now.to_string());
             check_prompt(now, since)
         };
-        match turn(ctx, &self.busy, prompt).await {
+        match turn(ctx, &self.busy, prompt, false).await {
             Ok(text) if !is_quiet(&text) => {
                 ctx.deliver(message(&text, false, false));
             }
@@ -198,7 +202,7 @@ impl Connector for Companion {
         ctx.deliver(typing);
         let (busy, prompt) = (self.busy.clone(), chat_prompt(now_millis(), body));
         tokio::spawn(async move {
-            let reply = match turn(&ctx, &busy, prompt).await {
+            let reply = match turn(&ctx, &busy, prompt, true).await {
                 Ok(text) => text,
                 Err(e) => format!("couldn't think that through just now ({e}). try again in a bit?"),
             };
@@ -272,9 +276,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_turns_keep_context() {
-        let (a, sid) = crate::assistant::run_turn("Remember the word kumquat. Reply with just: ok", None, PERSONA).unwrap();
+        let (a, sid) = crate::assistant::run_turn("Remember the word kumquat. Reply with just: ok", None, PERSONA, true).unwrap();
         eprintln!("1: {a} ({sid:?})");
-        let (b, _) = crate::assistant::run_turn("What word did I ask you to remember? One word.", sid.as_deref(), PERSONA).unwrap();
+        let (b, _) = crate::assistant::run_turn("What word did I ask you to remember? One word.", sid.as_deref(), PERSONA, true).unwrap();
         eprintln!("2: {b}");
         assert!(b.to_lowercase().contains("kumquat"), "{b}");
     }
