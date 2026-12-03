@@ -43,11 +43,11 @@ impl SmtpClient {
         let conn = LineConn::connect(host, port, security).await?;
         let mut c = Self { conn };
         c.expect(220).await?;
-        c.command("EHLO omnibox.local", 250).await?;
+        c.command("EHLO birdsong.local", 250).await?;
         if security == Security::StartTls && !c.conn.is_tls() {
             c.command("STARTTLS", 220).await?;
             c.conn.start_tls().await?;
-            c.command("EHLO omnibox.local", 250).await?;
+            c.command("EHLO birdsong.local", 250).await?;
         }
         match secret {
             ResolvedSecret::Password(p) => c.auth_plain(user, p).await?,
@@ -211,7 +211,7 @@ pub fn quoted_printable(body: &str) -> String {
 }
 
 pub fn new_message_id() -> String {
-    format!("<{}@omnibox.local>", uuid::Uuid::new_v4().to_string().to_uppercase())
+    format!("<{}@birdsong.local>", uuid::Uuid::new_v4().to_string().to_uppercase())
 }
 
 pub fn build_message(m: &OutgoingMessage<'_>, date: chrono::DateTime<chrono::Local>, message_id: &str) -> Vec<u8> {
@@ -273,7 +273,7 @@ mod tests {
             in_reply_to: Some("<r2@x.test>"),
             references: &refs,
         };
-        let raw = String::from_utf8(build_message(&m, date, "<id@omnibox.local>")).unwrap();
+        let raw = String::from_utf8(build_message(&m, date, "<id@birdsong.local>")).unwrap();
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         let lines: Vec<&str> = head.split("\r\n").collect();
         assert_eq!(lines[0], "From: =?utf-8?B?Wm/Dqw==?= <me@example.test>");
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(lines[2], "Cc: c@example.test");
         assert_eq!(lines[3], "Subject: Re: Plan  Bcc: evil@example.test");
         assert!(lines[4].starts_with("Date: "));
-        assert_eq!(lines[5], "Message-ID: <id@omnibox.local>");
+        assert_eq!(lines[5], "Message-ID: <id@birdsong.local>");
         assert_eq!(lines[9], "In-Reply-To: <r2@x.test>");
         assert_eq!(lines[10], "References: <r1@x.test> <r2@x.test>");
         assert_eq!(body, "line1\r\nline2\r\nline3");
@@ -324,7 +324,7 @@ mod tests {
             in_reply_to: None,
             references: &[],
         };
-        let parsed = crate::mime::parse(&build_message(&m, date, "<id@omnibox.local>"));
+        let parsed = crate::mime::parse(&build_message(&m, date, "<id@birdsong.local>"));
         assert_eq!(parsed.text.replace("\r\n", "\n"), body.trim());
     }
 }

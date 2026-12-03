@@ -81,7 +81,7 @@ fn malformed_input_gets_errors_not_crashes() {
     assert_eq!(r[10]["result"]["content"][0]["text"], "pass account + uid (from list_mail) or message_id (from search)");
     assert_eq!(
         r[11]["result"]["content"][0]["text"],
-        "no calendar is connected; open Omnibox › Calendar and link Google, Outlook or the Calendar app"
+        "no calendar is connected; open Birdsong › Calendar and link Google, Outlook or the Calendar app"
     );
     assert_eq!(r[12]["error"]["code"], -32700);
     assert_eq!(r[13], json!({"jsonrpc": "2.0", "id": 10, "result": {}}));
@@ -422,7 +422,7 @@ fn list_events_without_calendars() {
     let env = Env::new();
     assert_eq!(
         err(&env, "list_events", json!({"days": 500})),
-        "no calendar is connected; open Omnibox › Calendar and link Google, Outlook or the Calendar app"
+        "no calendar is connected; open Birdsong › Calendar and link Google, Outlook or the Calendar app"
     );
 }
 

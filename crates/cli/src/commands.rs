@@ -13,7 +13,7 @@ use crate::format::{self, describe, parse_iso, snippet, when};
 use crate::imap::{FetchedMessage, ImapClient};
 use crate::imessage::{IMessageReader, is_imessage_chat};
 use crate::matcher::{self, ChatCandidate, ChatMatch, DISTANT_PAST};
-use crate::mime::{self, EmailAddress};
+use birdsong_mail::mime::{self, EmailAddress};
 use crate::oauth::{self, Secret};
 use crate::read_requests;
 
@@ -555,7 +555,7 @@ impl Commands {
         let links = calendar::links(&paths::support_dir());
         let access = calendar::access();
         if access != Access::Granted && links.is_empty() {
-            return fail("no calendar is connected; open Omnibox › Calendar and link Google, Outlook or the Calendar app");
+            return fail("no calendar is connected; open Birdsong › Calendar and link Google, Outlook or the Calendar app");
         }
         let now_ms = format::now_ms();
         let start_day = format::local(now_ms).map(|d| d.date_naive());
@@ -739,7 +739,7 @@ impl Commands {
                             None => a.address.clone(),
                         })
                         .unwrap_or_else(|| "?".into());
-                    let date = e.date().map(when).unwrap_or_default();
+                    let date = e.date_millis.map(when).unwrap_or_default();
                     let subject = e.subject().unwrap_or_else(|| "(no subject)".into());
                     let mut line = format!("{}uid {} · {date} · {from} — {subject}", if seen { "" } else { "● " }, m.uid);
                     let preview = snippet(&Self::clean_mail_text(&e.text), &[], 110);
@@ -848,7 +848,7 @@ impl Commands {
             lines.push(format!("Cc: {}", cc.join(", ")));
         }
         lines.push(format!("Subject: {}", e.subject().unwrap_or_default()));
-        lines.push(format!("Date: {}", e.date().map(when).or_else(|| e.header("date").map(str::to_string)).unwrap_or_default()));
+        lines.push(format!("Date: {}", e.date_millis.map(when).or_else(|| e.header("date").map(str::to_string)).unwrap_or_default()));
         if !e.attachments.is_empty() {
             lines.push(format!(
                 "Attachments: {}",

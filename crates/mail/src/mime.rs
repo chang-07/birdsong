@@ -700,8 +700,8 @@ mod tests {
 mod swift_parity {
     use super::*;
 
-    /// expected.json was produced by compiling Sources/OmniboxKit/MIME.swift
-    /// against the .eml corpus beside it.
+    /// expected.json was produced by the original Swift MIME parser (since
+    /// removed from the repo) run against the .eml corpus beside it.
     #[test]
     fn thread_keys_and_bodies_match_swift() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/swift-parity");

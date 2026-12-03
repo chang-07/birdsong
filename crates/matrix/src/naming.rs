@@ -5,7 +5,7 @@ use serde_json::Value;
 
 pub const INCREMENTAL_SYNC_FILTER: &str = r#"{"room":{"state":{"lazy_load_members":true}}}"#;
 pub const INITIAL_SYNC_FILTER: &str = r#"{"room":{"timeline":{"limit":40},"state":{"lazy_load_members":true}}}"#;
-pub const ENCRYPTED_PLACEHOLDER: &str = "🔒 Encrypted message — Omnibox cannot decrypt this yet.";
+pub const ENCRYPTED_PLACEHOLDER: &str = "🔒 Encrypted message — Birdsong cannot decrypt this yet.";
 
 pub fn localpart(user_id: &str) -> &str {
     let Some(rest) = user_id.strip_prefix('@') else { return user_id };

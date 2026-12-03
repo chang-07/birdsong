@@ -693,7 +693,6 @@ name = "birdsong-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "birdsong-core",
  "birdsong-mail",
  "chrono",
@@ -705,6 +704,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "unicode-normalization",
  "unicode-segmentation",
  "uuid",

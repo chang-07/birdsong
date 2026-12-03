@@ -65,18 +65,6 @@ pub fn query_encode(s: &str) -> String {
     out
 }
 
-pub fn form_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, timeout: Duration) -> Res<Response> {
     let u = parse_url(url)?;
     let stream = connect(&u.host, u.port, u.tls, timeout)?;

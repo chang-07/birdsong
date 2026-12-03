@@ -116,7 +116,7 @@ pub fn parse_autoconfig(data: &[u8], address: &str) -> Option<MailServerSettings
     };
     let reason = smtp.as_ref().filter(|s| !usable(s)).map(|s| {
         format!(
-            "This provider offers SMTP over {} on port {}, which Omnibox does not support yet. The account will be read-only.",
+            "This provider offers SMTP over {} on port {}, which Birdsong does not support yet. The account will be read-only.",
             s.socket_type, s.port
         )
     });

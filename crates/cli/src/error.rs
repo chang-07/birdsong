@@ -36,7 +36,9 @@ from_display!(
     birdsong_core::OutboxError,
     std::io::Error,
     serde_json::Error,
-    anyhow::Error
+    anyhow::Error,
+    birdsong_mail::imap::ImapError,
+    birdsong_mail::oauth::OAuthError
 );
 
 impl From<rusqlite::Error> for CliError {

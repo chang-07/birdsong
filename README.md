@@ -1,129 +1,102 @@
 # Birdsong
 
-One inbox for email and Matrix. A native macOS app that pulls every inbound
-conversation — IMAP mailboxes and Matrix rooms — into a single timeline you can
-read, search, and reply to without switching apps.
+Birdsong is a macOS app that puts mail, iMessage, Beeper chats, Matrix rooms and your calendar in one inbox. You read, search and reply in one window. An assistant built on Claude Code can read the same data and queue draft replies, but nothing is sent until you approve it in the app.
 
-Native Swift and SwiftUI, no third-party dependencies: Network.framework for
-IMAP/SMTP, URLSession for the Matrix client-server API, and the system SQLite
-for storage and search.
+It is a Rust workspace with a GPUI front end. It began as a Swift app called Omnibox. The Swift code is gone, but some on-disk names (data folder, database file, bundle id, the `omnibox` command) still say Omnibox. [docs/STATUS.md](docs/STATUS.md) has the current state.
+
+## Sources
+
+| Source | How it connects |
+| --- | --- |
+| Mail (IMAP and SMTP) | Password, or OAuth sign-in for Google, Microsoft 365 and Fastmail. |
+| Apple Mail | Reads the mail Mail.app already has in `~/Library/Mail`. Needs Full Disk Access. |
+| iMessage and SMS | Reads `~/Library/Messages/chat.db` (Full Disk Access). Sends by asking Messages to send (Automation). |
+| Beeper | Talks to Beeper Desktop's local API (`localhost:23373`) with an access token you create in Beeper's developer settings. Reaches WhatsApp, Instagram, Messenger, LinkedIn, Signal and the other networks Beeper bridges. |
+| Matrix | Any homeserver, with end-to-end encryption. |
+| Calendar | The Calendar app, Google Calendar, or Outlook. Read-only. |
+| Demo | Two accounts with scripted messages, for trying the app without credentials. |
+
+Add accounts from **Birdsong › Accounts…** inside the app.
 
 ## Build and run
 
-```bash
-./scripts/bundle.sh && open Birdsong.app
-```
-
-That produces a real `Birdsong.app` you can move to `/Applications`. It builds
-with SwiftPM and assembles the bundle by hand, so only the Command Line Tools
-are required — no full Xcode install.
-
-Run the tests with:
+You need a recent stable Rust toolchain (edition 2024) and the Xcode command line tools.
 
 ```bash
-./scripts/test.sh
+scripts/bundle-rs.sh out        # builds out/Birdsong.app (release)
+open out/Birdsong.app
 ```
 
-## First launch
+The script builds `crates/app` as the bundle executable and puts the command-line tool next to it as `Contents/MacOS/OmniboxCLI`. It signs with the first valid Apple Development identity it finds, or with `BIRDSONG_SIGN_IDENTITY` if set. With an ad-hoc signature, macOS forgets the permissions below on every rebuild.
 
-Omnibox ships with two credential-free demo accounts — one presenting as email,
-one as Matrix — so the unified inbox is populated the moment you open it. They
-generate live traffic every 45–70 seconds so you can watch messages land.
+The script installs nothing outside the output folder. To also copy the command-line tool to `~/.local/bin/omnibox`, run it with `BIRDSONG_INSTALL=1`.
 
-Configuration lives at:
+## Tests
 
-```
-~/Library/Application Support/Omnibox/config.json
-```
-
-Replace the demo entries with real accounts and relaunch.
-
-### An IMAP mailbox
-
-```json
-{
-  "id": "fastmail",
-  "kind": "imap",
-  "label": "Fastmail",
-  "address": "you@example.com",
-  "displayName": "Your Name",
-  "mailbox": "INBOX",
-  "backfill": 150,
-  "imap": { "host": "imap.fastmail.com", "port": 993, "user": "you@example.com", "password": "…" },
-  "smtp": { "host": "smtp.fastmail.com", "port": 465, "user": "you@example.com", "password": "…" }
-}
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets
 ```
 
-Use an app-specific password wherever the provider offers one. `smtp` is
-optional — without it the account is read-only and replies are refused with a
-clear message rather than failing silently.
+`scripts/snapshot-m2.sh` renders the app's screenshot scenes on chang-m2. The app needs a screen and chang-m2 has no Rust toolchain, so the script builds here and copies the app over. The window opens on chang-m2, not on this Mac.
 
-### A Matrix account
+## Where things live
 
-```json
-{
-  "id": "matrix-org",
-  "kind": "matrix",
-  "label": "Matrix",
-  "address": "@you:matrix.org",
-  "homeserver": "https://matrix.org",
-  "password": "…"
-}
+Everything is under `~/Library/Application Support/Omnibox/`:
+
+- `config.json`: the account list (no secrets).
+- `omnibox.sqlite`: the message store and the outbox.
+- `secrets/`: passwords, OAuth refresh tokens and Matrix tokens, one file each, mode 0600.
+- `media/`, `avatars/`, `link-previews/`, `crypto/`: caches and Matrix key state.
+
+Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script do this so they never touch your real data.
+
+## Drafts, approval and the MCP server
+
+Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘⇧E) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The `omnibox approve <id>` command exists for a person at a terminal.
+
+`omnibox mcp` is a stdio MCP server for Claude Code or any other MCP client. Its tools:
+
+- Read: `search`, `list_accounts`, `list_chats`, `read_chat`, `list_mail`, `read_mail`, `list_events`, `list_outbox`
+- Queue drafts: `draft_message`, `draft_email`, `draft_email_reply`
+- `mark_read`, which sends read receipts to other people. The app's own assistant is not allowed to call it.
+
+Register it with Claude Code. If you built with `BIRDSONG_INSTALL=1`:
+
+```bash
+claude mcp add omnibox -s user -- ~/.local/bin/omnibox mcp
 ```
 
-Supply `accessToken` instead of `password` if you already have one; when you log
-in with a password the resulting token is cached so later launches skip the
-login round trip.
+Otherwise point at the copy inside the app:
 
-## What it does
+```bash
+claude mcp add omnibox -s user -- /Applications/Birdsong.app/Contents/MacOS/OmniboxCLI mcp
+```
 
-- **One timeline.** Every conversation from every account, ordered by activity,
-  with a colour chip identifying the source.
-- **Real threading.** Mail threads on the RFC 5322 `References` root rather than
-  on subject lines, so replies group correctly and `Re:` chains stay together.
-  Matrix threads by room.
-- **Search across everything.** SQLite FTS5 over every message from every
-  account, with prefix matching so results narrow as you type.
-- **Reply in place.** Sends via SMTP for mail and the Matrix send API for rooms,
-  from the same composer.
-- **Read state that travels.** Marking a conversation read locally also pushes
-  an IMAP `\Seen` flag or a Matrix read receipt upstream.
-- **Archive, mute, unread filters**, a dock badge, and notifications for new
-  inbound traffic while the app is in the background.
+## Permissions
 
-Live sync uses IMAP `IDLE` and Matrix `/sync` long-polling, both with
-exponential backoff and automatic reconnection.
+macOS asks for most of these when the app first needs them:
+
+- **Full Disk Access** (System Settings › Privacy & Security): to read iMessage and Apple Mail data. Add the app by hand; macOS does not prompt for this one.
+- **Contacts**: names and photos for the people in your messages. Birdsong never changes contacts.
+- **Automation** (Messages and Mail): to send the replies you approve and to mark Mail messages read.
+- **Calendars**: to show events. Birdsong never changes events.
+
+## Privacy
+
+The assistant runs the `claude` command (Claude Code) on your Mac. When you ask it a question, summarize a thread or ask for a suggested reply, the message text it reads is sent to Anthropic.
+
+- **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on from the Birdsong menu.
+- **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off from the Birdsong menu if you do not want that.
+- Birdsong has no server of its own. It talks to your mail, Matrix and Beeper providers directly, and the database stays on your Mac.
 
 ## Layout
 
-```
-Sources/OmniboxKit/     the engine — no UI code
-  Models.swift          the shared shapes an email and a room message collapse into
-  Database.swift        thin wrapper over the system SQLite
-  MessageStore.swift    schema, the unified feed query, FTS search
-  Connector.swift       the protocol every source implements
-  IMAPClient.swift      IMAP4rev1 subset: login, select, fetch, store, idle
-  SMTPClient.swift      implicit-TLS SMTP, plus the RFC 5322 message builder
-  MIME.swift            header/multipart/encoding parsing and thread keys
-  IMAPConnector.swift   mailbox → unified store
-  MatrixConnector.swift client-server API → unified store
-  DemoConnector.swift   credential-free account for a populated first launch
-  SyncEngine.swift      owns the connectors, publishes one change stream
-
-Sources/Omnibox/        the SwiftUI app
-Tests/OmniboxKitTests/  43 tests over the store, MIME, and the wire formats
-```
-
-Adding a source means implementing `Connector` and returning `IncomingMessage`
-values; everything downstream — threading, search, unread, archive, the feed —
-comes for free.
-
-## Known limits
-
-- SMTP requires implicit TLS (port 465). `STARTTLS` on 587 is not supported,
-  because Network.framework cannot upgrade a live connection in place.
-- Credentials sit in `config.json` (mode `0600`), not the Keychain.
-- Matrix end-to-end encrypted rooms are not decrypted; encrypted messages will
-  not appear as readable text.
-- The bundle is ad-hoc signed. Distributing it to another Mac needs a real
-  signing identity and notarisation.
+| Crate | What it holds |
+| --- | --- |
+| `crates/core` | Store, outbox, config, secrets, the sync engine. |
+| `crates/mail` | IMAP, SMTP, MIME, OAuth, Apple Mail. |
+| `crates/matrix` | Matrix client, end-to-end encryption, Beeper. |
+| `crates/local` | iMessage, contacts, calendar, demo accounts. |
+| `crates/cli` | The `omnibox` command and MCP server. |
+| `crates/app` | The GPUI app. |

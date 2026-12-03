@@ -10,10 +10,10 @@ pub mod imap;
 pub mod imessage;
 pub mod matcher;
 pub mod mcp;
-pub mod mime;
 pub mod net;
 pub mod oauth;
 pub mod read_requests;
+pub mod rt;
 pub mod tz;
 
 pub use error::{CliError, Res};

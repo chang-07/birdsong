@@ -1,3 +1,5 @@
+> **Historical.** This is the design note from the Swift era. `OmniboxKit`, `omnibox-mcp` and `omniboxd` no longer exist; the Rust crates under `crates/` replaced them. The safety and outbox sections still describe the intent. See [STATUS.md](STATUS.md) for the current state.
+
 # Omnibox Agent: spec
 
 Goal: one local store with mail, iMessage, Discord and everything Beeper bridges
