@@ -72,7 +72,7 @@ pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&
     let default_port = if u.tls { 443 } else { 80 };
     let host_header = if u.port == default_port { u.host.clone() } else { format!("{}:{}", u.host, u.port) };
     let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: omnibox\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: birdsong\r\n",
         u.target
     );
     for (k, v) in headers {

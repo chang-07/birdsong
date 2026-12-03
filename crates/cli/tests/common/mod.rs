@@ -23,7 +23,7 @@ pub fn writes() -> usize {
 }
 
 pub fn support(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/Omnibox")
+    home.join("Library/Application Support/Birdsong")
 }
 
 fn apple(ms: i64) -> i64 {
@@ -54,7 +54,7 @@ fn msg(ext: &str, thread: &str, title: &str, who: (&str, &str), at: i64, subject
 pub fn build_store(home: &Path, now: i64) {
     let dir = support(home);
     std::fs::create_dir_all(&dir).unwrap();
-    let store = Store::open(dir.join("omnibox.sqlite")).unwrap();
+    let store = Store::open(dir.join("birdsong.sqlite")).unwrap();
     store
         .upsert_account(&Account { id: "work".into(), kind: AccountKind::Email, label: "Work".into(), self_handle: "me@work.example".into(), color_hex: "#2383E2".into() })
         .unwrap();
@@ -329,7 +329,7 @@ impl Env {
     }
 
     pub fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_omnibox"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_birdsong"));
         c.args(args)
             .env_clear()
             .env("HOME", self.home.path())
@@ -380,6 +380,6 @@ impl Env {
     }
 
     pub fn store(&self) -> Store {
-        Store::open(support(self.home.path()).join("omnibox.sqlite")).unwrap()
+        Store::open(support(self.home.path()).join("birdsong.sqlite")).unwrap()
     }
 }

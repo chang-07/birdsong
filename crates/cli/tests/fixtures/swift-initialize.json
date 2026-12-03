@@ -5,7 +5,7 @@
  "instructions": "Birdsong: read Chang's chats, mail and calendar. Start with search or list_chats/list_mail; their output carries the ids the next call needs. draft_message, draft_email and draft_email_reply only queue drafts; Chang approves every send.",
  "protocolVersion": "2025-06-18",
  "serverInfo": {
-  "name": "omnibox",
+  "name": "birdsong",
   "version": "0.1"
  }
 }
