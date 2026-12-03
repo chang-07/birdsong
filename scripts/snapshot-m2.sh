@@ -59,7 +59,7 @@ ssh "$HOST" 'zsh -s' <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/m2-e2e/birdsong-snap"
 # The bundle was signed on the other Mac; sign it ad hoc here so it launches cleanly.
-codesign --force --sign - --timestamp=none "$D/Birdsong.app/Contents/MacOS/OmniboxCLI" >/dev/null 2>&1 || true
+codesign --force --sign - --timestamp=none "$D/Birdsong.app/Contents/MacOS/birdsong-cli" >/dev/null 2>&1 || true
 codesign --force --sign - --timestamp=none "$D/Birdsong.app" >/dev/null 2>&1 || true
 (caffeinate -u -t 300 >/dev/null 2>&1 &)
 open -n "$D/Birdsong.app" \
