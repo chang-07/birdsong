@@ -4,8 +4,12 @@
 #
 #   scripts/bundle-rs.sh <output-dir>
 #
-# BIRDSONG_INSTALL=0 skips copying the CLI to ~/.local/bin/omnibox.
-# BIRDSONG_SIGN_IDENTITY overrides the signing identity.
+# Environment:
+#   BIRDSONG_INSTALL=1       also copy the CLI to ~/.local/bin/omnibox (off by default;
+#                            building never touches anything outside <output-dir>)
+#   BIRDSONG_SIGN_IDENTITY   override the signing identity
+#   BIRDSONG_APP_FEATURES    extra cargo features for birdsong-app, e.g. "snapshot"
+#   CARGO_TARGET_DIR         build somewhere other than <repo>/target
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ -z "$1" ]; then
@@ -27,7 +31,11 @@ if [ ! -f "$PLIST" ]; then
 fi
 
 echo "Building (release)…"
-(cd "$ROOT" && cargo build --release -p birdsong-app -p birdsong-cli)
+FEATURE_ARGS=()
+if [ -n "${BIRDSONG_APP_FEATURES:-}" ]; then
+    FEATURE_ARGS=(--features "birdsong-app/${BIRDSONG_APP_FEATURES//,/,birdsong-app/}")
+fi
+(cd "$ROOT" && cargo build --release -p birdsong-app -p birdsong-cli ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"})
 
 APP_BIN="$TARGET/release/birdsong"
 CLI_BIN="$TARGET/release/omnibox"
@@ -82,7 +90,7 @@ fi
 
 echo "Built $APP"
 
-if [ "${BIRDSONG_INSTALL:-1}" = 1 ]; then
+if [ "${BIRDSONG_INSTALL:-0}" = 1 ]; then
     DEST="$HOME/.local/bin/omnibox"
     mkdir -p "$(dirname "$DEST")"
     TMP="$DEST.new.$$"
@@ -92,5 +100,8 @@ if [ "${BIRDSONG_INSTALL:-1}" = 1 ]; then
         rm -f "$TMP"
         echo "warning: could not install the CLI to $DEST" >&2
     fi
+fi
+if [ "${BIRDSONG_INSTALL:-0}" != 1 ]; then
+    echo "The CLI was not installed. Set BIRDSONG_INSTALL=1 to copy it to ~/.local/bin/omnibox."
 fi
 echo "Run it with:  open \"$APP\""
