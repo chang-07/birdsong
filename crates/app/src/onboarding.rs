@@ -82,13 +82,18 @@ impl Onboarding {
             .flex()
             .flex_col()
             .child(div().h(px(28.)).flex_none().window_control_area(WindowControlArea::Drag))
-            .child(div().flex_1().min_h_0().flex().items_center().justify_center().child(body))
+            .child(
+                div().id("onboarding-scroll").flex_1().min_h_0().overflow_y_scroll().child(
+                    div().w_full().min_h_full().px(px(16.)).py(px(16.)).flex().flex_col().items_center().justify_center().child(body),
+                ),
+            )
             .child(self.dots(t))
             .into_any_element()
     }
 
     fn welcome(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
         div()
+            .max_w_full()
             .p(px(40.))
             .flex()
             .flex_col()
@@ -111,7 +116,8 @@ impl Onboarding {
 
     fn panel(t: &Theme, width: f32) -> Div {
         div()
-            .w(px(width))
+            .w_full()
+            .max_w(px(width))
             .p(px(28.))
             .rounded(px(18.))
             .bg(t.raised)
@@ -144,7 +150,7 @@ impl Onboarding {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child("Connected"))
+                        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text3).child("Connected"))
                         .children(accounts.iter().map(|a| {
                             div()
                                 .flex()
@@ -225,7 +231,7 @@ fn section(t: &Theme, title: &'static str, choices: &[Choice], accounts: &[Accou
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(title))
+        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text3).child(title))
         .child(div().grid().grid_cols(2).gap(px(8.)).children(tiles))
 }
 

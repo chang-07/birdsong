@@ -6,6 +6,8 @@
 	<string>Birdsong</string>
 	<key>CFBundleExecutable</key>
 	<string>Omnibox</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.omnibox.app</string>
 	<key>CFBundleName</key>

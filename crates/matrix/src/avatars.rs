@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -12,7 +13,9 @@ pub struct Source {
     pub bearer: Option<String>,
 }
 
-static SOURCES: LazyLock<RwLock<HashMap<String, Source>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+static SOURCES: LazyLock<RwLock<HashMap<String, Source>>> = LazyLock::new(|| RwLock::new(load()));
+static DIRTY: AtomicBool = AtomicBool::new(false);
+const SAVED: &str = "sources.json";
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| crate::transport::client(Duration::from_secs(20)));
 
 const MAX_AVATAR: usize = 16 * 1024 * 1024;
@@ -21,7 +24,35 @@ pub fn register(handle: &str, url: &str, bearer: Option<&str>) {
     let source = Source { url: url.to_string(), bearer: bearer.map(str::to_string) };
     let mut s = SOURCES.write();
     if s.get(handle) != Some(&source) {
+        if source.bearer.is_none() {
+            DIRTY.store(true, Ordering::Relaxed);
+        }
         s.insert(handle.to_string(), source);
+    }
+}
+
+fn load() -> HashMap<String, Source> {
+    let Ok(data) = std::fs::read(birdsong_core::paths::avatars().join(SAVED)) else { return HashMap::new() };
+    let saved: HashMap<String, String> = serde_json::from_slice(&data).unwrap_or_default();
+    saved.into_iter().map(|(handle, url)| (handle, Source { url, bearer: None })).collect()
+}
+
+pub fn persist() {
+    if !DIRTY.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let saved: HashMap<String, String> =
+        SOURCES.read().iter().filter(|(_, s)| s.bearer.is_none()).map(|(h, s)| (h.clone(), s.url.clone())).collect();
+    let dir = birdsong_core::paths::avatars();
+    let tmp = dir.join(format!("{SAVED}.{}", uuid::Uuid::new_v4()));
+    let written = serde_json::to_vec(&saved)
+        .map_err(std::io::Error::other)
+        .and_then(|data| std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&tmp, data)))
+        .and_then(|()| std::fs::rename(&tmp, dir.join(SAVED)));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        DIRTY.store(true, Ordering::Relaxed);
+        tracing::debug!("could not save avatar sources: {e}");
     }
 }
 

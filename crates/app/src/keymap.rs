@@ -36,6 +36,7 @@ pub const DELETE: &str = "⌫";
 pub const ESCAPE: &str = "esc";
 
 const DEFAULTS_KEY: &str = "birdsong.keyBindings";
+const RESERVED: [&str; 7] = ["q", "w", "c", "v", "x", "a", "z"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum ShortcutAction {
@@ -284,6 +285,10 @@ const SHIFTED: &[(&str, &str)] = &[
 impl Binding {
     pub fn has(&self, flag: u32) -> bool {
         self.modifiers & flag != 0
+    }
+
+    pub fn is_reserved(&self) -> bool {
+        self.modifiers & MODIFIER_MASK == COMMAND && RESERVED.contains(&self.key.as_str())
     }
 
     pub fn display(&self) -> String {
@@ -567,6 +572,11 @@ mod tests {
         assert_eq!(rec("a"), None);
         assert_eq!(rec("shift-up").map(|b| b.display()).as_deref(), Some("⇧↑"));
         assert_eq!(rec("cmd-k").and_then(|b| b.keystroke()).as_deref(), Some("cmd-k"));
+        for reserved in ["cmd-q", "cmd-w", "cmd-c", "cmd-v", "cmd-x", "cmd-a", "cmd-z"] {
+            assert!(rec(reserved).is_some_and(|b| b.is_reserved()), "{reserved}");
+        }
+        assert!(!rec("cmd-shift-z").is_some_and(|b| b.is_reserved()));
+        assert!(!rec("cmd-k").is_some_and(|b| b.is_reserved()));
     }
 
     #[test]

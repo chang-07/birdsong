@@ -85,14 +85,63 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         shot("1-inbox", cx);
         model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
         wait(500).await;
-        let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
-        if let Some(id) = first {
+        let first_chat = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
+        if let Some(id) = first_chat.clone() {
             model.update(cx, |m, cx| m.select(&id, cx));
         }
         wait(500).await;
         refresh(cx);
         wait(200).await;
         shot("2-chat", cx);
+        let group = model.read_with(cx, |m, _| m.items.iter().find(|i| i.conversation.participants.len() > 2).map(|i| i.conversation.id.clone()));
+        if let Some(id) = group.or(first_chat.clone()) {
+            model.update(cx, |m, cx| m.select(&id, cx));
+            wait(500).await;
+            let senders = model.read_with(cx, |m, _| {
+                m.thread.as_ref().map(|(_, msgs)| msgs.iter().filter(|x| !x.outbound).map(|x| x.sender_handle.clone()).collect::<Vec<_>>())
+            });
+            let faces = birdsong_local::AvatarDirectory::shared();
+            for h in senders.unwrap_or_default().into_iter().take(1) {
+                faces.register_image(&h, crate::fixtures::avatar_png(&h));
+            }
+            model.update(cx, |m, cx| m.reload(cx));
+            wait(400).await;
+            let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.type_for_snapshot("thanks @", w, cx)));
+            wait(200).await;
+            refresh(cx);
+            wait(200).await;
+            shot("2-mention", cx);
+            for key in ["down", "enter"] {
+                let _ = window.update(cx, |_, w, cx| {
+                    if let Ok(k) = Keystroke::parse(key) {
+                        w.dispatch_keystroke(k, cx);
+                    }
+                });
+                wait(150).await;
+            }
+            let typed = ws.read_with(cx, |ws, cx| ws.composer_text(cx));
+            eprintln!("MENTION composer after pick: {typed:?}");
+            refresh(cx);
+            wait(200).await;
+            shot("2-mention-picked", cx);
+            let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.type_for_snapshot("", w, cx)));
+            if let Some(id) = first_chat.clone() {
+                model.update(cx, |m, cx| m.select(&id, cx));
+            }
+            wait(300).await;
+        }
+        let companion = model.read_with(cx, |m, _| m.companion.clone().map(|(id, _)| id));
+        if let Some(id) = companion {
+            model.update(cx, |m, cx| m.select(&id, cx));
+            wait(500).await;
+            refresh(cx);
+            wait(200).await;
+            shot("2-birdsong", cx);
+            if let Some(id) = first_chat.clone() {
+                model.update(cx, |m, cx| m.select(&id, cx));
+            }
+            wait(300).await;
+        }
         for _ in 0..2 {
             let _ = window.update(cx, |_, w, cx| {
                 if let Ok(k) = Keystroke::parse("cmd-=") {
@@ -104,6 +153,17 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("2-chat-zoom", cx);
+        for _ in 0..4 {
+            let _ = window.update(cx, |_, w, cx| {
+                if let Ok(k) = Keystroke::parse("cmd-=") {
+                    w.dispatch_keystroke(k, cx);
+                }
+            });
+        }
+        wait(400).await;
+        refresh(cx);
+        wait(200).await;
+        shot("2-chat-zoom-max", cx);
         let _ = window.update(cx, |_, w, cx| {
             if let Ok(k) = Keystroke::parse("cmd-0") {
                 w.dispatch_keystroke(k, cx);

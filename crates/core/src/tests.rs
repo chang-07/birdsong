@@ -195,3 +195,96 @@ fn receipts_update_once_and_read_back() {
     assert_eq!(m.receipt, Receipt::Read(9));
     assert_eq!(Receipt::from_times(0, 0), Receipt::None);
 }
+
+#[test]
+fn stale_auto_drafts_are_deleted() {
+    let s = store();
+    let now = now_millis();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", now - 60_000, "free friday?")).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m2", "t2", now - 60_000, "lunch?")).unwrap();
+    let c1 = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let c2 = s.conversation_by_external("a", "t2").unwrap().unwrap();
+    let draft = |c: &Conversation, by: &str| {
+        s.enqueue_draft(&Draft { account_id: "a".into(), conversation_id: c.id.clone(), body: "ya".into(), created_by: by.into(), ..Default::default() })
+            .unwrap()
+    };
+    let stale = draft(&c1, "auto-draft");
+    let fresh = draft(&c2, "auto-draft");
+    let manual = draft(&c1, "agent");
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 0);
+    s.ingest("a", AccountKind::Email, &msg("m3", "t1", now_millis() + 1_000, "nvm")).unwrap();
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 1);
+    assert!(s.outbox_item(&stale.id).unwrap().is_none());
+    assert_eq!(s.outbox_item(&fresh.id).unwrap().unwrap().status, OutboxStatus::Pending);
+    assert_eq!(s.outbox_item(&manual.id).unwrap().unwrap().status, OutboxStatus::Pending);
+    s.reject_draft(&fresh.id, "user").unwrap();
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 1);
+    assert!(s.outbox_item(&fresh.id).unwrap().is_none());
+}
+
+#[test]
+fn a_draft_can_only_be_claimed_once() {
+    let s = store();
+    let item = s.enqueue_draft(&Draft { account_id: "a".into(), body: "hi".into(), ..Default::default() }).unwrap();
+    assert!(s.claim_pending(&item.id).unwrap());
+    assert!(!s.claim_pending(&item.id).unwrap());
+    assert!(s.reject_draft(&item.id, "user").is_err());
+    assert!(s.edit_draft(&item.id, "changed", "user").is_err());
+    assert_eq!(s.fail_interrupted_sends().unwrap(), 1);
+    assert_eq!(s.outbox_item(&item.id).unwrap().unwrap().status, OutboxStatus::Failed);
+}
+
+#[test]
+fn edited_auto_drafts_survive_new_inbound_but_not_a_reply() {
+    let s = store();
+    let now = now_millis();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", now - 60_000, "free friday?")).unwrap();
+    let c = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let d = s
+        .enqueue_draft(&Draft { account_id: "a".into(), conversation_id: c.id.clone(), body: "ya".into(), created_by: "auto-draft".into(), ..Default::default() })
+        .unwrap();
+    s.edit_draft(&d.id, "ya friday works", "user").unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m2", "t1", now_millis() + 1_000, "also bring snacks")).unwrap();
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 0);
+    let mut mine = msg("m3", "t1", now_millis() + 2_000, "sent it myself");
+    mine.outbound = true;
+    s.ingest("a", AccountKind::Email, &mine).unwrap();
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 1);
+}
+
+#[test]
+fn mark_unread_flags_only_the_latest_inbound_message() {
+    let s = store();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "one")).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m2", "t1", 2, "two")).unwrap();
+    let mut mine = msg("m3", "t1", 3, "mine");
+    mine.outbound = true;
+    s.ingest("a", AccountKind::Email, &mine).unwrap();
+    let c = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    s.mark_read(&c.id, true).unwrap();
+    s.mark_read(&c.id, false).unwrap();
+    let (_, msgs) = s.conversation(&c.id).unwrap().unwrap();
+    let unread: Vec<&str> = msgs.iter().filter(|m| !m.read).map(|m| m.body.as_str()).collect();
+    assert_eq!(unread, vec!["two"]);
+}
+
+#[test]
+fn punctuation_only_terms_are_ignored_in_search() {
+    assert_eq!(crate::store::match_query("q3 - budget"), "\"q3\" AND \"budget\"*");
+    assert_eq!(crate::store::match_query("--"), "");
+}
+
+#[test]
+fn replying_marks_earlier_messages_read() {
+    let s = store();
+    s.ingest("a", AccountKind::Matrix, &msg("m1", "t1", 1, "one")).unwrap();
+    s.ingest("a", AccountKind::Matrix, &msg("m2", "t1", 2, "two")).unwrap();
+    let mut mine = msg("m3", "t1", 3, "mine");
+    mine.outbound = true;
+    s.ingest("a", AccountKind::Matrix, &mine).unwrap();
+    s.ingest("a", AccountKind::Matrix, &msg("m4", "t1", 4, "after")).unwrap();
+    let c = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let (_, msgs) = s.conversation(&c.id).unwrap().unwrap();
+    let unread: Vec<&str> = msgs.iter().filter(|m| !m.read).map(|m| m.body.as_str()).collect();
+    assert_eq!(unread, vec!["after"]);
+}

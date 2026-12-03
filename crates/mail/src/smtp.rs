@@ -173,6 +173,43 @@ pub fn encode_header_if_needed(text: &str) -> String {
     if text.is_ascii() { text.to_string() } else { format!("=?utf-8?B?{}?=", STANDARD.encode(text.as_bytes())) }
 }
 
+pub fn display_name(name: &str) -> String {
+    let name = header_safe(name);
+    if !name.is_ascii() {
+        return encode_header_if_needed(&name);
+    }
+    if name.chars().any(|c| "()<>[]:;@\\,.\"".contains(c)) {
+        return format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+    }
+    name
+}
+
+pub fn quoted_printable(body: &str) -> String {
+    const MAX: usize = 76;
+    let mut out = String::with_capacity(body.len() + body.len() / 8);
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    for (i, line) in normalized.split('\n').enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        let bytes = line.as_bytes();
+        let mut width = 0;
+        for (j, &b) in bytes.iter().enumerate() {
+            let last = j + 1 == bytes.len();
+            let literal = (b == b' ' || b == b'\t') && !last || (b'!'..=b'~').contains(&b) && b != b'=';
+            let token = if literal { char::from(b).to_string() } else { format!("={b:02X}") };
+            let room = if last { MAX } else { MAX - 1 };
+            if width + token.len() > room {
+                out.push_str("=\r\n");
+                width = 0;
+            }
+            out.push_str(&token);
+            width += token.len();
+        }
+    }
+    out
+}
+
 pub fn new_message_id() -> String {
     format!("<{}@omnibox.local>", uuid::Uuid::new_v4().to_string().to_uppercase())
 }
@@ -180,14 +217,14 @@ pub fn new_message_id() -> String {
 pub fn build_message(m: &OutgoingMessage<'_>, date: chrono::DateTime<chrono::Local>, message_id: &str) -> Vec<u8> {
     let list = |v: &[String]| v.iter().map(|s| header_safe(s)).collect::<Vec<_>>().join(", ");
     let mut headers = vec![
-        format!("From: {} <{}>", encode_header_if_needed(&header_safe(m.from_name)), header_safe(m.from_address)),
+        format!("From: {} <{}>", display_name(m.from_name), header_safe(m.from_address)),
         format!("To: {}", list(m.to)),
         format!("Subject: {}", encode_header_if_needed(&header_safe(m.subject))),
         format!("Date: {}", date.format("%a, %-d %b %Y %H:%M:%S %z")),
         format!("Message-ID: {}", header_safe(message_id)),
         "MIME-Version: 1.0".to_string(),
         "Content-Type: text/plain; charset=utf-8".to_string(),
-        "Content-Transfer-Encoding: 8bit".to_string(),
+        "Content-Transfer-Encoding: quoted-printable".to_string(),
     ];
     if !m.cc.is_empty() {
         headers.insert(2, format!("Cc: {}", list(m.cc)));
@@ -198,7 +235,7 @@ pub fn build_message(m: &OutgoingMessage<'_>, date: chrono::DateTime<chrono::Loc
     if !m.references.is_empty() {
         headers.push(format!("References: {}", m.references.iter().map(|s| header_safe(s)).collect::<Vec<_>>().join(" ")));
     }
-    let body = m.body.replace("\r\n", "\n").replace('\n', "\r\n");
+    let body = quoted_printable(m.body);
     format!("{}\r\n\r\n{body}", headers.join("\r\n")).into_bytes()
 }
 
@@ -240,7 +277,46 @@ mod tests {
         assert_eq!(lines[9], "In-Reply-To: <r2@x.test>");
         assert_eq!(lines[10], "References: <r1@x.test> <r2@x.test>");
         assert_eq!(body, "line1\r\nline2\r\nline3");
+        assert!(head.contains("Content-Transfer-Encoding: quoted-printable"));
         let parsed = crate::mime::parse(raw.as_bytes());
         assert_eq!(crate::mime::thread_key(&parsed), "<r1@x.test>");
+    }
+
+    #[test]
+    fn display_names_with_specials_are_quoted() {
+        assert_eq!(display_name("Me Example"), "Me Example");
+        assert_eq!(display_name("Li, Sheng"), "\"Li, Sheng\"");
+        assert_eq!(display_name(r#"A "B" \ C."#), r#""A \"B\" \\ C.""#);
+        assert_eq!(display_name("Zoë, Q"), "=?utf-8?B?Wm/DqywgUQ==?=");
+        let raw = format!("From: {} <a@example.test>\r\n\r\nx", display_name("Li, Sheng"));
+        let from = crate::mime::parse(raw.as_bytes()).addresses("from");
+        assert_eq!(from.len(), 1);
+        assert_eq!(from[0].display_name(), "Li, Sheng");
+    }
+
+    #[test]
+    fn body_is_quoted_printable_with_short_lines() {
+        let long = format!("{}ü end", "word ".repeat(400));
+        let body = format!("{long}\n=equals and trailing space \nclosing\t");
+        let encoded = quoted_printable(&body);
+        assert!(encoded.split("\r\n").all(|l| l.len() <= 76), "{encoded}");
+        assert!(encoded.is_ascii());
+        assert!(encoded.contains("=3Dequals"));
+        assert!(encoded.contains("space=20\r\n"));
+        assert!(encoded.ends_with("closing=09"));
+        let date = chrono::DateTime::parse_from_rfc3339("2026-11-03T10:05:09+00:00").unwrap().with_timezone(&chrono::Local);
+        let to = vec!["a@example.test".to_string()];
+        let m = OutgoingMessage {
+            from_name: "Me",
+            from_address: "me@example.test",
+            to: &to,
+            cc: &[],
+            subject: "s",
+            body: &body,
+            in_reply_to: None,
+            references: &[],
+        };
+        let parsed = crate::mime::parse(&build_message(&m, date, "<id@omnibox.local>"));
+        assert_eq!(parsed.text.replace("\r\n", "\n"), body.trim());
     }
 }

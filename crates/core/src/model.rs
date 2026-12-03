@@ -139,6 +139,7 @@ pub struct FeedItem {
     pub preview: String,
     pub preview_sender: String,
     pub last_outbound: bool,
+    pub faces: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

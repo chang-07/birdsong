@@ -4,20 +4,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use birdsong_core::{Account, Connector, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope};
+use birdsong_core::{Account, Connector, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, Store};
+use rusqlite::Connection;
 use notify::{EventKind, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-use super::{Reader, THREAD_TITLE_PREFIX, tapback_emoji};
+use super::{Chat, Item, Reader, THREAD_TITLE_PREFIX, tapback_emoji};
+use crate::contacts::ContactBook;
 use crate::avatars::AvatarDirectory;
 
 const FIRST_PASS: i64 = 40;
 const LIVE_PASS: i64 = 20;
+const PAGE: i64 = 200;
+const HIGH_WATER: &str = "high_water";
 const DEBOUNCE: Duration = Duration::from_millis(250);
 const SAFETY_POLL: Duration = Duration::from_secs(15);
 const RECEIPT_WINDOW_MS: i64 = 3 * 24 * 3600 * 1000;
+const ATTACH_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct SyncState {
@@ -25,6 +30,14 @@ struct SyncState {
     last_tapback: HashMap<String, i64>,
     reactions: HashMap<String, HashMap<String, BTreeMap<String, String>>>,
     receipts: HashMap<String, (i64, i64)>,
+    fingerprint: Option<(i64, i64)>,
+    unread: HashMap<String, i64>,
+    avatar_book: Option<Arc<ContactBook>>,
+    avatar_done: HashSet<String>,
+}
+
+fn chat_key(guid: &str) -> String {
+    format!("chat:{guid}")
 }
 
 struct Inner {
@@ -76,6 +89,26 @@ impl IMessageConnector {
         &self.inner.reader
     }
 
+    #[cfg(test)]
+    pub(crate) fn tracked_receipts(&self) -> usize {
+        self.inner.state.lock().receipts.len()
+    }
+
+    async fn confirm_attached(&self, chat_guid: &str, since: birdsong_core::Millis) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + ATTACH_WAIT;
+        loop {
+            let (inner, guid) = (self.inner.clone(), chat_guid.to_string());
+            let sent = tokio::task::spawn_blocking(move || inner.reader.sent_files_since(&guid, since)).await??;
+            if sent > 0 {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("Messages sent the message without the file. Try again, or drag the file into Messages");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     pub fn refresh(&self) {
         self.kick.notify_one();
     }
@@ -89,69 +122,186 @@ impl IMessageConnector {
 
 impl Inner {
     fn sync(&self, ctx: &Context, per_chat: i64) -> anyhow::Result<usize> {
-        let mut avatars: Vec<(String, Vec<u8>)> = Vec::new();
+        let db = self.reader.open()?;
+        let print = Reader::fingerprint(&db)?;
         let mut delivered = 0;
-        for chat in self.reader.chats(self.backfill_chats)? {
-            for h in &chat.participants {
-                if let Some(d) = self.reader.photo(h) {
-                    avatars.push((h.clone(), d));
+        let mut failure = None;
+        if self.state.lock().fingerprint != Some(print) {
+            let names = self.reader.contacts();
+            let high_water = ctx.cursor(HIGH_WATER).and_then(|v| v.parse::<i64>().ok());
+            let chats = Reader::chats_in(&db, &names, self.backfill_chats)?;
+            self.register_avatars(&names, &chats);
+            for chat in &chats {
+                match self.sync_chat(ctx, &db, &names, chat, per_chat, high_water) {
+                    Ok(n) => delivered += n,
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
                 }
+                self.apply_tapbacks(ctx, &db, &chat.guid);
             }
-            if let [only] = chat.participants.as_slice()
-                && let Some(d) = self.reader.photo(only)
-            {
-                avatars.push((chat.guid.clone(), d));
+            self.apply_unread(ctx, &chats);
+            if failure.is_none() {
+                if high_water != Some(print.0) {
+                    ctx.set_cursor(HIGH_WATER, &print.0.to_string());
+                }
+                self.state.lock().fingerprint = Some(print);
             }
-            let after = self.state.lock().last_row_id.get(&chat.guid).copied().unwrap_or(0);
-            let items = self.reader.messages(&chat.guid, per_chat, after)?;
-            let mut participants = chat.participants.clone();
-            participants.push(self.account.self_handle.clone());
-            let batch: Vec<IncomingMessage> = items
-                .iter()
-                .map(|m| IncomingMessage {
-                    external_id: m.guid.clone(),
-                    thread_key: chat.guid.clone(),
-                    thread_title: format!("{THREAD_TITLE_PREFIX}{}", chat.title),
-                    participants: participants.clone(),
-                    sender_name: m.sender_name.clone(),
-                    sender_handle: if m.from_me { self.account.self_handle.clone() } else { m.sender.clone() },
-                    sent_at: m.date,
-                    subject: None,
-                    body: m.text.clone(),
-                    outbound: m.from_me,
-                    read: m.read,
-                    attachments: m.attachments.clone(),
-                    html: None,
-                })
-                .collect();
-            delivered += ctx.deliver_batch(&batch);
-            if let Some(last) = items.last() {
-                self.state.lock().last_row_id.insert(chat.guid.clone(), after.max(last.row_id));
-            }
-            self.apply_tapbacks(ctx, &chat.guid);
         }
-        for (h, d) in avatars {
-            self.avatars.register_image(&h, d);
+        self.apply_receipts(ctx, &db);
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(delivered),
         }
-        self.apply_receipts(ctx);
+    }
+
+    fn sync_chat(
+        &self,
+        ctx: &Context,
+        db: &Connection,
+        names: &ContactBook,
+        chat: &Chat,
+        per_chat: i64,
+        high_water: Option<i64>,
+    ) -> anyhow::Result<usize> {
+        let mut delivered = 0;
+        let mut after = match (self.chat_cursor(ctx, &chat.guid), high_water) {
+            (Some(cursor), _) => cursor,
+            (None, seen) => {
+                let newest = Reader::page_in(db, names, &chat.guid, 0, per_chat, true)?;
+                delivered += self.deliver(ctx, chat, &newest.items)?;
+                let Some(seen) = seen else {
+                    if let Some(top) = newest.top {
+                        self.save_cursor(ctx, &chat.guid, top);
+                    }
+                    return Ok(delivered);
+                };
+                seen
+            }
+        };
+        loop {
+            let page = Reader::page_in(db, names, &chat.guid, after, PAGE, false)?;
+            delivered += self.deliver(ctx, chat, &page.items)?;
+            let Some(top) = page.top else { break };
+            after = after.max(top);
+            self.save_cursor(ctx, &chat.guid, after);
+            if i64::try_from(page.scanned).unwrap_or(i64::MAX) < PAGE {
+                break;
+            }
+        }
+        self.save_cursor(ctx, &chat.guid, after);
         Ok(delivered)
     }
 
-    fn apply_receipts(&self, ctx: &Context) {
+    fn chat_cursor(&self, ctx: &Context, guid: &str) -> Option<i64> {
+        if let Some(v) = self.state.lock().last_row_id.get(guid) {
+            return Some(*v);
+        }
+        let v = ctx.cursor(&chat_key(guid))?.parse::<i64>().ok()?;
+        self.state.lock().last_row_id.insert(guid.to_string(), v);
+        Some(v)
+    }
+
+    fn save_cursor(&self, ctx: &Context, guid: &str, row_id: i64) {
+        let prev = self.state.lock().last_row_id.insert(guid.to_string(), row_id);
+        if prev != Some(row_id) {
+            ctx.set_cursor(&chat_key(guid), &row_id.to_string());
+        }
+    }
+
+    fn deliver(&self, ctx: &Context, chat: &Chat, items: &[Item]) -> anyhow::Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut participants = chat.participants.clone();
+        participants.push(self.account.self_handle.clone());
+        let batch: Vec<IncomingMessage> = items
+            .iter()
+            .map(|m| IncomingMessage {
+                external_id: m.guid.clone(),
+                thread_key: chat.guid.clone(),
+                thread_title: format!("{THREAD_TITLE_PREFIX}{}", chat.title),
+                participants: participants.clone(),
+                sender_name: m.sender_name.clone(),
+                sender_handle: if m.from_me { self.account.self_handle.clone() } else { m.sender.clone() },
+                sent_at: m.date,
+                subject: None,
+                body: m.text.clone(),
+                outbound: m.from_me,
+                read: m.read,
+                attachments: m.attachments.clone(),
+                html: None,
+            })
+            .collect();
+        ctx.try_deliver_batch(&batch)
+    }
+
+    fn register_avatars(&self, names: &Arc<ContactBook>, chats: &[Chat]) {
+        let mut todo: Vec<(String, String)> = Vec::new();
+        {
+            let mut st = self.state.lock();
+            if !st.avatar_book.as_ref().is_some_and(|b| Arc::ptr_eq(b, names)) {
+                st.avatar_book = Some(names.clone());
+                st.avatar_done.clear();
+            }
+            for chat in chats {
+                for h in &chat.participants {
+                    if st.avatar_done.insert(h.clone()) {
+                        todo.push((h.clone(), h.clone()));
+                    }
+                }
+                if let [only] = chat.participants.as_slice()
+                    && st.avatar_done.insert(chat.guid.clone())
+                {
+                    todo.push((chat.guid.clone(), only.clone()));
+                }
+            }
+        }
+        for (key, handle) in todo {
+            if let Some(d) = names.photo(&handle) {
+                self.avatars.register_image(&key, d.to_vec());
+            }
+        }
+    }
+
+    fn apply_unread(&self, ctx: &Context, chats: &[Chat]) {
+        let read: Vec<String> = {
+            let mut st = self.state.lock();
+            chats
+                .iter()
+                .filter(|c| st.unread.insert(c.guid.clone(), c.unread) != Some(c.unread) && c.unread == 0)
+                .map(|c| c.guid.clone())
+                .collect()
+        };
+        let mut changed = false;
+        for guid in read {
+            if ctx.store.mark_read(&Store::identifier(&[&ctx.account_id, &guid]), true).is_ok() {
+                changed = true;
+            }
+        }
+        if changed {
+            ctx.poke();
+        }
+    }
+
+    fn apply_receipts(&self, ctx: &Context, db: &Connection) {
         let since = birdsong_core::now_millis() - RECEIPT_WINDOW_MS;
-        let Ok(rows) = self.reader.receipts(since) else { return };
+        let Ok(rows) = Reader::receipts_in(db, since) else { return };
         let fresh: Vec<(String, i64, i64)> = {
             let mut st = self.state.lock();
-            rows.into_iter()
+            let live: HashSet<&str> = rows.iter().map(|(g, _, _)| g.as_str()).collect();
+            st.receipts.retain(|g, _| live.contains(g.as_str()));
+            rows.iter()
                 .filter(|(guid, d, r)| st.receipts.insert(guid.clone(), (*d, *r)) != Some((*d, *r)))
+                .cloned()
                 .collect()
         };
         ctx.receipts(&fresh);
     }
 
-    fn apply_tapbacks(&self, ctx: &Context, chat_guid: &str) {
+    fn apply_tapbacks(&self, ctx: &Context, db: &Connection, chat_guid: &str) {
         let after = self.state.lock().last_tapback.get(chat_guid).copied().unwrap_or(0);
-        let Ok(events) = self.reader.tapbacks(chat_guid, after) else { return };
+        let Ok(events) = Reader::tapbacks_in(db, chat_guid, after) else { return };
         let Some(last) = events.last().map(|e| e.row_id) else { return };
         let mut updates: Vec<(String, Vec<String>)> = Vec::new();
         {
@@ -302,7 +452,9 @@ impl Connector for IMessageConnector {
         if !self.allow_send {
             anyhow::bail!("sending is disabled for this connector");
         }
+        let started = birdsong_core::now_millis();
         super::send::send_imessage_file(path, &conversation.external_id).await?;
+        self.confirm_attached(&conversation.external_id, started).await?;
         if let Some(c) = caption.filter(|c| !c.is_empty()) {
             super::send_imessage(c, &conversation.external_id).await?;
         }

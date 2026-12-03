@@ -8,7 +8,7 @@ mod tests;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow};
 use birdsong_core::{Attachment, Millis};
@@ -24,6 +24,7 @@ pub use send::{messages_running, send_imessage};
 
 pub const THREAD_TITLE_PREFIX: &str = "iMessage · ";
 pub const APPLE_EPOCH_UNIX: f64 = 978_307_200.0;
+const CONTACTS_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Chat {
@@ -84,7 +85,8 @@ pub fn tapback_emoji(kind: i64, custom: &str) -> Option<String> {
 }
 
 pub fn tapback_target(associated_guid: &str) -> String {
-    associated_guid.rsplit('/').next().unwrap_or(associated_guid).to_string()
+    let tail = associated_guid.rsplit('/').next().unwrap_or(associated_guid);
+    tail.strip_prefix("bp:").unwrap_or(tail).to_string()
 }
 
 fn clean_body(raw: String, attributed: Option<&[u8]>) -> String {
@@ -124,8 +126,23 @@ enum Contacts {
 pub struct Reader {
     path: PathBuf,
     source: Contacts,
-    loaded: Mutex<Option<Arc<ContactBook>>>,
+    loaded: Mutex<Option<(Instant, Arc<ContactBook>)>>,
+    contacts_ttl: Duration,
 }
+
+pub(crate) struct Page {
+    pub items: Vec<Item>,
+    pub top: Option<i64>,
+    pub scanned: usize,
+}
+
+const ITEM_QUERY: &str = "SELECT m.ROWID, m.guid, IFNULL(m.text,''), m.attributedBody, m.date, m.is_from_me, m.is_read,
+           IFNULL(h.id,''), m.cache_has_attachments, IFNULL(m.thread_originator_guid,'')
+    FROM chat c
+    JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
+    JOIN message m ON m.ROWID = cmj.message_id
+    LEFT JOIN handle h ON h.ROWID = m.handle_id
+    WHERE c.guid = ? AND m.ROWID > ? AND m.associated_message_type = 0";
 
 impl Default for Reader {
     fn default() -> Self {
@@ -139,11 +156,27 @@ impl Reader {
     }
 
     pub fn at(path: impl Into<PathBuf>, contacts_root: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), source: Contacts::Root(contacts_root.into()), loaded: Mutex::new(None) }
+        Self {
+            path: path.into(),
+            source: Contacts::Root(contacts_root.into()),
+            loaded: Mutex::new(None),
+            contacts_ttl: CONTACTS_TTL,
+        }
     }
 
     pub fn with_contacts(path: impl Into<PathBuf>, contacts: ContactBook) -> Self {
-        Self { path: path.into(), source: Contacts::Fixed(Arc::new(contacts)), loaded: Mutex::new(None) }
+        Self {
+            path: path.into(),
+            source: Contacts::Fixed(Arc::new(contacts)),
+            loaded: Mutex::new(None),
+            contacts_ttl: CONTACTS_TTL,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_contacts_ttl(mut self, ttl: Duration) -> Self {
+        self.contacts_ttl = ttl;
+        self
     }
 
     pub fn path(&self) -> &Path {
@@ -155,7 +188,14 @@ impl Reader {
             Contacts::Fixed(b) => b.clone(),
             Contacts::Root(root) => {
                 let mut slot = self.loaded.lock();
-                slot.get_or_insert_with(|| Arc::new(ContactBook::load(root))).clone()
+                if let Some((at, book)) = slot.as_ref()
+                    && at.elapsed() < self.contacts_ttl
+                {
+                    return book.clone();
+                }
+                let book = Arc::new(ContactBook::load(root));
+                *slot = Some((Instant::now(), book.clone()));
+                book
             }
         }
     }
@@ -195,19 +235,30 @@ impl Reader {
     pub fn chats(&self, limit: i64) -> anyhow::Result<Vec<Chat>> {
         let names = self.contacts();
         let db = self.open()?;
+        Self::chats_in(&db, &names, limit)
+    }
+
+    fn fingerprint(db: &Connection) -> anyhow::Result<(i64, i64)> {
+        let sql = "SELECT IFNULL(MAX(ROWID), 0),
+                   (SELECT COUNT(*) FROM message WHERE is_read = 0 AND is_from_me = 0) FROM message";
+        let rows = Self::rows(db, sql, &[], |r| Some((int(r, 0), int(r, 1))))?;
+        Ok(rows.first().copied().unwrap_or_default())
+    }
+
+    fn chats_in(db: &Connection, names: &ContactBook, limit: i64) -> anyhow::Result<Vec<Chat>> {
         let sql = "SELECT c.ROWID, c.guid, c.chat_identifier, IFNULL(c.display_name,''), IFNULL(c.service_name,''),
                    MAX(m.date), SUM(CASE WHEN m.is_read = 0 AND m.is_from_me = 0 THEN 1 ELSE 0 END)
             FROM chat c
             JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
             JOIN message m ON m.ROWID = cmj.message_id
             GROUP BY c.ROWID ORDER BY MAX(m.date) DESC LIMIT ?";
-        let raw = Self::rows(&db, sql, &[&limit], |r| {
+        let raw = Self::rows(db, sql, &[&limit], |r| {
             Some((int(r, 0), text(r, 1), text(r, 2), text(r, 3), text(r, 4), int(r, 5), int(r, 6)))
         })?;
         let mut out = Vec::with_capacity(raw.len());
         for (rowid, guid, identifier, display, service, date, unread) in raw {
             let handles = Self::rows(
-                &db,
+                db,
                 "SELECT h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id WHERE chj.chat_id = ?",
                 &[&rowid],
                 |r| Some(text(r, 0)),
@@ -237,7 +288,10 @@ impl Reader {
     }
 
     pub fn tapbacks(&self, chat_guid: &str, after_row_id: i64) -> anyhow::Result<Vec<Tapback>> {
-        let db = self.open()?;
+        Self::tapbacks_in(&self.open()?, chat_guid, after_row_id)
+    }
+
+    fn tapbacks_in(db: &Connection, chat_guid: &str, after_row_id: i64) -> anyhow::Result<Vec<Tapback>> {
         let sql = "SELECT m.ROWID, IFNULL(m.associated_message_guid,''), m.associated_message_type,
                    IFNULL(m.associated_message_emoji,''), m.is_from_me, IFNULL(h.id,'')
             FROM chat c
@@ -246,7 +300,7 @@ impl Reader {
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             WHERE c.guid = ? AND m.ROWID > ? AND m.associated_message_type BETWEEN 2000 AND 3999
             ORDER BY m.ROWID ASC";
-        Self::rows(&db, sql, &[&chat_guid, &after_row_id], |r| {
+        Self::rows(db, sql, &[&chat_guid, &after_row_id], |r| {
             Some(Tapback {
                 row_id: int(r, 0),
                 target: tapback_target(&text(r, 1)),
@@ -260,15 +314,20 @@ impl Reader {
     pub fn messages(&self, chat_guid: &str, limit: i64, after_row_id: i64) -> anyhow::Result<Vec<Item>> {
         let names = self.contacts();
         let db = self.open()?;
-        let sql = "SELECT m.ROWID, m.guid, IFNULL(m.text,''), m.attributedBody, m.date, m.is_from_me, m.is_read,
-                   IFNULL(h.id,''), m.cache_has_attachments, IFNULL(m.thread_originator_guid,'')
-            FROM chat c
-            JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
-            JOIN message m ON m.ROWID = cmj.message_id
-            LEFT JOIN handle h ON h.ROWID = m.handle_id
-            WHERE c.guid = ? AND m.ROWID > ? AND m.associated_message_type = 0
-            ORDER BY m.date DESC LIMIT ?";
-        let pending = Self::rows(&db, sql, &[&chat_guid, &after_row_id, &limit], |r| {
+        Ok(Self::page_in(&db, &names, chat_guid, after_row_id, limit, true)?.items)
+    }
+
+    fn page_in(
+        db: &Connection,
+        names: &ContactBook,
+        chat_guid: &str,
+        after_row_id: i64,
+        limit: i64,
+        newest: bool,
+    ) -> anyhow::Result<Page> {
+        let order = if newest { "m.date DESC" } else { "m.ROWID ASC" };
+        let sql = format!("{ITEM_QUERY} ORDER BY {order} LIMIT ?");
+        let mut pending = Self::rows(db, &sql, &[&chat_guid, &after_row_id, &limit], |r| {
             Some((
                 int(r, 0),
                 text(r, 1),
@@ -282,12 +341,17 @@ impl Reader {
                 text(r, 9),
             ))
         })?;
+        if newest {
+            pending.reverse();
+        }
+        let top = pending.iter().map(|p| p.0).max();
+        let scanned = pending.len();
         let home = dirs::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
         let mut out = Vec::with_capacity(pending.len());
-        for (rowid, guid, raw, attributed, date, from_me, is_read, handle, has_files, origin) in pending.into_iter().rev() {
+        for (rowid, guid, raw, attributed, date, from_me, is_read, handle, has_files, origin) in pending {
             let files = if has_files {
                 Self::rows(
-                    &db,
+                    db,
                     "SELECT IFNULL(a.transfer_name, a.filename), IFNULL(a.mime_type,''), a.total_bytes, IFNULL(a.filename,'')
                      FROM message_attachment_join maj JOIN attachment a ON a.ROWID = maj.attachment_id
                      WHERE maj.message_id = ?",
@@ -315,7 +379,7 @@ impl Reader {
                 continue;
             }
             if !origin.is_empty()
-                && let Some((who, quoted)) = Self::original(&db, &origin, &names)
+                && let Some((who, quoted)) = Self::original(db, &origin, names)
             {
                 body = birdsong_core::text::with_reply(&body, &who, &quoted);
             }
@@ -332,7 +396,7 @@ impl Reader {
                 attachments: files,
             });
         }
-        Ok(out)
+        Ok(Page { items: out, top, scanned })
     }
 
     fn original(db: &Connection, guid: &str, names: &ContactBook) -> Option<(String, String)> {
@@ -351,10 +415,13 @@ impl Reader {
     }
 
     pub fn receipts(&self, since: Millis) -> anyhow::Result<Vec<(String, Millis, Millis)>> {
-        let db = self.open()?;
+        Self::receipts_in(&self.open()?, since)
+    }
+
+    fn receipts_in(db: &Connection, since: Millis) -> anyhow::Result<Vec<(String, Millis, Millis)>> {
         let since = apple_date_raw(since);
         Self::rows(
-            &db,
+            db,
             "SELECT guid, date_delivered, date_read FROM message
              WHERE is_from_me = 1 AND date > ? AND (date_delivered > 0 OR date_read > 0)",
             &[&since],
@@ -366,6 +433,22 @@ impl Reader {
                 Some((text(r, 0), at(1), at(2)))
             },
         )
+    }
+
+    pub fn sent_files_since(&self, chat_guid: &str, since: Millis) -> anyhow::Result<i64> {
+        let db = self.open()?;
+        let since = apple_date_raw(since);
+        let n = Self::rows(
+            &db,
+            "SELECT COUNT(*) FROM message m
+             JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+             JOIN chat c ON c.ROWID = cmj.chat_id
+             JOIN message_attachment_join maj ON maj.message_id = m.ROWID
+             WHERE c.guid = ? AND m.is_from_me = 1 AND m.date >= ?",
+            &[&chat_guid, &since],
+            |r| Some(int(r, 0)),
+        )?;
+        Ok(n.first().copied().unwrap_or(0))
     }
 
     pub fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Item>> {

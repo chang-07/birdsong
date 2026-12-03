@@ -177,9 +177,20 @@ impl Palette {
                 this.refilter(cx);
             }
         })];
-        let chats = if scope == Scope::Chats { all_chats(&model.read(cx).store) } else { vec![] };
+        if scope == Scope::Chats {
+            let store = model.read(cx).store.clone();
+            let task = cx.background_executor().spawn(async move { all_chats(&store) });
+            cx.spawn(async move |this, cx| {
+                let chats = task.await;
+                let _ = this.update(cx, |p, cx| {
+                    p.chats = chats;
+                    p.refilter(cx);
+                });
+            })
+            .detach();
+        }
         let mut p =
-            Self { model, scope, chats, input, entries: vec![], index: 0, scroll: UniformListScrollHandle::new(), _subs: subs };
+            Self { model, scope, chats: vec![], input, entries: vec![], index: 0, scroll: UniformListScrollHandle::new(), _subs: subs };
         p.refilter(cx);
         p
     }

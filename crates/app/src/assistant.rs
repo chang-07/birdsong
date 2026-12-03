@@ -394,6 +394,45 @@ pub fn decode_history(data: &[u8]) -> Vec<Session> {
     serde_json::from_slice(data).unwrap_or_default()
 }
 
+struct Finished {
+    stdout: String,
+    stderr: String,
+    status: ExitStatus,
+}
+
+fn output_within(mut cmd: Command, limit: std::time::Duration) -> Result<Finished, String> {
+    use std::io::Read;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Claude took longer than {} seconds and was stopped.", limit.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    Ok(Finished { stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default(), status })
+}
+
+const PLAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+const TOOLS_LIMIT: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub fn run_plain(prompt: &str) -> Result<String, String> {
     let Some(claude) = claude_path() else { return Err("Claude Code isn't installed.".into()) };
     let args: Vec<String> = [
@@ -411,10 +450,10 @@ pub fn run_plain(prompt: &str) -> Result<String, String> {
     ]
     .map(String::from)
     .to_vec();
-    let out = command(&claude, &args).stdout(Stdio::piped()).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let out = output_within(command(&claude, &args), PLAIN_LIMIT)?;
+    let text = out.stdout.trim().to_string();
     if !out.status.success() || text.is_empty() {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = out.stderr.trim().to_string();
         return Err(if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg });
     }
     Ok(text)
@@ -424,18 +463,51 @@ pub fn run_oneshot(prompt: &str) -> Result<String, String> {
     let (Some(claude), Some(omnibox)) = (claude_path(), omnibox_path()) else {
         return Err("Claude Code or the omnibox CLI isn't installed.".into());
     };
-    let out = command(&claude, &oneshot_args(prompt, &omnibox.to_string_lossy()))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let out = output_within(command(&claude, &oneshot_args(prompt, &omnibox.to_string_lossy())), TOOLS_LIMIT)?;
+    let text = out.stdout.trim().to_string();
     let code = exit_code(out.status);
     if code != 0 || text.is_empty() {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = out.stderr.trim().to_string();
         return Err(if msg.is_empty() { format!("Claude stopped (exit {code}).") } else { msg });
     }
     Ok(text)
+}
+
+pub fn turn_args(prompt: &str, omnibox: &str, resume: Option<&str>, system: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", prompt, "--output-format", "json"].map(String::from).to_vec();
+    let mut common = common_args(omnibox);
+    if let Some(i) = common.iter().position(|a| a == "--append-system-prompt")
+        && let Some(v) = common.get_mut(i + 1)
+    {
+        *v = format!("{SYSTEM_PROMPT}\n\n{system}");
+    }
+    args.extend(common);
+    args.extend(["--disallowedTools".to_string(), "mcp__omnibox__mark_read".to_string()]);
+    if let Some(sid) = resume {
+        args.extend(["--resume".to_string(), sid.to_string()]);
+    }
+    args
+}
+
+pub fn parse_turn(stdout: &str) -> Option<(String, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
+    if v.get("is_error").and_then(serde_json::Value::as_bool) == Some(true) {
+        return None;
+    }
+    let text = v.get("result")?.as_str()?.trim().to_string();
+    let sid = v.get("session_id").and_then(serde_json::Value::as_str).map(str::to_string);
+    (!text.is_empty()).then_some((text, sid))
+}
+
+pub fn run_turn(prompt: &str, resume: Option<&str>, system: &str) -> Result<(String, Option<String>), String> {
+    let (Some(claude), Some(omnibox)) = (claude_path(), omnibox_path()) else {
+        return Err("Claude Code or the omnibox CLI isn't installed.".into());
+    };
+    let out = output_within(command(&claude, &turn_args(prompt, &omnibox.to_string_lossy(), resume, system)), TOOLS_LIMIT)?;
+    parse_turn(&out.stdout).ok_or_else(|| {
+        let msg = out.stderr.trim().to_string();
+        if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg }
+    })
 }
 
 enum RunMsg {

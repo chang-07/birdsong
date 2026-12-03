@@ -25,6 +25,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/Omnibox"
 cp "$(dirname "$BINARY")/OmniboxCLI" "$APP/Contents/MacOS/OmniboxCLI"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 # Sign with a stable identity so macOS keeps Full Disk Access and keychain

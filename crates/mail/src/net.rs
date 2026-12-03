@@ -37,6 +37,8 @@ pub const MAX_LINE: usize = 16 << 20;
 pub const MAX_LITERAL: usize = 256 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 fn tls_config() -> NetResult<Arc<ClientConfig>> {
     static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
@@ -99,6 +101,11 @@ async fn handshake(tcp: TcpStream, host: &str) -> NetResult<MailStream> {
     Ok(MailStream::Tls(Box::new(tls)))
 }
 
+fn enable_keepalive(tcp: &TcpStream) -> std::io::Result<()> {
+    let params = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE).with_interval(KEEPALIVE_INTERVAL);
+    socket2::SockRef::from(tcp).set_tcp_keepalive(&params)
+}
+
 /// Buffered socket serving CRLF lines and exact byte counts, shared by IMAP and SMTP.
 pub struct LineConn {
     stream: Option<MailStream>,
@@ -121,6 +128,7 @@ impl LineConn {
             .map_err(|_| NetError::Timeout(format!("a connection to {host}:{port}")))?
             .map_err(|e| NetError::Message(format!("could not reach {host}:{port}: {e}")))?;
         let _ = tcp.set_nodelay(true);
+        let _ = enable_keepalive(&tcp);
         let stream = match security {
             Security::Tls => handshake(tcp, host).await?,
             Security::StartTls => MailStream::Plain(tcp),
@@ -261,5 +269,20 @@ impl LineConn {
         if let Some(mut s) = self.stream.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), s.shutdown()).await;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sockets_use_keepalive() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = LineConn::connect("127.0.0.1", port, Security::Plain).await.unwrap();
+        let Some(MailStream::Plain(tcp)) = &conn.stream else { panic!("expected a plain stream") };
+        assert!(socket2::SockRef::from(tcp).keepalive().unwrap());
     }
 }

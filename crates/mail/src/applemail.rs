@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
 use async_trait::async_trait;
@@ -18,6 +18,8 @@ const BATCH: i64 = 500;
 const CURSOR: &str = "applemail.rowid";
 const INBOXES: [&str; 1] = ["inbox"];
 const SENT: [&str; 4] = ["sent", "sent items", "sent messages", "sent mail"];
+const REINDEX_EVERY: Duration = Duration::from_secs(60);
+const HOLD_MISSING: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
@@ -110,11 +112,18 @@ fn select(db: &Connection, tail: &str, params: &[&dyn rusqlite::ToSql]) -> anyho
 pub struct Reader {
     root: PathBuf,
     files: Mutex<HashMap<i64, PathBuf>>,
+    last_reindex: Mutex<Option<Instant>>,
+}
+
+#[derive(Debug, Default)]
+pub struct SyncState {
+    pub unread_seen: HashMap<i64, i64>,
+    pub missing_since: HashMap<i64, Instant>,
 }
 
 impl Reader {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, files: Mutex::new(HashMap::new()) }
+        Self { root, files: Mutex::new(HashMap::new()), last_reindex: Mutex::new(None) }
     }
 
     pub fn index_path(&self) -> PathBuf {
@@ -171,8 +180,7 @@ impl Reader {
         let hits = select(&db, "g.message_id_header IN (?1, ?2) ORDER BY m.ROWID DESC LIMIT 5", &[&wanted, &format!("<{wanted}>")])?;
         let Some(row) = hits.into_iter().next() else { return Ok(None) };
         let folder = folders.get(&row.mailbox).copied().unwrap_or(Folder::Inbox);
-        let mut reindexed = false;
-        let source = self.source(row.rowid, &mut reindexed);
+        let source = self.source(row.rowid);
         Ok(Some((row, folder, source)))
     }
 
@@ -209,6 +217,13 @@ impl Reader {
     }
 
     fn reindex(&self) {
+        {
+            let mut last = self.last_reindex.lock();
+            if last.is_some_and(|at| at.elapsed() < REINDEX_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
         let mut files = HashMap::new();
         let mut stack = vec![self.root.clone()];
         while let Some(dir) = stack.pop() {
@@ -233,11 +248,10 @@ impl Reader {
         *self.files.lock() = files;
     }
 
-    pub fn source(&self, rowid: i64, reindexed: &mut bool) -> Option<Vec<u8>> {
+    pub fn source(&self, rowid: i64) -> Option<Vec<u8>> {
         let mut path = self.files.lock().get(&rowid).cloned();
-        if path.is_none() && !*reindexed {
+        if path.is_none() {
             self.reindex();
-            *reindexed = true;
             path = self.files.lock().get(&rowid).cloned();
         }
         let data = std::fs::read(path?).ok()?;
@@ -287,7 +301,7 @@ impl AppleMailConnector {
         Self { account, reader: Arc::new(Reader::new(root)), ctx: Mutex::new(None) }
     }
 
-    pub fn sync_once(reader: &Reader, ctx: &Context, unread_seen: &mut HashMap<i64, i64>) -> anyhow::Result<usize> {
+    pub fn sync_once(reader: &Reader, ctx: &Context, state: &mut SyncState) -> anyhow::Result<usize> {
         let db = reader.open()?;
         let folders = reader.folders(&db)?;
         let since = chrono::Utc::now().timestamp() - INITIAL_DAYS * 86_400;
@@ -295,22 +309,29 @@ impl AppleMailConnector {
         let rows = reader.rows(&db, &folders, after, since)?;
         let rowids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
         let recipients = reader.recipients(&db, &rowids)?;
-        let mut reindexed = false;
-        let batch: Vec<IncomingMessage> = rows
-            .iter()
-            .filter_map(|r| {
-                let folder = *folders.get(&r.mailbox)?;
-                let source = reader.source(r.rowid, &mut reindexed);
-                Some(to_incoming(r, folder, source.as_deref(), recipients.get(&r.rowid).map(Vec::as_slice).unwrap_or(&[])))
-            })
-            .collect();
-        let delivered = ctx.deliver_batch(&batch);
-        if let Some(max) = rowids.iter().max().copied().or(after).or(Some(0)) {
+        let mut batch: Vec<IncomingMessage> = Vec::with_capacity(rows.len());
+        let mut cursor = after;
+        for r in &rows {
+            let Some(folder) = folders.get(&r.mailbox).copied() else { continue };
+            let source = reader.source(r.rowid);
+            if source.is_none() && after.is_some() {
+                let first = *state.missing_since.entry(r.rowid).or_insert_with(Instant::now);
+                if first.elapsed() < HOLD_MISSING {
+                    break;
+                }
+            }
+            state.missing_since.remove(&r.rowid);
+            batch.push(to_incoming(r, folder, source.as_deref(), recipients.get(&r.rowid).map(Vec::as_slice).unwrap_or(&[])));
+            cursor = Some(r.rowid);
+        }
+        let delivered = ctx.try_deliver_batch(&batch)?;
+        if let Some(max) = cursor.or(after.is_none().then_some(0)) {
             ctx.set_cursor(CURSOR, &max.to_string());
+            state.missing_since.retain(|id, _| *id > max);
         }
         let mut changed = false;
         for (conv, unread) in reader.unread_by_conversation(&db, &folders, since)? {
-            if unread_seen.insert(conv, unread) != Some(unread) && unread == 0 {
+            if state.unread_seen.insert(conv, unread) != Some(unread) && unread == 0 {
                 let id = Store::identifier(&[&ctx.account_id, &thread_key(conv, None, 0)]);
                 if ctx.store.mark_read(&id, true).is_ok() {
                     changed = true;
@@ -337,7 +358,7 @@ impl Connector for AppleMailConnector {
     async fn run(&self, ctx: Context) -> anyhow::Result<()> {
         *self.ctx.lock() = Some(ctx.clone());
         ctx.status(ConnectorState::Connecting, None);
-        let mut seen: HashMap<i64, i64> = HashMap::new();
+        let mut seen = SyncState::default();
         loop {
             let reader = self.reader.clone();
             let c = ctx.clone();
@@ -572,8 +593,7 @@ mod tests {
         let rows = reader.rows(&db, &folders, None, 0).unwrap();
         assert_eq!(rows.iter().map(|r| r.rowid).collect::<Vec<_>>(), vec![10, 11]);
         let rcpt = reader.recipients(&db, &[10, 11]).unwrap();
-        let mut reindexed = false;
-        let src = reader.source(10, &mut reindexed);
+        let src = reader.source(10);
         let inbound = to_incoming(&rows[0], Folder::Inbox, src.as_deref(), &rcpt[&10]);
         assert_eq!(inbound.external_id, "m1@example.com");
         assert_eq!(inbound.thread_key, "applemail:77");
@@ -581,7 +601,7 @@ mod tests {
         assert_eq!(inbound.body, "are you free thursday for lunch?");
         assert!(!inbound.outbound && !inbound.read);
         assert_eq!(inbound.participants, vec!["me@example.com".to_string(), "sam@example.com".into()]);
-        let sent = to_incoming(&rows[1], Folder::Sent, reader.source(11, &mut reindexed).as_deref(), &rcpt[&11]);
+        let sent = to_incoming(&rows[1], Folder::Sent, reader.source(11).as_deref(), &rcpt[&11]);
         assert_eq!(sent.thread_key, "applemail:77");
         assert!(sent.outbound && sent.read);
         assert_eq!(sent.subject.as_deref(), Some("Re: Lunch Thursday?"));
@@ -609,10 +629,9 @@ mod tests {
         let rows = reader.rows(&db, &folders, None, since).unwrap();
         let ids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
         let rcpt = reader.recipients(&db, &ids).unwrap();
-        let mut reindexed = false;
         let msgs: Vec<IncomingMessage> = rows
             .iter()
-            .map(|r| to_incoming(r, folders[&r.mailbox], reader.source(r.rowid, &mut reindexed).as_deref(), rcpt.get(&r.rowid).map(Vec::as_slice).unwrap_or(&[])))
+            .map(|r| to_incoming(r, folders[&r.mailbox], reader.source(r.rowid).as_deref(), rcpt.get(&r.rowid).map(Vec::as_slice).unwrap_or(&[])))
             .collect();
         let threads: BTreeSet<&str> = msgs.iter().map(|m| m.thread_key.as_str()).collect();
         let with_body = msgs.iter().filter(|m| !m.body.trim().is_empty()).count();
@@ -624,6 +643,77 @@ mod tests {
             "folders={} rows={} threads={} body={} html={} outbound={} unread={} message_ids={} files_indexed={} took={:?}",
             folders.len(), msgs.len(), threads.len(), with_body, html, out, unread, ids_ok, reader.files.lock().len(), started.elapsed()
         );
+    }
+
+    fn harness(dir: &Path) -> (Arc<Store>, Context, tokio::sync::mpsc::UnboundedReceiver<birdsong_core::EngineEvent>) {
+        let store = Arc::new(Store::open(dir.join("store.db")).unwrap());
+        let account = Account {
+            id: "applemail".into(),
+            kind: birdsong_core::AccountKind::Email,
+            label: "Apple Mail".into(),
+            self_handle: "me@example.com".into(),
+            color_hex: String::new(),
+        };
+        store.upsert_account(&account).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = Context::new(store.clone(), &account, tx);
+        (store, ctx, rx)
+    }
+
+    #[test]
+    fn failed_store_write_holds_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let (_store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let raw = Connection::open(dir.path().join("store.db")).unwrap();
+        raw.execute_batch("CREATE TRIGGER fail_ingest BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+            .unwrap();
+        let mut state = SyncState::default();
+        assert!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).is_err());
+        assert_eq!(ctx.cursor(CURSOR), None);
+        raw.execute_batch("DROP TRIGGER fail_ingest;").unwrap();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 2);
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("11"));
+    }
+
+    #[test]
+    fn rows_without_a_file_are_held_back() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let (store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let mut state = SyncState::default();
+        AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap();
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("11"));
+
+        let index = Connection::open(dir.path().join("MailData/Envelope Index")).unwrap();
+        index
+            .execute_batch(
+                "INSERT INTO message_global_data VALUES (4, '<m4@example.com>'), (5, '<m5@example.com>');
+                 INSERT INTO messages VALUES (13, 79, 1, 1, '', 1, 1, strftime('%s','now'), 0, 0, 0, 4);
+                 INSERT INTO messages VALUES (14, 80, 1, 1, '', 1, 1, strftime('%s','now'), 0, 0, 0, 5);",
+            )
+            .unwrap();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0);
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("11"));
+        assert!(state.missing_since.contains_key(&13));
+
+        let msgs = dir.path().join("A/INBOX.mbox/U/Data/Messages");
+        let mime = "Message-ID: <m4@example.com>\r\nFrom: sam@example.com\r\nSubject: Full\r\n\r\nthe full body\r\n";
+        std::fs::write(msgs.join("13.emlx"), format!("{}\n{mime}", mime.len())).unwrap();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0, "reindex is rate limited");
+        *reader.last_reindex.lock() = None;
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("13"));
+        let conv = store.conversation_by_external("applemail", "applemail:79").unwrap().unwrap();
+        let (_, stored) = store.conversation(&conv.id).unwrap().unwrap();
+        assert_eq!(stored[0].body, "the full body");
+
+        *state.missing_since.get_mut(&14).unwrap() -= HOLD_MISSING;
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("14"));
+        assert!(state.missing_since.is_empty());
     }
 
     #[test]

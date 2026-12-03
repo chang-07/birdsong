@@ -144,7 +144,11 @@ pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&Sou
         }
         None => initials_disc(name, handle, size).into_any_element(),
     };
-    div().size(px(size)).flex_none().relative().child(face).children(badge.filter(|b| b.glyph != "@").map(|b| {
+    div().size(px(size)).flex_none().relative().child(face).children(badge_dot(t, size, badge))
+}
+
+fn badge_dot(t: &Theme, size: f32, badge: Option<&SourceInfo>) -> Option<Div> {
+    badge.filter(|b| b.glyph != "@").map(|b| {
         let s = (size * 0.42).max(11.);
         div()
             .absolute()
@@ -155,7 +159,43 @@ pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&Sou
             .bg(hex(&b.color))
             .border_2()
             .border_color(t.page)
-    }))
+    })
+}
+
+pub fn chat_avatar(t: &Theme, title: &str, external_id: &str, faces: &[(String, String)], size: f32, badge: Option<&SourceInfo>) -> AnyElement {
+    if faces.is_empty() || lookup(external_id).is_some() {
+        return avatar(t, title, external_id, size, badge).into_any_element();
+    }
+    let mut ranked: Vec<&(String, String)> = faces.iter().collect();
+    ranked.sort_by_key(|(handle, _)| lookup(handle).is_none());
+    let (Some(first), second) = (ranked.first(), ranked.get(1)) else {
+        return avatar(t, title, external_id, size, badge).into_any_element();
+    };
+    if lookup(&first.0).is_none() {
+        return avatar(t, title, external_id, size, badge).into_any_element();
+    }
+    let Some(second) = second else {
+        return avatar(t, &first.1, &first.0, size, badge).into_any_element();
+    };
+    let small = (size * 0.68).round();
+    let ring = (size * 0.06).max(1.5);
+    div()
+        .size(px(size))
+        .flex_none()
+        .relative()
+        .child(div().absolute().left_0().top_0().child(avatar(t, &first.1, &first.0, small, None)))
+        .child(
+            div()
+                .absolute()
+                .right(px(-ring))
+                .bottom(px(-ring))
+                .p(px(ring))
+                .rounded_full()
+                .bg(t.page)
+                .child(avatar(t, &second.1, &second.0, small, None)),
+        )
+        .children(badge_dot(t, size, badge))
+        .into_any_element()
 }
 
 #[cfg(test)]

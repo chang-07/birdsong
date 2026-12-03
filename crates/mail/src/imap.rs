@@ -63,6 +63,7 @@ macro_rules! re {
 
 re!(EXISTS, r"^\* (\d+) EXISTS");
 re!(UIDVALIDITY, r"UIDVALIDITY (\d+)");
+re!(UIDNEXT, r"UIDNEXT (\d+)");
 re!(UID, r"UID (\d+)");
 re!(FLAGS, r"FLAGS \(([^)]*)\)");
 
@@ -75,12 +76,13 @@ pub struct ImapClient {
     tag: u32,
     pub exists: u32,
     pub uid_validity: String,
+    pub uid_next: Option<u32>,
 }
 
 impl ImapClient {
     pub async fn connect(host: &str, port: u16, security: Security) -> ImapResult<Self> {
         let conn = LineConn::connect(host, port, security).await?;
-        let mut client = Self { conn, tag: 0, exists: 0, uid_validity: String::new() };
+        let mut client = Self { conn, tag: 0, exists: 0, uid_validity: String::new(), uid_next: None };
         let greeting = client.conn.read_line().await?;
         if !(greeting.starts_with("* OK") || greeting.starts_with("* PREAUTH")) {
             return err(format!("unexpected greeting: {}", truncate(&greeting)));
@@ -134,7 +136,11 @@ impl ImapClient {
         if !r.is_ok() {
             return err(format!("could not open {mailbox}: {}", r.text));
         }
+        self.uid_next = None;
         for line in &r.untagged {
+            if let Some(n) = capture(&UIDNEXT, &line.text) {
+                self.uid_next = n.parse().ok();
+            }
             if let Some(n) = capture(&EXISTS, &line.text) {
                 self.exists = n.parse().unwrap_or(0);
             }
@@ -152,6 +158,20 @@ impl ImapClient {
             return err(format!("fetch failed: {}", r.text));
         }
         Ok(parse_fetch(r.untagged))
+    }
+
+    pub async fn last_uid(&mut self) -> ImapResult<u32> {
+        if let Some(next) = self.uid_next {
+            return Ok(next.saturating_sub(1));
+        }
+        if self.exists == 0 {
+            return Ok(0);
+        }
+        let r = self.execute("FETCH * (UID)").await?;
+        if !r.is_ok() {
+            return err(format!("fetch failed: {}", r.text));
+        }
+        Ok(r.untagged.iter().filter_map(|l| capture(&UID, &l.text)?.parse::<u32>().ok()).max().unwrap_or(0))
     }
 
     pub async fn uid_search(&mut self, criteria: &str) -> ImapResult<Vec<u32>> {

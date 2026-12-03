@@ -54,15 +54,33 @@ impl Store {
     }
 
     fn migrate(c: &Connection) -> Result<()> {
+        c.execute_batch("DROP TRIGGER IF EXISTS messages_fts_au;")?;
         c.execute_batch(SCHEMA)?;
-        for alter in [
-            "ALTER TABLE outbox ADD COLUMN envelope TEXT",
-            "ALTER TABLE messages ADD COLUMN html TEXT",
-            "ALTER TABLE messages ADD COLUMN reactions TEXT",
-            "ALTER TABLE messages ADD COLUMN delivered_at INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE messages ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0",
+        for (table, column, def) in [
+            ("outbox", "envelope", "TEXT"),
+            ("outbox", "edited_at", "INTEGER"),
+            ("messages", "html", "TEXT"),
+            ("messages", "reactions", "TEXT"),
+            ("messages", "delivered_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("messages", "read_at", "INTEGER NOT NULL DEFAULT 0"),
         ] {
-            let _ = c.execute(alter, []);
+            let exists: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+                params![table, column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"), [])?;
+            }
+        }
+        c.execute_batch("CREATE INDEX IF NOT EXISTS idx_msg_sent ON messages(sent_at);")?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version < 1 {
+            c.execute_batch(
+                "UPDATE messages SET read = 1 WHERE read = 0 AND outbound = 0 AND sent_at <=
+                   (SELECT MAX(o.sent_at) FROM messages o WHERE o.conversation_id = messages.conversation_id AND o.outbound = 1);
+                 PRAGMA user_version = 1;",
+            )?;
         }
         Ok(())
     }
@@ -195,7 +213,10 @@ impl Store {
             m.html
         ])?;
 
-        if !m.outbound {
+        if m.outbound {
+            c.prepare_cached("UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0 AND outbound = 0 AND sent_at <= ?2")?
+                .execute(params![conversation_id, m.sent_at])?;
+        } else {
             c.prepare_cached("UPDATE conversations SET archived = 0 WHERE id = ?1")?.execute([&conversation_id])?;
         }
         Self::merge_participants(c, &conversation_id, &m.participants)?;
@@ -237,7 +258,13 @@ impl Store {
             "SELECT c.*, a.label AS account_label, a.color AS account_color,
                (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0) AS unread_count,
                substr(l.body, 1, 600) AS preview, l.sender_name AS preview_sender,
-               COALESCE(l.outbound, 0) AS last_outbound
+               COALESCE(l.outbound, 0) AS last_outbound,
+               (SELECT json_group_array(json_array(f.sender_handle, f.sender_name)) FROM (
+                  SELECT sender_handle, sender_name, MAX(sent_at) AS at FROM (
+                    SELECT sender_handle, sender_name, sent_at FROM messages
+                    WHERE conversation_id = c.id AND outbound = 0 AND sender_handle != ''
+                    ORDER BY sent_at DESC LIMIT 40)
+                  GROUP BY sender_handle ORDER BY at DESC LIMIT 3) f) AS faces
              FROM conversations c
              JOIN accounts a ON a.id = c.account_id
              LEFT JOIN messages l ON l.rowid = (
@@ -257,9 +284,24 @@ impl Store {
                     preview: one_line(&r.get::<_, Option<String>>("preview")?.unwrap_or_default()),
                     preview_sender: r.get::<_, Option<String>>("preview_sender")?.unwrap_or_default(),
                     last_outbound: r.get::<_, i64>("last_outbound")? != 0,
+                    faces: r
+                        .get::<_, Option<String>>("faces")?
+                        .and_then(|j| serde_json::from_str(&j).ok())
+                        .unwrap_or_default(),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn conversation_meta(&self, id: &str) -> Result<Option<Conversation>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT c.*, (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0)
+                   AS unread_count FROM conversations c WHERE c.id = ?1",
+            )?
+            .query_row([id], conversation_row)
+            .optional()?)
         })
     }
 
@@ -373,7 +415,14 @@ impl Store {
     }
 
     pub fn mark_read(&self, conversation_id: &str, read: bool) -> Result<()> {
-        self.exec("UPDATE messages SET read = ?1 WHERE conversation_id = ?2 AND read != ?1", params![read, conversation_id])
+        if read {
+            return self.exec("UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0", params![conversation_id]);
+        }
+        self.exec(
+            "UPDATE messages SET read = 0 WHERE id = (SELECT id FROM messages WHERE conversation_id = ?1 AND outbound = 0
+                                                      ORDER BY sent_at DESC LIMIT 1)",
+            params![conversation_id],
+        )
     }
 
     pub fn set_archived(&self, conversation_id: &str, archived: bool) -> Result<()> {
@@ -432,6 +481,17 @@ impl Store {
             c.prepare_cached("UPDATE messages SET reactions = ?1 WHERE account_id = ?2 AND external_id = ?3")?
                 .execute(params![encoded, account_id, external_id])?;
             Ok(Some(conv))
+        })
+    }
+
+    pub fn inbound_since(&self, since: Millis, except_account: &str) -> Result<i64> {
+        self.write(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id
+                 WHERE m.sent_at > ?1 AND m.outbound = 0 AND c.muted = 0 AND c.archived = 0 AND m.account_id <> ?2",
+                params![since, except_account],
+                |r| r.get(0),
+            )?)
         })
     }
 
@@ -547,14 +607,14 @@ impl Store {
 
     pub fn delete_account(&self, id: &str) -> Result<()> {
         self.write(|c| {
-            c.execute("DELETE FROM sync_state WHERE account_id = ?1", [id])?;
-            c.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+            let tx = c.unchecked_transaction()?;
+            tx.execute("DELETE FROM sync_state WHERE account_id = ?1", [id])?;
+            tx.execute("DELETE FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'approved')", [id])?;
+            tx.execute("DELETE FROM pending_decryption WHERE account_id = ?1", [id])?;
+            tx.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
+            tx.commit()?;
             Ok(())
         })
-    }
-
-    pub fn execute_raw(&self, sql: &str) -> Result<()> {
-        self.write(|c| Ok(c.execute_batch(sql)?))
     }
 
     fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<()> {
@@ -616,7 +676,7 @@ pub fn match_query(raw: &str) -> String {
     let lower = raw.to_lowercase();
     let terms: Vec<String> = lower
         .split(|ch: char| !(ch.is_alphanumeric() || "@._-".contains(ch)))
-        .filter(|t| !t.is_empty())
+        .filter(|t| t.chars().any(char::is_alphanumeric))
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
     let Some((last, rest)) = terms.split_last() else { return String::new() };

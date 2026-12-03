@@ -1,7 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use birdsong_core::Attachment;
 use parking_lot::{Mutex, RwLock};
@@ -11,13 +11,15 @@ use url::Url;
 use crate::ssss;
 
 const MAX_MEDIA: usize = 200 * 1024 * 1024;
+const FAILURE_TTL: Duration = Duration::from_secs(60);
 
 static TOKENS: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
-static FAILED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static FAILED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static INFLIGHT: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("Birdsong")
         .build()
@@ -80,15 +82,63 @@ pub fn cached_path(att: &Attachment) -> Option<PathBuf> {
     file.is_file().then_some(file)
 }
 
+pub(crate) fn quarantine_value(now: std::time::SystemTime) -> String {
+    let secs = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("0081;{secs:x};Birdsong;")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn quarantine(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let value = quarantine_value(std::time::SystemTime::now());
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn quarantine(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub(crate) async fn write_atomic(dir: &Path, file: &Path, data: &[u8]) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(dir).await?;
     let tmp = file.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
     tokio::fs::write(&tmp, data).await?;
-    if let Err(e) = tokio::fs::rename(&tmp, file).await {
+    let placed = match quarantine(&tmp) {
+        Ok(()) => tokio::fs::rename(&tmp, file).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = placed {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(e.into());
     }
     Ok(())
+}
+
+fn recently_failed(url: &str) -> bool {
+    let mut failed = FAILED.lock();
+    match failed.get(url) {
+        Some(at) if at.elapsed() < FAILURE_TTL => true,
+        Some(_) => {
+            failed.remove(url);
+            false
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn record_failure(url: &str, at: Instant) {
+    FAILED.lock().insert(url.to_string(), at);
 }
 
 pub async fn fetch(att: &Attachment) -> anyhow::Result<PathBuf> {
@@ -105,7 +155,7 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
     if file.is_file() {
         return Ok(file);
     }
-    if FAILED.lock().contains(url_str) {
+    if recently_failed(url_str) {
         anyhow::bail!("this attachment could not be loaded");
     }
     let gate = INFLIGHT.lock().entry(url_str.to_string()).or_default().clone();
@@ -123,7 +173,7 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
     let raw = match result {
         Ok(r) => r,
         Err(e) => {
-            FAILED.lock().insert(url_str.to_string());
+            record_failure(url_str, Instant::now());
             return Err(e);
         }
     };
@@ -135,7 +185,7 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
         raw
     };
     if bytes.is_empty() {
-        FAILED.lock().insert(url_str.to_string());
+        record_failure(url_str, Instant::now());
         anyhow::bail!("the attachment was empty");
     }
     write_atomic(&dir, &file, &bytes).await?;
