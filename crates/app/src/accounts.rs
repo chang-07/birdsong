@@ -24,32 +24,88 @@ pub fn bind_keys(cx: &mut App) {
 pub struct AccountBook {
     path: PathBuf,
     pub config: Configuration,
+    /// Why config.json couldn't be read. While set, `config` is a placeholder and
+    /// saving would overwrite the user's real file, so saves are refused.
+    load_error: Option<String>,
 }
 
 impl AccountBook {
     pub fn load(path: PathBuf) -> Self {
-        let config = Configuration::load(&path).unwrap_or_else(|e| {
-            tracing::warn!("could not read {}: {e:#}", path.display());
-            Configuration::default()
-        });
-        Self { path, config }
+        match Configuration::load(&path) {
+            Ok(config) => Self { path, config, load_error: None },
+            Err(e) => {
+                tracing::warn!("could not read {}: {e:#}", path.display());
+                Self { path, config: Configuration::default(), load_error: Some(format!("{e:#}")) }
+            }
+        }
     }
 
     pub fn accounts(&self) -> &[AccountConfig] {
         &self.config.accounts
     }
 
+    /// The reason saving is refused, if it is.
+    pub fn blocked(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// If the file was unreadable, try once more: the user may have fixed or
+    /// removed it. Errors while it is still broken.
+    fn ready_to_save(&mut self) -> anyhow::Result<()> {
+        let Some(why) = self.load_error.clone() else { return Ok(()) };
+        match Configuration::load(&self.path) {
+            Ok(config) => {
+                self.config = config;
+                self.load_error = None;
+                Ok(())
+            }
+            Err(e) => anyhow::bail!(
+                "{} can't be read ({why}), so Birdsong won't overwrite it. Fix or delete the file, then try again. ({e:#})",
+                self.path.display()
+            ),
+        }
+    }
+
     pub fn upsert(&mut self, account: AccountConfig) -> anyhow::Result<()> {
+        self.ready_to_save()?;
         self.config.accounts.retain(|a| a.id != account.id);
         self.config.accounts.push(account);
         self.config.write(&self.path)
     }
 
     pub fn remove(&mut self, id: &str) -> anyhow::Result<Option<AccountConfig>> {
+        self.ready_to_save()?;
         let removed = self.config.accounts.iter().position(|a| a.id == id).map(|i| self.config.accounts.remove(i));
         self.config.write(&self.path)?;
         Ok(removed)
     }
+}
+
+/// Read the config. If it is unreadable, keep a timestamped copy of the file and
+/// start with no accounts instead of exiting; `AccountBook` then refuses to save.
+pub fn read_config(path: &Path) -> (Configuration, Option<String>) {
+    match Configuration::load(path) {
+        Ok(config) => (config, None),
+        Err(e) => {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+            let copy = Configuration::back_up_bad_file(path, &stamp);
+            let problem = bad_config_message(path, &e, copy.as_deref().map_err(|e| e.to_string()));
+            tracing::error!("{problem}");
+            (Configuration::default(), Some(problem))
+        }
+    }
+}
+
+pub fn bad_config_message(path: &Path, error: &anyhow::Error, copy: Result<&Path, String>) -> String {
+    let saved = match copy {
+        Ok(p) => format!("A copy was saved as {}.", p.display()),
+        Err(why) => format!("A copy could not be saved ({why})."),
+    };
+    format!(
+        "Birdsong couldn't read your accounts file, {}: {error:#}\n\n{saved} No accounts are loaded and nothing will be saved \
+         until the file is fixed or removed. Fix it (or delete it) and quit and reopen Birdsong.",
+        path.display()
+    )
 }
 
 pub fn status_text(status: &AccountStatus) -> String {
@@ -213,6 +269,14 @@ impl AccountsUi {
 
     pub fn add_account(&mut self, config: AccountConfig, cx: &mut Context<Self>) {
         let saved = self.book.upsert(config.clone());
+        if let (Err(e), Some(_)) = (&saved, self.book.blocked()) {
+            // Starting an account that can't be saved would lose it at the next launch.
+            self.model.update(cx, |m, cx| {
+                m.error = Some(format!("Couldn't save the account: {e:#}"));
+                cx.notify();
+            });
+            return;
+        }
         self.model.update(cx, |m, cx| {
             if let Err(e) = saved {
                 m.error = Some(format!("Couldn't save the account: {e:#}"));
@@ -687,7 +751,9 @@ pub async fn snapshot_scenes(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{AccountBook, AccountConfig, AccountStatus, ConfigKind, ConnectorState, mark_onboarded, needs_onboarding, status_text, suggested_color};
+    use std::path::Path;
+
+    use super::{AccountBook, AccountConfig, AccountStatus, ConfigKind, ConnectorState, bad_config_message, mark_onboarded, needs_onboarding, read_config, status_text, suggested_color};
     use birdsong_core::{Account, AccountKind};
 
     fn demo(id: &str) -> AccountConfig {
@@ -712,6 +778,31 @@ mod tests {
         assert_eq!(book.remove("b").unwrap().map(|a| a.id), Some("b".into()));
         assert!(book.remove("missing").unwrap().is_none());
         assert_eq!(AccountBook::load(path).accounts().len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_config_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, b"{ \"accounts\": [ oops").unwrap();
+
+        let mut book = AccountBook::load(path.clone());
+        assert!(book.accounts().is_empty());
+        assert!(book.blocked().is_some());
+        assert!(book.upsert(demo("a")).is_err());
+        assert!(book.remove("a").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ \"accounts\": [ oops");
+        let tmps: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(tmps.len(), 1, "no stray files");
+
+        // Once the user fixes the file, saving works and keeps what they wrote.
+        let mut good = AccountBook::load(dir.path().join("other.json"));
+        good.upsert(demo("kept")).unwrap();
+        std::fs::copy(dir.path().join("other.json"), &path).unwrap();
+        book.upsert(demo("new")).unwrap();
+        assert!(book.blocked().is_none());
+        let ids: Vec<String> = AccountBook::load(path).accounts().iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids, ["kept", "new"]);
     }
 
     #[test]
@@ -740,5 +831,37 @@ mod tests {
     fn colors_cycle() {
         assert_eq!(suggested_color(0), suggested_color(6));
         assert_ne!(suggested_color(0), suggested_color(1));
+    }
+
+    #[test]
+    fn a_bad_config_is_copied_aside_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+
+        let (config, problem) = read_config(&path);
+
+        assert!(config.accounts.is_empty());
+        let problem = problem.unwrap();
+        assert!(problem.contains("config.json") && problem.contains("config.json.bak-"), "{problem}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json", "the bad file must not be overwritten");
+        let names: Vec<String> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let backup = names.iter().find(|n| n.starts_with("config.json.bak-")).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(backup)).unwrap(), b"{ not json");
+    }
+
+    #[test]
+    fn a_missing_config_is_not_a_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, problem) = read_config(&dir.path().join("config.json"));
+        assert!(config.accounts.is_empty() && problem.is_none());
+    }
+
+    #[test]
+    fn the_message_names_the_file_and_the_copy() {
+        let err = anyhow::anyhow!("expected value at line 1");
+        let m = bad_config_message(Path::new("/x/config.json"), &err, Ok(Path::new("/x/config.json.bak-1")));
+        assert!(m.contains("/x/config.json") && m.contains("config.json.bak-1") && m.contains("line 1"));
+        assert!(bad_config_message(Path::new("/x/c.json"), &err, Err("denied".into())).contains("denied"));
     }
 }

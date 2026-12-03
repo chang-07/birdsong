@@ -5,6 +5,7 @@ pub mod model;
 pub mod outbox;
 pub mod paths;
 pub mod secrets;
+pub mod storage;
 pub mod store;
 pub mod text;
 

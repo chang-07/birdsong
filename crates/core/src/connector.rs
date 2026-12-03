@@ -113,7 +113,9 @@ impl Context {
     }
 
     pub fn set_cursor(&self, key: &str, value: &str) {
-        let _ = self.store.set_sync_state(&self.account_id, key, value);
+        if let Err(e) = self.store.set_sync_state(&self.account_id, key, value) {
+            tracing::warn!(account = %self.account_id, "could not save sync cursor {key}: {e}");
+        }
     }
 
     fn changed(&self, id: Option<String>) {
@@ -126,6 +128,12 @@ pub trait Connector: Send + Sync {
     fn account(&self) -> &Account;
 
     async fn run(&self, ctx: Context) -> anyhow::Result<()>;
+
+    /// True when `run` returning `Ok` means the connector is finished for good
+    /// (a scripted demo), so the supervisor should not start it again.
+    fn finite(&self) -> bool {
+        false
+    }
 
     async fn send(&self, conversation: &Conversation, body: &str, envelope: Option<&MailEnvelope>) -> anyhow::Result<()>;
 

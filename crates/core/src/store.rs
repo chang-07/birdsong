@@ -165,12 +165,18 @@ impl Store {
             .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND external_id = ?2")?
             .exists(params![account_id, m.external_id])?;
 
+        let current_title: Option<String> = c
+            .prepare_cached("SELECT title FROM conversations WHERE account_id = ?1 AND external_id = ?2")?
+            .query_row(params![account_id, m.thread_key], |r| r.get(0))
+            .optional()?;
+        let refresh_title = current_title.is_some_and(|t| should_refresh_title(&t, &m.thread_title, &m.thread_key));
+
         c.prepare_cached(
             "INSERT INTO conversations (id, account_id, kind, external_id, title, participants, last_activity)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, external_id) DO UPDATE SET
                last_activity = MAX(conversations.last_activity, excluded.last_activity),
-               title = CASE WHEN conversations.title = '' THEN excluded.title ELSE conversations.title END",
+               title = CASE WHEN conversations.title = '' OR ?8 THEN excluded.title ELSE conversations.title END",
         )?
         .execute(params![
             conversation_id,
@@ -179,7 +185,8 @@ impl Store {
             m.thread_key,
             m.thread_title,
             serde_json::to_string(&m.participants)?,
-            m.sent_at
+            m.sent_at,
+            refresh_title
         ])?;
 
         if exists {
@@ -605,6 +612,22 @@ impl Store {
         })
     }
 
+    /// Media URLs and sender handles of an account's messages, so its cached files
+    /// can be found after the rows are gone.
+    pub fn account_footprint(&self, id: &str) -> Result<crate::storage::AccountFootprint> {
+        self.read(|c| {
+            let mut media_urls = Vec::new();
+            let mut s = c.prepare_cached("SELECT attachments FROM messages WHERE account_id = ?1 AND attachments != '[]'")?;
+            for json in s.query_map([id], |r| r.get::<_, String>(0))? {
+                let list: Vec<Attachment> = serde_json::from_str(&json?).unwrap_or_default();
+                media_urls.extend(list.into_iter().filter_map(|a| a.url));
+            }
+            let mut s = c.prepare_cached("SELECT DISTINCT sender_handle FROM messages WHERE account_id = ?1")?;
+            let sender_handles = s.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(crate::storage::AccountFootprint { media_urls, sender_handles })
+        })
+    }
+
     pub fn delete_account(&self, id: &str) -> Result<()> {
         self.write(|c| {
             let tx = c.unchecked_transaction()?;
@@ -623,6 +646,28 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// Titles a connector falls back to before it knows the real name (room ids,
+/// bridge ghost names, "A and B" group guesses). Matches `conversations_needing_title`.
+fn placeholder_title(title: &str, key: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t == key
+        || (t.starts_with('!') && t.contains(':'))
+        || t.starts_with("discordgo_")
+        || t.starts_with("instagramgo_")
+        || t == "(no subject)"
+        || t.contains(" and ")
+}
+
+/// A re-delivered thread title replaces the stored one when it differs and is not
+/// a weaker placeholder than what we already have.
+fn should_refresh_title(current: &str, incoming: &str, key: &str) -> bool {
+    let incoming = incoming.trim();
+    !incoming.is_empty()
+        && incoming != current
+        && (placeholder_title(current, key) || !placeholder_title(incoming, key))
 }
 
 pub(crate) fn decode_list(json: &str) -> Vec<String> {

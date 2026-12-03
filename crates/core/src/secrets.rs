@@ -1,9 +1,7 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
-use crate::paths;
+use crate::{paths, storage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -46,8 +44,7 @@ pub fn key(account_id: &str, purpose: Purpose) -> String {
 
 fn dir() -> PathBuf {
     let d = paths::support_dir().join("secrets");
-    let _ = fs::create_dir_all(&d);
-    let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+    let _ = storage::ensure_private_dir(&d);
     d
 }
 
@@ -64,15 +61,10 @@ pub fn get_for(account_id: &str, purpose: Purpose) -> Option<String> {
     get(&key(account_id, purpose))
 }
 
+/// Atomically replace the secret. The temp file is 0600 from creation and is
+/// removed if the write or the rename fails.
 pub fn set(key: &str, value: &str) -> std::io::Result<()> {
-    let path = file(key);
-    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    {
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(value.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(tmp, path)
+    storage::write_private(&file(key), value.as_bytes())
 }
 
 pub fn delete(key: &str) {
@@ -80,7 +72,13 @@ pub fn delete(key: &str) {
 }
 
 pub fn delete_all(account_id: &str) {
+    delete_all_in(&paths::support_dir(), account_id);
+}
+
+/// `delete_all` against an explicit support directory (creates nothing).
+pub fn delete_all_in(support: &std::path::Path, account_id: &str) {
+    let dir = support.join("secrets");
     for p in Purpose::ALL {
-        delete(&key(account_id, p));
+        let _ = fs::remove_file(dir.join(key(account_id, p).replace('/', "_")));
     }
 }

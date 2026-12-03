@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::prelude::*;
@@ -47,6 +47,63 @@ static TITLE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#"(?is)<tit
 const MAX_PAGE: usize = 768 * 1024;
 const MAX_IMAGE: usize = 6 * 1024 * 1024;
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+actions!(link_previews, [ToggleLinkPreviews]);
+
+const DEFAULTS_KEY: &str = "embeds.linkPreviews";
+
+/// Link previews fetch every URL in a message from this device, which tells the
+/// link's host (often the sender) your IP address. So they are off until the
+/// user turns them on.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+    if !on {
+        STATES.lock().clear();
+    }
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn install(model: &Entity<crate::model::Model>, cx: &mut App) {
+    set_enabled(saved_setting().unwrap_or(false));
+    let m = model.clone();
+    cx.on_action(move |_: &ToggleLinkPreviews, cx| {
+        let on = !enabled();
+        set_enabled(on);
+        save_setting(on);
+        let text = if on { "Link previews are on: Birdsong will fetch links you receive" } else { "Link previews are off" };
+        m.update(cx, |_, cx| cx.emit(crate::model::ModelEvent::Toast(text.into())));
+        cx.refresh_windows();
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn saved_setting() -> Option<bool> {
+    use objc2_foundation::{NSString, NSUserDefaults};
+    let d = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str(DEFAULTS_KEY);
+    d.objectForKey(&key).map(|_| d.boolForKey(&key))
+}
+
+#[cfg(target_os = "macos")]
+fn save_setting(on: bool) {
+    use objc2_foundation::{NSString, NSUserDefaults};
+    NSUserDefaults::standardUserDefaults().setBool_forKey(on, &NSString::from_str(DEFAULTS_KEY));
+}
+
+#[cfg(not(target_os = "macos"))]
+fn saved_setting() -> Option<bool> {
+    let _ = DEFAULTS_KEY;
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn save_setting(_: bool) {}
 
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -179,7 +236,7 @@ fn parse_fx(page_url: &str, json: &serde_json::Value) -> Option<Preview> {
 }
 
 fn cache_dir() -> PathBuf {
-    birdsong_core::paths::support_dir().join("link-previews")
+    birdsong_core::paths::link_previews()
 }
 
 fn key(u: &str) -> String {
@@ -190,6 +247,9 @@ fn client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(8))
+        // A system proxy would resolve names itself and skip the address vetting below.
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(VettedResolver))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 6 || !public_url(attempt.url()) { attempt.stop() } else { attempt.follow() }
         }))
@@ -197,24 +257,96 @@ fn client() -> Option<reqwest::Client> {
         .ok()
 }
 
-pub fn public_url(u: &reqwest::Url) -> bool {
+/// True for addresses that are safe to fetch from: not loopback, private,
+/// link-local, CGNAT, multicast, unspecified, reserved or documentation space,
+/// including IPv4 addresses smuggled inside IPv6 (mapped, compatible, NAT64, 6to4).
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => is_public_v4(v),
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            let embedded = |hi: u16, lo: u16| std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+            // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible, also covers :: and ::1).
+            if s[..5].iter().all(|x| *x == 0) && (s[5] == 0xffff || s[5] == 0) {
+                return is_public_v4(embedded(s[6], s[7]));
+            }
+            // 64:ff9b::/96 NAT64 carries an IPv4 address in the last 32 bits.
+            if s[0] == 0x64 && s[1] == 0xff9b && s[2..6].iter().all(|x| *x == 0) {
+                return is_public_v4(embedded(s[6], s[7]));
+            }
+            // 2002::/16 6to4 carries one in bits 16..48.
+            if s[0] == 0x2002 {
+                return is_public_v4(embedded(s[1], s[2]));
+            }
+            !(v.is_unspecified()
+                || v.is_loopback()
+                || v.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local (deprecated)
+                || (s[0] == 0x2001 && s[1] == 0) // 2001::/32 Teredo
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x0100 && s[1..4].iter().all(|x| *x == 0))) // 100::/64 discard
+        }
+    }
+}
+
+fn is_public_v4(v: std::net::Ipv4Addr) -> bool {
+    let o = v.octets();
+    !(v.is_unspecified()
+        || v.is_loopback()
+        || v.is_private()
+        || v.is_link_local()
+        || v.is_broadcast()
+        || v.is_multicast()
+        || o[0] == 0 // 0.0.0.0/8 "this network"
+        || (o[0] == 100 && (64..128).contains(&o[1])) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+        || o[0] >= 240) // reserved and broadcast
+}
+
+/// Keep only the public addresses a name resolved to.
+fn vet(addrs: impl Iterator<Item = std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
+    addrs.filter(|a| is_public_ip(a.ip())).collect()
+}
+
+/// Resolves names ourselves and hands the HTTP client only vetted addresses, so
+/// the connection goes to the IP we checked (no second lookup to rebind) and every
+/// redirect hop is vetted the same way.
+struct VettedResolver;
+
+impl reqwest::dns::Resolve for VettedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let public = vet(found);
+            if public.is_empty() {
+                let refused: Box<dyn std::error::Error + Send + Sync> = format!("{host} does not resolve to a public address").into();
+                return Err(refused);
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub fn public_url(u: &reqwest::Url) -> bool {
     if !matches!(u.scheme(), "http" | "https") {
         return false;
     }
     match u.host() {
+        // Names are vetted again when they resolve (see `VettedResolver`).
         Some(url::Host::Domain(d)) => {
             let d = d.trim_end_matches('.').to_ascii_lowercase();
             d != "localhost" && !d.ends_with(".localhost") && !d.ends_with(".local") && !d.ends_with(".internal") && d.contains('.')
         }
-        Some(url::Host::Ipv4(ip)) => {
-            let ip = IpAddr::V4(ip);
-            !(ip.is_loopback() || ip.is_unspecified() || matches!(ip, IpAddr::V4(v) if v.is_private() || v.is_link_local() || v.is_broadcast() || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])))
-        }
-        Some(url::Host::Ipv6(ip)) => {
-            let seg = ip.segments()[0];
-            !(ip.is_loopback() || ip.is_unspecified() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80)
-        }
+        Some(url::Host::Ipv4(ip)) => is_public_ip(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_public_ip(std::net::IpAddr::V6(ip)),
         None => false,
     }
 }
@@ -250,7 +382,7 @@ async fn fetch_image(c: &reqwest::Client, u: &str, dir: &std::path::Path) -> Opt
         _ => "png",
     };
     let path = dir.join(format!("{}.{ext}", key(u)));
-    std::fs::write(&path, &bytes).ok()?;
+    birdsong_core::storage::write_private(&path, &bytes).ok()?;
     Some(path)
 }
 
@@ -261,7 +393,7 @@ fn cached_image(dir: &std::path::Path, u: &str) -> Option<PathBuf> {
 
 async fn load(u: String) -> Option<Preview> {
     let dir = cache_dir();
-    std::fs::create_dir_all(&dir).ok()?;
+    birdsong_core::storage::ensure_private_dir(&dir).ok()?;
     let meta = dir.join(format!("{}.json", key(&u)));
     if let Ok(data) = std::fs::read(&meta)
         && let Ok(mut p) = serde_json::from_slice::<Preview>(&data)
@@ -305,7 +437,7 @@ async fn load(u: String) -> Option<Preview> {
         return None;
     }
     if let Ok(data) = serde_json::to_vec(&preview) {
-        let _ = std::fs::write(&meta, data);
+        let _ = birdsong_core::storage::write_private(&meta, &data);
     }
     Some(preview)
 }
@@ -316,6 +448,9 @@ pub fn lookup(u: &str) -> Option<Preview> {
         Some(State::Ready(p)) => return Some((**p).clone()),
         Some(_) => return None,
         None => {}
+    }
+    if !enabled() {
+        return None;
     }
     let rt = crate::media::runtime()?;
     if std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some() && std::env::var_os("BIRDSONG_SNAPSHOT_EMBEDS").is_none() {
@@ -396,7 +531,7 @@ pub fn card(t: &Theme, owner: &str, text: &str, out: bool) -> Option<AnyElement>
 
 #[cfg(test)]
 mod tests {
-    use super::{first_url, fx_status, is_image_url, parse_html, public_url};
+    use super::{first_url, fx_status, is_image_url, is_public_ip, parse_html, public_url, vet};
 
     #[test]
     fn private_targets_are_refused() {
@@ -407,6 +542,52 @@ mod tests {
             "http://[::1]/", "http://printer.local/", "file:///etc/passwd", "http://100.100.1.1/", "http://intranet/"] {
             assert!(!ok(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn address_classifier_covers_every_private_range() {
+        let public = |s: &str| s.parse::<std::net::IpAddr>().is_ok_and(is_public_ip);
+        for good in ["93.184.216.34", "8.8.8.8", "1.1.1.1", "100.63.255.255", "100.128.0.1", "2606:4700:4700::1111", "2a00:1450:4001::200e", "::ffff:8.8.8.8", "64:ff9b::808:808", "2002:808:808::1"] {
+            assert!(public(good), "{good} should be public");
+        }
+        for bad in [
+            "127.0.0.1", "127.255.255.254", "0.0.0.0", "0.1.2.3", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254",
+            "100.64.0.1", "100.127.255.255", "224.0.0.1", "239.255.255.250", "255.255.255.255", "240.0.0.1", "192.0.0.8", "192.0.2.1", "198.18.0.1",
+            "198.51.100.1", "203.0.113.1", "::", "::1", "fe80::1", "fc00::1", "fd12:3456::1", "fec0::1", "ff02::1", "ff0e::1", "2001:db8::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2", "100::1",
+            // IPv4 hidden inside IPv6
+            "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:192.168.0.10", "::ffff:169.254.169.254", "::ffff:100.64.0.1", "::127.0.0.1", "::10.1.2.3",
+            "64:ff9b::7f00:1", "64:ff9b::a00:1", "2002:7f00:1::1", "2002:c0a8:101::1",
+        ] {
+            assert!(!public(bad), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn urls_with_hidden_private_literals_are_refused() {
+        let ok = |u: &str| reqwest::Url::parse(u).is_ok_and(|p| public_url(&p));
+        for bad in ["http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/", "http://[::127.0.0.1]/", "http://[64:ff9b::7f00:1]/", "http://2130706433/", "http://0x7f.1/", "http://127.1/"] {
+            assert!(!ok(bad), "{bad}");
+        }
+        assert!(ok("http://[2606:4700:4700::1111]/"));
+    }
+
+    #[test]
+    fn resolved_addresses_are_filtered_to_public_ones() {
+        let addrs = ["127.0.0.1:0", "10.0.0.5:0", "[::1]:0", "[::ffff:192.168.1.1]:0", "93.184.216.34:0", "[2606:4700:4700::1111]:0"]
+            .iter()
+            .filter_map(|a| a.parse::<std::net::SocketAddr>().ok());
+        let kept: Vec<String> = vet(addrs).iter().map(|a| a.ip().to_string()).collect();
+        assert_eq!(kept, ["93.184.216.34", "2606:4700:4700::1111"]);
+        // A name that only maps to private space (what a rebinding or nip.io host does) yields nothing.
+        let only_private = ["127.0.0.1:0"].iter().filter_map(|a| a.parse::<std::net::SocketAddr>().ok());
+        assert!(vet(only_private).is_empty());
+    }
+
+    #[test]
+    fn previews_are_off_by_default() {
+        assert!(!super::enabled());
+        assert!(super::lookup("https://example.com/a").is_none());
     }
 
     #[test]

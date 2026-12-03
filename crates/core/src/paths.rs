@@ -22,3 +22,7 @@ pub fn media() -> PathBuf {
 pub fn avatars() -> PathBuf {
     support_dir().join("avatars")
 }
+
+pub fn link_previews() -> PathBuf {
+    support_dir().join("link-previews")
+}

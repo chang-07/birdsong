@@ -95,7 +95,7 @@ impl Engine {
         }
         let connector = slot.connector.clone();
         let ctx = Context::new(self.store.clone(), connector.account(), self.events.clone());
-        slot.task = Some(self.rt.spawn(supervise(connector, ctx)));
+        slot.task = Some(self.rt.spawn(supervise(connector, ctx, Backoff::default())));
     }
 
     pub fn start_all(&self) {
@@ -119,16 +119,28 @@ impl Engine {
     }
 
     pub fn remove_account(&self, id: &str) {
+        self.remove_account_in(id, &crate::paths::support_dir());
+    }
+
+    /// `remove_account` with the support directory spelled out, so tests never
+    /// touch real data. Besides the rows and secrets it deletes the account's
+    /// crypto store and cached media/avatars, best effort.
+    pub fn remove_account_in(&self, id: &str, support: &std::path::Path) {
         if let Some(slot) = self.slots.write().remove(id)
             && let Some(t) = slot.task
         {
             t.abort();
         }
         self.statuses.write().retain(|s| s.account.id != id);
+        let footprint = self.store.account_footprint(id).unwrap_or_else(|e| {
+            tracing::warn!("could not list cached files for {id}: {e}");
+            Default::default()
+        });
         if let Err(e) = self.store.delete_account(id) {
             tracing::warn!("could not remove account {id}: {e}");
         }
-        crate::secrets::delete_all(id);
+        crate::secrets::delete_all_in(support, id);
+        crate::storage::purge_account(support, id, &footprint);
         let _ = self.events.send(EngineEvent::Changed(None));
     }
 
@@ -149,7 +161,9 @@ impl Engine {
     }
 
     pub fn mark_read(&self, conversation_id: &str, read: bool) {
-        let _ = self.store.mark_read(conversation_id, read);
+        if let Err(e) = self.store.mark_read(conversation_id, read) {
+            tracing::warn!("could not mark {conversation_id} read={read}: {e}");
+        }
         self.touch();
         if !read {
             return;
@@ -165,12 +179,16 @@ impl Engine {
     }
 
     pub fn set_archived(&self, conversation_id: &str, archived: bool) {
-        let _ = self.store.set_archived(conversation_id, archived);
+        if let Err(e) = self.store.set_archived(conversation_id, archived) {
+            tracing::warn!("could not set archived={archived} on {conversation_id}: {e}");
+        }
         self.touch();
     }
 
     pub fn set_muted(&self, conversation_id: &str, muted: bool) {
-        let _ = self.store.set_muted(conversation_id, muted);
+        if let Err(e) = self.store.set_muted(conversation_id, muted) {
+            tracing::warn!("could not set muted={muted} on {conversation_id}: {e}");
+        }
         self.touch();
     }
 
@@ -304,8 +322,25 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-async fn supervise(connector: Arc<dyn Connector>, ctx: Context) {
-    let mut backoff = Duration::from_secs(2);
+#[derive(Clone, Copy)]
+struct Backoff {
+    initial: Duration,
+    max: Duration,
+    /// A run that lasted this long counts as healthy and resets the delay.
+    healthy: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self { initial: Duration::from_secs(2), max: Duration::from_secs(300), healthy: Duration::from_secs(60) }
+    }
+}
+
+/// Keep a connector running: a failure, a panic or an unexpected clean return
+/// all restart it after a growing delay. Only `Connector::finite` connectors are
+/// allowed to stop on their own.
+async fn supervise(connector: Arc<dyn Connector>, ctx: Context, policy: Backoff) {
+    let mut backoff = policy.initial;
     loop {
         ctx.status(ConnectorState::Connecting, None);
         let started = std::time::Instant::now();
@@ -314,17 +349,151 @@ async fn supervise(connector: Arc<dyn Connector>, ctx: Context) {
         let mut inner = AbortOnDrop(tokio::spawn(async move { c.run(run_ctx).await }));
         let outcome = (&mut inner.0).await;
         let detail = match outcome {
-            Ok(Ok(())) => return,
+            Ok(Ok(())) if connector.finite() => return,
+            Ok(Ok(())) => "connector stopped unexpectedly and was restarted".to_string(),
             Ok(Err(e)) => format!("{e:#}"),
             Err(join) if join.is_panic() => "connector crashed and was restarted".to_string(),
             Err(_) => return,
         };
         tracing::warn!(account = %ctx.account_id, "connector stopped: {detail}");
         ctx.status(ConnectorState::Error, Some(detail));
-        if started.elapsed() > Duration::from_secs(60) {
-            backoff = Duration::from_secs(2);
+        if started.elapsed() > policy.healthy {
+            backoff = policy.initial;
         }
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(300));
+        backoff = (backoff * 2).min(policy.max);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use sha1::Digest;
+
+    use super::*;
+    use crate::model::{AccountKind, Conversation, IncomingMessage};
+    use crate::outbox::MailEnvelope;
+
+    struct Returns {
+        account: Account,
+        runs: Arc<AtomicUsize>,
+        finite: bool,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl Connector for Returns {
+        fn account(&self) -> &Account {
+            &self.account
+        }
+        async fn run(&self, _ctx: Context) -> anyhow::Result<()> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            if self.fail { anyhow::bail!("boom") } else { Ok(()) }
+        }
+        fn finite(&self) -> bool {
+            self.finite
+        }
+        async fn send(&self, _: &Conversation, _: &str, _: Option<&MailEnvelope>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn rig(finite: bool, fail: bool) -> (Arc<dyn Connector>, Context, Arc<AtomicUsize>, UnboundedReceiver<EngineEvent>) {
+        let account = Account { id: "a".into(), kind: AccountKind::Email, label: "A".into(), self_handle: "a@x.test".into(), color_hex: "#000000".into() };
+        let store = Arc::new(Store::in_memory().unwrap());
+        store.upsert_account(&account).unwrap();
+        let (tx, rx) = unbounded_channel();
+        let ctx = Context::new(store, &account, tx);
+        let runs = Arc::new(AtomicUsize::new(0));
+        (Arc::new(Returns { account, runs: runs.clone(), finite, fail }), ctx, runs, rx)
+    }
+
+    const FAST: Backoff = Backoff { initial: Duration::from_millis(1), max: Duration::from_millis(4), healthy: Duration::from_secs(60) };
+
+    #[tokio::test]
+    async fn a_connector_that_returns_ok_is_restarted() {
+        let (c, ctx, runs, mut events) = rig(false, false);
+        let task = tokio::spawn(supervise(c, ctx, FAST));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runs.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        task.abort();
+        let mut saw_error = false;
+        while let Ok(ev) = events.try_recv() {
+            saw_error |= matches!(ev, EngineEvent::Status { state: ConnectorState::Error, .. });
+        }
+        assert!(saw_error, "the restart should be visible as a status");
+    }
+
+    #[tokio::test]
+    async fn a_failing_connector_is_restarted_too() {
+        let (c, ctx, runs, _events) = rig(false, true);
+        let task = tokio::spawn(supervise(c, ctx, FAST));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert!(runs.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[tokio::test]
+    async fn a_finite_connector_is_left_alone_when_it_finishes() {
+        let (c, ctx, runs, _events) = rig(true, false);
+        tokio::time::timeout(Duration::from_secs(5), supervise(c, ctx, FAST)).await.unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn removing_an_account_deletes_its_crypto_store_and_refuses_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let support = tmp.path().join("support");
+        std::fs::create_dir_all(support.join("crypto/a")).unwrap();
+        std::fs::create_dir_all(support.join("crypto/other")).unwrap();
+        std::fs::create_dir_all(support.join("media")).unwrap();
+        std::fs::write(support.join("crypto/a/db"), b"x").unwrap();
+        std::fs::write(support.join("config.json"), b"{}").unwrap();
+
+        let (engine, _rx) = Engine::new(Arc::new(Store::in_memory().unwrap()), Handle::current(), Box::new(|_| anyhow::bail!("unused")));
+        engine
+            .store
+            .upsert_account(&Account { id: "a".into(), kind: AccountKind::Email, label: "A".into(), self_handle: "a@x.test".into(), color_hex: "#000000".into() })
+            .unwrap();
+        engine
+            .store
+            .ingest(
+                "a",
+                AccountKind::Email,
+                &IncomingMessage {
+                    external_id: "m1".into(),
+                    thread_key: "t".into(),
+                    thread_title: "T".into(),
+                    sender_handle: "s".into(),
+                    sent_at: 1,
+                    attachments: vec![crate::model::Attachment { filename: "p.png".into(), mime_type: "image/png".into(), size: 1, url: Some("mxc://srv/p".into()), key: None, iv: None }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let cached = support.join("media").join(format!("{}.png", hex::encode(sha1::Sha1::digest(b"mxc://srv/p"))));
+        std::fs::write(&cached, b"x").unwrap();
+
+        engine.remove_account_in("a", &support);
+        assert!(!support.join("crypto/a").exists());
+        assert!(!cached.exists());
+        assert!(support.join("crypto/other").exists());
+        assert!(engine.store.accounts().unwrap().is_empty());
+
+        engine.remove_account_in("../..", &support);
+        assert!(support.join("config.json").exists());
+        assert!(tmp.path().exists());
     }
 }

@@ -1,7 +1,5 @@
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -134,15 +132,24 @@ impl Configuration {
 
     pub fn write(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            crate::storage::ensure_private_dir(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        {
-            let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(self)?)?;
-            f.sync_all()?;
-        }
-        fs::rename(tmp, path)?;
+        crate::storage::write_private(path, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
+    }
+
+    /// Copy an unreadable config to `<name>.bak-<timestamp>` (0600) next to it so
+    /// the user can recover it. Returns the copy's path.
+    pub fn back_up_bad_file(path: &Path, stamp: &str) -> std::io::Result<PathBuf> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.json".into());
+        let mut copy = path.with_file_name(format!("{name}.bak-{stamp}"));
+        let mut n = 1;
+        while copy.exists() {
+            copy = path.with_file_name(format!("{name}.bak-{stamp}-{n}"));
+            n += 1;
+        }
+        let bytes = fs::read(path)?;
+        crate::storage::write_private(&copy, &bytes)?;
+        Ok(copy)
     }
 }

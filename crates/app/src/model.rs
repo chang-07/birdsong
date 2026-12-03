@@ -361,10 +361,17 @@ impl Model {
         self.thread.as_ref().map(|(c, _)| c)
     }
 
+    /// Run a store write (and the receipt it may send) off the UI thread. The
+    /// engine emits `Changed` when it is done, which reloads the view.
+    fn off_ui(&self, work: impl FnOnce(&Engine) + Send + 'static) {
+        let engine = self.engine.clone();
+        self.engine.runtime().spawn_blocking(move || work(&engine));
+    }
+
     pub fn toggle_read(&mut self, _cx: &mut Context<Self>) {
         let Some(c) = self.selected_conversation() else { return };
         let (id, read) = (c.id.clone(), c.unread_count > 0);
-        self.engine.mark_read(&id, read);
+        self.off_ui(move |e| e.mark_read(&id, read));
     }
 
     pub fn mark_read_if_needed(&mut self) {
@@ -372,7 +379,7 @@ impl Model {
             && c.unread_count > 0
         {
             let id = c.id.clone();
-            self.engine.mark_read(&id, true);
+            self.off_ui(move |e| e.mark_read(&id, true));
         }
     }
 
@@ -386,14 +393,14 @@ impl Model {
                 self.select_with(&next, true, cx);
             }
         }
-        self.engine.set_archived(&id, archived);
+        self.off_ui(move |e| e.set_archived(&id, archived));
         cx.emit(ModelEvent::Toast(if archived { "Archived".into() } else { "Moved to Inbox".into() }));
     }
 
     pub fn toggle_muted(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.selected_conversation() else { return };
         let (id, muted) = (c.id.clone(), !c.muted);
-        self.engine.set_muted(&id, muted);
+        self.off_ui(move |e| e.set_muted(&id, muted));
         cx.emit(ModelEvent::Toast(if muted { "Muted".into() } else { "Unmuted".into() }));
     }
 
@@ -659,17 +666,28 @@ impl Model {
     }
 
     pub fn reject(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Err(e) = self.store.reject_draft(id, "user") {
-            self.error = Some(e.to_string());
-        }
-        self.load_outbox(cx);
+        let (store, id) = (self.store.clone(), id.to_string());
+        self.run_draft_change(cx, move || store.reject_draft(&id, "user"));
     }
 
     pub fn edit_draft(&mut self, id: &str, body: &str, cx: &mut Context<Self>) {
-        if let Err(e) = self.store.edit_draft(id, body, "user") {
-            self.error = Some(e.to_string());
-        }
-        self.load_outbox(cx);
+        let (store, id, body) = (self.store.clone(), id.to_string(), body.to_string());
+        self.run_draft_change(cx, move || store.edit_draft(&id, &body, "user"));
+    }
+
+    fn run_draft_change(&mut self, cx: &mut Context<Self>, work: impl FnOnce() -> Result<(), birdsong_core::OutboxError> + Send + 'static) {
+        let task = cx.background_executor().spawn(async move { work() });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |m, cx| {
+                if let Err(e) = result {
+                    m.error = Some(e.to_string());
+                    cx.notify();
+                }
+                m.load_outbox(cx);
+            });
+        })
+        .detach();
     }
 
     pub fn source_info(&self, c: &Conversation) -> SourceInfo {

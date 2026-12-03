@@ -288,3 +288,53 @@ fn replying_marks_earlier_messages_read() {
     let unread: Vec<&str> = msgs.iter().filter(|m| !m.read).map(|m| m.body.as_str()).collect();
     assert_eq!(unread, vec!["after"]);
 }
+
+mod titles {
+    use super::*;
+
+    fn titled(id: &str, title: &str) -> IncomingMessage {
+        IncomingMessage { thread_title: title.into(), ..msg(id, "room", 10, "hi") }
+    }
+
+    fn title(s: &Store) -> String {
+        s.conversation_by_external("a", "room").unwrap().unwrap().title
+    }
+
+    #[test]
+    fn a_new_real_title_replaces_the_old_one_on_reingest() {
+        let s = store();
+        s.ingest("a", AccountKind::Matrix, &titled("1", "Old name")).unwrap();
+        s.ingest("a", AccountKind::Matrix, &titled("2", "New name")).unwrap();
+        assert_eq!(title(&s), "New name");
+        // Re-delivering an already stored message still refreshes the title.
+        s.ingest("a", AccountKind::Matrix, &titled("2", "Newest")).unwrap();
+        assert_eq!(title(&s), "Newest");
+    }
+
+    #[test]
+    fn placeholders_never_replace_a_real_title() {
+        let s = store();
+        s.ingest("a", AccountKind::Matrix, &titled("1", "Design crit")).unwrap();
+        for weak in ["", "   ", "room", "!abc:server.test", "discordgo_123", "Sam and Alex", "(no subject)"] {
+            s.ingest("a", AccountKind::Matrix, &titled("2", weak)).unwrap();
+            assert_eq!(title(&s), "Design crit", "{weak:?}");
+        }
+    }
+
+    #[test]
+    fn a_placeholder_title_is_upgraded() {
+        let s = store();
+        s.ingest("a", AccountKind::Matrix, &titled("1", "!abc:server.test")).unwrap();
+        s.ingest("a", AccountKind::Matrix, &titled("2", "Design crit")).unwrap();
+        assert_eq!(title(&s), "Design crit");
+    }
+}
+
+#[test]
+fn outbox_reads_do_not_need_the_writer_lock() {
+    let s = store();
+    let _held = s.writer.lock();
+    assert!(s.outbox(None).unwrap().is_empty());
+    assert_eq!(s.pending_outbox_count().unwrap(), 0);
+    assert!(s.outbox_item("nope").unwrap().is_none());
+}
