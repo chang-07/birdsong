@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::error::{CliError, Res};
 use crate::http;
-use crate::oauth::{self, GOOGLE_CALENDAR, MICROSOFT_CALENDAR};
+use crate::oauth;
 
 #[derive(Debug, Clone)]
 pub struct CalendarEvent {
@@ -161,7 +161,7 @@ fn access_token(link: &CalendarLink) -> Res<String> {
     let refresh = oauth::secret(&key("oauth-refresh"))
         .ok_or_else(|| CliError(format!("{} is no longer signed in; link it again", link.label())))?;
     let secret = oauth::secret(&key("oauth-client-secret"));
-    let provider = if link.provider == "google" { &GOOGLE_CALENDAR } else { &MICROSOFT_CALENDAR };
+    let provider = if link.provider == "google" { oauth::google_calendar() } else { oauth::microsoft_calendar() };
     let fresh = oauth::refresh(provider, &link.client_id, secret.as_deref(), &refresh)?;
     if let Some(rotated) = fresh.refresh_token.as_ref().filter(|r| **r != refresh) {
         let _ = birdsong_core::secrets::set(&key("oauth-refresh"), rotated);

@@ -29,7 +29,8 @@ pub type NetResult<T> = Result<T, NetError>;
 pub enum Security {
     Tls,
     StartTls,
-    #[cfg(test)]
+    /// No encryption. Only for loopback test servers: the app never builds one, and
+    /// the CLI offers it solely for 127.0.0.1/localhost behind an explicit env flag.
     Plain,
 }
 
@@ -132,7 +133,6 @@ impl LineConn {
         let stream = match security {
             Security::Tls => handshake(tcp, host).await?,
             Security::StartTls => MailStream::Plain(tcp),
-            #[cfg(test)]
             Security::Plain => MailStream::Plain(tcp),
         };
         Ok(Self { stream: Some(stream), buf: Vec::with_capacity(64 << 10), pos: 0, eof: false, host: host.to_string() })

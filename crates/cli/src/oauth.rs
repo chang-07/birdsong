@@ -1,92 +1,35 @@
-use std::time::Duration;
+//! Credentials for the CLI. Token refresh, the cross-process refresh lock and
+//! rotated-token handling are the mail crate's `CredentialResolver` and
+//! `OAuthClient`; this adds the CLI's keychain fallback and the calendar scopes.
+
+use std::sync::Arc;
 
 use birdsong_core::AccountConfig;
-use birdsong_core::config::AuthMethod;
-use birdsong_core::secrets::{self, Purpose};
-use serde_json::Value;
+use birdsong_core::secrets;
+use birdsong_mail::oauth::{OAuthClient, OAuthProvider, OAuthTokens};
+use birdsong_mail::{CredentialResolver, ResolvedAuth, SecretStore};
 
 use crate::beeper::security_token;
-use crate::error::{CliError, Res};
-use crate::http;
+use crate::error::Res;
+use crate::rt::block_on;
 
-pub struct Provider {
-    pub token_endpoint: &'static str,
-    pub scope: &'static str,
-    pub sends_scope_on_refresh: bool,
+pub use birdsong_mail::ResolvedSecret as Secret;
+
+/// Calendar links ask for different scopes than the mail accounts of the same provider.
+pub fn google_calendar() -> OAuthProvider {
+    OAuthProvider { scope: "https://www.googleapis.com/auth/calendar.readonly openid email".into(), ..OAuthProvider::google() }
 }
 
-pub const MICROSOFT: Provider = Provider {
-    token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-    scope: "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access",
-    sends_scope_on_refresh: true,
-};
-pub const FASTMAIL: Provider = Provider {
-    token_endpoint: "https://api.fastmail.com/oauth/refresh",
-    scope: "https://www.fastmail.com/dev/protocol-imap https://www.fastmail.com/dev/protocol-smtp",
-    sends_scope_on_refresh: false,
-};
-pub const GOOGLE: Provider = Provider {
-    token_endpoint: "https://oauth2.googleapis.com/token",
-    scope: "https://mail.google.com/ openid email",
-    sends_scope_on_refresh: false,
-};
-pub const GOOGLE_CALENDAR: Provider = Provider {
-    token_endpoint: "https://oauth2.googleapis.com/token",
-    scope: "https://www.googleapis.com/auth/calendar.readonly openid email",
-    sends_scope_on_refresh: false,
-};
-pub const MICROSOFT_CALENDAR: Provider = Provider {
-    token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-    scope: "https://graph.microsoft.com/Calendars.Read https://graph.microsoft.com/User.Read offline_access openid email",
-    sends_scope_on_refresh: true,
-};
-
-pub fn named(name: Option<&str>) -> &'static Provider {
-    match name.map(str::to_lowercase).as_deref() {
-        Some("microsoft" | "outlook" | "office365") => &MICROSOFT,
-        Some("fastmail") => &FASTMAIL,
-        _ => &GOOGLE,
+pub fn microsoft_calendar() -> OAuthProvider {
+    OAuthProvider {
+        scope: "https://graph.microsoft.com/Calendars.Read https://graph.microsoft.com/User.Read offline_access openid email".into(),
+        ..OAuthProvider::microsoft()
     }
 }
 
-pub struct Tokens {
-    pub access_token: String,
-    pub refresh_token: Option<String>,
-}
-
-pub fn refresh(provider: &Provider, client_id: &str, client_secret: Option<&str>, refresh_token: &str) -> Res<Tokens> {
-    let mut fields = vec![("client_id", client_id), ("refresh_token", refresh_token), ("grant_type", "refresh_token")];
-    if let Some(s) = client_secret {
-        fields.push(("client_secret", s));
-    }
-    if provider.sends_scope_on_refresh {
-        fields.push(("scope", provider.scope));
-    }
-    let body: Vec<String> = fields.iter().map(|(k, v)| format!("{k}={}", http::form_encode(v))).collect();
-    let resp = http::request(
-        "POST",
-        provider.token_endpoint,
-        &[("Content-Type", "application/x-www-form-urlencoded")],
-        Some(body.join("&").as_bytes()),
-        Duration::from_secs(60),
-    )?;
-    let json: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-    if !(200..300).contains(&resp.status) {
-        let detail = json
-            .get("error_description")
-            .and_then(Value::as_str)
-            .or_else(|| json.get("error").and_then(Value::as_str))
-            .unwrap_or("token request failed");
-        return Err(CliError::new(detail));
-    }
-    let access = json
-        .get("access_token")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CliError::new("token response contained no access token"))?;
-    Ok(Tokens {
-        access_token: access.to_string(),
-        refresh_token: json.get("refresh_token").and_then(Value::as_str).map(str::to_string).or_else(|| Some(refresh_token.to_string())),
-    })
+pub fn refresh(provider: OAuthProvider, client_id: &str, client_secret: Option<&str>, refresh_token: &str) -> Res<OAuthTokens> {
+    let client = OAuthClient::new(provider, client_id, client_secret.map(str::to_string));
+    Ok(block_on(client.refresh(refresh_token))??)
 }
 
 pub fn secret(key: &str) -> Option<String> {
@@ -101,51 +44,82 @@ pub fn secret(key: &str) -> Option<String> {
     Some(v)
 }
 
-pub enum Secret {
-    Password(String),
-    AccessToken(String),
+/// The app's secret files first, then the login keychain (which is copied into the files).
+struct CliSecrets;
+
+impl SecretStore for CliSecrets {
+    fn get(&self, key: &str) -> Option<String> {
+        secret(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
+        secrets::set(key, value)
+    }
 }
 
-pub struct Auth {
-    pub username: String,
-    pub secret: Secret,
+pub fn imap_auth(cfg: &AccountConfig) -> Res<ResolvedAuth> {
+    let resolver = CredentialResolver::new(cfg.clone(), Arc::new(CliSecrets));
+    Ok(block_on(resolver.imap_auth())??)
 }
 
-pub fn imap_auth(cfg: &AccountConfig) -> Res<Auth> {
-    let imap = cfg.imap.as_ref().ok_or_else(|| CliError(format!("account \"{}\" has no IMAP settings", cfg.label)))?;
-    match cfg.auth_method() {
-        AuthMethod::Password => {
-            if let Some(p) = imap.password.as_ref().filter(|p| !p.is_empty()) {
-                return Ok(Auth { username: imap.user.clone(), secret: Secret::Password(p.clone()) });
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// One-shot token endpoint; returns its provider and the request it received.
+    fn token_endpoint(status: &'static str, body: &'static str) -> (OAuthProvider, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if let Some(i) = text.find("\r\n\r\n") {
+                    let len: usize = text.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
+                    if got.len() >= i + 4 + len || n == 0 {
+                        break;
+                    }
+                }
             }
-            let stored = secret(&secrets::key(&cfg.id, Purpose::Imap))
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| CliError(format!("no password saved for \"{}\" — open Accounts and sign in again", cfg.label)))?;
-            Ok(Auth { username: imap.user.clone(), secret: Secret::Password(stored) })
-        }
-        AuthMethod::Oauth => {
-            let client_id = cfg
-                .oauth_client_id
-                .as_deref()
-                .ok_or_else(|| CliError(format!("account \"{}\" has no OAuth client id", cfg.label)))?;
-            let refresh_key = secrets::key(&cfg.id, Purpose::OauthRefresh);
-            // Same lock the app takes: Microsoft and Fastmail rotate refresh tokens, so two
-            // processes refreshing with the same one would make the second fail. Read the
-            // token only once the lock is held.
-            let _lock = birdsong_mail::refresh_lock::acquire_blocking(&birdsong_core::paths::support_dir()).ok();
-            let rt = secret(&refresh_key)
-                .ok_or_else(|| CliError(format!("\"{}\" is not signed in — open Accounts and reconnect", cfg.label)))?;
-            let cs = secret(&secrets::key(&cfg.id, Purpose::OauthClientSecret));
-            let tokens = refresh(named(cfg.oauth_provider.as_deref()), client_id, cs.as_deref(), &rt)?;
-            if let Some(rotated) = tokens.refresh_token.as_ref().filter(|r| **r != rt)
-                && let Err(e) = secrets::set(&refresh_key, rotated)
-            {
-                return Err(CliError(format!(
-                    "could not save the renewed sign-in for \"{}\" ({e}) — open Accounts and reconnect",
-                    cfg.label
-                )));
-            }
-            Ok(Auth { username: imap.user.clone(), secret: Secret::AccessToken(tokens.access_token) })
-        }
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            s.write_all(reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let provider = OAuthProvider { token_endpoint: format!("http://127.0.0.1:{port}/token"), ..google_calendar() };
+        (provider, handle)
+    }
+
+    #[test]
+    fn calendar_refresh_posts_the_grant_and_keeps_the_old_refresh_token() {
+        let (provider, request) = token_endpoint("200 OK", r#"{"access_token":"fresh","expires_in":3600}"#);
+        let tokens = refresh(provider, "cid", Some("sec"), "old-refresh").unwrap();
+        assert_eq!(tokens.access_token, "fresh");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("old-refresh"));
+        let request = request.join().unwrap();
+        assert!(request.starts_with("POST /token "));
+        assert!(request.ends_with("client_id=cid&refresh_token=old-refresh&grant_type=refresh_token&client_secret=sec"));
+    }
+
+    #[test]
+    fn refresh_failure_reports_the_providers_description() {
+        let (provider, _) = token_endpoint("400 Bad Request", r#"{"error":"invalid_grant","error_description":"Token has been revoked."}"#);
+        let err = refresh(provider, "cid", None, "r").unwrap_err();
+        assert_eq!(err.0, "Token has been revoked.");
+    }
+
+    #[test]
+    fn calendar_scopes_differ_from_mail_scopes() {
+        assert!(google_calendar().scope.contains("calendar.readonly"));
+        assert!(!OAuthProvider::google().scope.contains("calendar"));
+        assert_eq!(microsoft_calendar().token_endpoint, OAuthProvider::microsoft().token_endpoint);
+        assert!(microsoft_calendar().sends_scope_on_refresh);
     }
 }
