@@ -15,14 +15,21 @@ const FIXED: &[(&str, &[(&str, &str)])] = &[
         "Message box",
         &[
             ("↵", "Send"),
-            ("⌥↵", "New line"),
-            (":name", "Emoji, ↑↓ then ⇥ or ↵"),
-            ("⇥", "Accept suggested reply"),
-            ("esc", "Dismiss suggestion"),
+            ("⌘↵", "Send"),
+            ("⇧↵", "New line"),
             ("/", "Ask Birdsong about this chat"),
         ],
     ),
-    ("Drafts", &[("→", "Send the top draft"), ("←", "Discard"), ("E", "Edit"), ("↓", "Skip")]),
+    (
+        "Conversation list",
+        &[
+            ("J / ↓", "Next conversation"),
+            ("K / ↑", "Previous conversation"),
+            ("↵ / R", "Reply"),
+            ("E", "Archive"),
+            ("esc", "Close or clear search"),
+        ],
+    ),
 ];
 
 #[derive(Default)]
@@ -33,6 +40,7 @@ impl Global for Slot {}
 pub struct ShortcutsSheet {
     focus: FocusHandle,
     recording: Option<ShortcutAction>,
+    rejected: Option<String>,
     scroll: ScrollHandle,
     _intercept: Option<Subscription>,
 }
@@ -54,7 +62,7 @@ pub fn toggle(cx: &mut App) {
 }
 
 pub fn open(cx: &mut App) {
-    let sheet = cx.new(|cx| ShortcutsSheet { focus: cx.focus_handle(), recording: None, scroll: ScrollHandle::new(), _intercept: None });
+    let sheet = cx.new(|cx| ShortcutsSheet { focus: cx.focus_handle(), recording: None, rejected: None, scroll: ScrollHandle::new(), _intercept: None });
     let focus = sheet.read(cx).focus.clone();
     cx.set_global(Slot(Some(sheet)));
     cx.defer(move |cx| {
@@ -91,6 +99,7 @@ pub fn overlay(cx: &App) -> Option<AnyElement> {
 impl ShortcutsSheet {
     fn start_recording(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
         self.recording = Some(action);
+        self.rejected = None;
         let weak = cx.weak_entity();
         self._intercept = Some(cx.intercept_keystrokes(move |ev, _, cx| {
             let stroke = ev.keystroke.clone();
@@ -102,6 +111,7 @@ impl ShortcutsSheet {
 
     fn stop_recording(&mut self, cx: &mut Context<Self>) {
         self.recording = None;
+        self.rejected = None;
         self._intercept = None;
         cx.notify();
     }
@@ -120,6 +130,11 @@ impl ShortcutsSheet {
             return;
         }
         if let Some(binding) = keymap::Binding::from_keystroke(stroke) {
+            if binding.is_reserved() {
+                self.rejected = Some(format!("{} is reserved", binding.display()));
+                cx.notify();
+                return;
+            }
             keymap::update(cx, |k| k.set(Some(binding), target));
             self.stop_recording(cx);
         }
@@ -129,11 +144,11 @@ impl ShortcutsSheet {
         let recording = self.recording == Some(action);
         let custom = keys.is_custom(action) && !recording;
         let (label, color) = if recording {
-            ("Type shortcut…".to_string(), t.text)
+            (self.rejected.clone().unwrap_or_else(|| "Type shortcut…".to_string()), if self.rejected.is_some() { t.destructive } else { t.text })
         } else if let Some(h) = keys.hint(action) {
             (h, t.text3)
         } else {
-            ("None".to_string(), t.text4)
+            ("None".to_string(), t.text3)
         };
         div()
             .flex()
@@ -188,7 +203,7 @@ fn section(t: &Theme, title: &'static str, rows: Vec<AnyElement>) -> impl IntoEl
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(title))
+        .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text3).child(title))
         .children(rows)
 }
 
@@ -209,8 +224,10 @@ fn key_hint(t: &Theme, text: &'static str) -> impl IntoElement {
 }
 
 impl Render for ShortcutsSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
+        let viewport = window.viewport_size();
+        let (vw, vh) = (crate::zoom::unscale(viewport.width.to_f64() as f32), crate::zoom::unscale(viewport.height.to_f64() as f32));
         let keys = cx.global::<KeyBindings>().clone();
         let any_custom = !keys.overrides.is_empty();
         let mut columns: [Vec<AnyElement>; 2] = [vec![], vec![]];
@@ -246,8 +263,8 @@ impl Render for ShortcutsSheet {
                     close(cx);
                 }
             }))
-            .w(px(680.))
-            .h(px(560.))
+            .w(px(680f32.min(vw - 32.).max(0.)))
+            .h(px(560f32.min(vh - 32.).max(0.)))
             .rounded(px(14.))
             .bg(t.page)
             .border_1()
@@ -265,7 +282,7 @@ impl Render for ShortcutsSheet {
                     .pt(px(18.))
                     .pb(px(6.))
                     .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Keyboard shortcuts"))
-                    .child(div().text_size(px(12.)).text_color(t.text4).child("Click a shortcut to change it"))
+                    .child(div().text_size(px(12.)).text_color(t.text3).child("Click a shortcut to change it"))
                     .child(div().flex_1())
                     .when(any_custom, |d| {
                         d.child(button(&t, "shortcuts-reset", "Reset all", Variant::Ghost, Size::Sm).on_click(cx.listener(|this, _, _, cx| {

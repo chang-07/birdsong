@@ -95,9 +95,10 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                         let s = state.lock();
                         out.extend(
                             format!(
-                                "* {} EXISTS\r\n* OK [UIDVALIDITY {}] ok\r\n{tag} OK [READ-WRITE] done\r\n",
+                                "* {} EXISTS\r\n* OK [UIDVALIDITY {}] ok\r\n* OK [UIDNEXT {}] next\r\n{tag} OK [READ-WRITE] done\r\n",
                                 s.msgs.len(),
-                                s.validity
+                                s.validity,
+                                s.next_uid + 1
                             )
                             .bytes(),
                         );
@@ -524,5 +525,76 @@ async fn polls_when_idle_is_refused() {
     h.connector.mark_read(&conv).await.unwrap();
     eventually("poll picked up new mail", || message_count(&store) == 2).await;
     assert!(mailbox.lock().log.iter().any(|l| l == "NOOP"));
+    h.task.abort();
+}
+
+#[tokio::test]
+async fn uidvalidity_change_on_empty_mailbox_resets_lastuid() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 2, next_uid: 40, ..Default::default() }));
+    let push = Arc::new(Notify::new());
+    let port = fake_imap(mailbox.clone(), push.clone()).await;
+    let cfg = config(port, 1, 10);
+    let store = Arc::new(Store::in_memory().unwrap());
+    store.upsert_account(&cfg.account()).unwrap();
+    store.set_sync_state("test-acct", CURSOR_UIDVALIDITY, "999").unwrap();
+    store.set_sync_state("test-acct", CURSOR_LASTUID, "500").unwrap();
+    let h = start(store.clone(), &cfg);
+    eventually("idle", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    assert_eq!(store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref(), Some("40"));
+    assert_eq!(store.sync_state("test-acct", CURSOR_UIDVALIDITY).unwrap().as_deref(), Some("2"));
+    mailbox.lock().add(email("<new@x.test>", &[], "N <n@example.test>", "New", "after reset"), false);
+    push.notify_waiters();
+    eventually("new mail after reset", || message_count(&store) == 1).await;
+    assert!(mailbox.lock().log.iter().any(|l| l == "UID SEARCH UID 41:*"));
+    h.task.abort();
+}
+
+#[tokio::test]
+async fn fresh_account_without_backfill_starts_at_uidnext() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 5, ..Default::default() }));
+    for i in 0..3 {
+        mailbox.lock().add(email(&format!("<o{i}@x.test>"), &[], "O <o@example.test>", "Old", "old"), false);
+    }
+    let push = Arc::new(Notify::new());
+    let port = fake_imap(mailbox.clone(), push.clone()).await;
+    let cfg = config(port, 1, 0);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("idle", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    assert_eq!(store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref(), Some("3"));
+    assert_eq!(message_count(&store), 0);
+    mailbox.lock().add(email("<n@x.test>", &[], "N <n@example.test>", "New", "new"), false);
+    push.notify_waiters();
+    eventually("only the new message", || message_count(&store) == 1).await;
+    let log = mailbox.lock().log.clone();
+    assert!(log.iter().any(|l| l == "UID SEARCH UID 4:*"), "{log:?}");
+    assert!(!log.iter().any(|l| l.contains(" 1:*")), "{log:?}");
+    h.task.abort();
+}
+
+#[tokio::test]
+async fn failed_store_write_holds_the_cursor() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 9, ..Default::default() }));
+    mailbox.lock().add(email("<a@x.test>", &[], "A <a@example.test>", "A", "a"), false);
+    mailbox.lock().add(email("<b@x.test>", &[], "B <b@example.test>", "B", "b"), false);
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 10);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = Arc::new(Store::open(&path).unwrap());
+    store.upsert_account(&cfg.account()).unwrap();
+    store.set_sync_state("test-acct", CURSOR_UIDVALIDITY, "9").unwrap();
+    store.set_sync_state("test-acct", CURSOR_LASTUID, "1").unwrap();
+    store.set_sync_state("test-acct", CURSOR_HTML_BACKFILL, "1").unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    raw.execute_batch("CREATE TRIGGER fail_ingest BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'disk full'); END;")
+        .unwrap();
+    let h = start(store.clone(), &cfg);
+    eventually("failed fetch", || mailbox.lock().log.iter().any(|l| l.starts_with("UID FETCH 2"))).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref(), Some("1"));
+    raw.execute_batch("DROP TRIGGER fail_ingest;").unwrap();
+    eventually("retry delivers", || message_count(&store) == 1).await;
+    eventually("cursor advances", || store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref() == Some("2")).await;
     h.task.abort();
 }

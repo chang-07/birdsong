@@ -447,7 +447,7 @@ impl Crypto {
         }
     }
 
-    pub async fn enable_backup_uploads(&self, seed: &str, version: &str, reset_first: bool) {
+    pub async fn enable_backup_uploads(&self, seed: &str, version: &str, reset_first: bool) -> bool {
         let r = guarded("enableBackup", async {
             let backup = self.machine.backup_machine();
             if reset_first {
@@ -469,12 +469,13 @@ impl Crypto {
             Ok(())
         })
         .await;
-        if let Err(e) = r {
+        if let Err(e) = &r {
             cryptolog::write(&format!("enableBackup failed: {e:#}"));
         }
+        r.is_ok()
     }
 
-    pub async fn self_sign_device(&self) {
+    pub async fn self_sign_device(&self) -> bool {
         let r = guarded("selfSignDevice", async {
             let device = self
                 .machine
@@ -488,8 +489,14 @@ impl Crypto {
         })
         .await;
         match r {
-            Ok(()) => cryptolog::write(&format!("self-signed device {} and uploaded the signature", self.device_id())),
-            Err(e) => cryptolog::write(&format!("selfSignDevice failed: {e:#}")),
+            Ok(()) => {
+                cryptolog::write(&format!("self-signed device {} and uploaded the signature", self.device_id()));
+                true
+            }
+            Err(e) => {
+                cryptolog::write(&format!("selfSignDevice failed: {e:#}"));
+                false
+            }
         }
     }
 

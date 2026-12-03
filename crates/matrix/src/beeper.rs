@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,6 +19,29 @@ pub const DEFAULT_BASE_URL: &str = "http://localhost:23373";
 
 const ID_UNSAFE: &AsciiSet = &CONTROLS.add(b' ').add(b'/').add(b'?').add(b'#').add(b'%').add(b'"').add(b'<').add(b'>').add(b'\\');
 const MAX_BODY: usize = 64 * 1024 * 1024;
+const FULL_MEMBERS: usize = 500;
+const LIVE_POLL: Duration = Duration::from_secs(120);
+const EVENT_SETTLE: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Feed {
+    Up,
+    Down,
+    Chat(String),
+}
+
+pub fn feed_event(frame: &str) -> Option<Feed> {
+    let v: Value = serde_json::from_str(frame).ok()?;
+    match v.get("type")?.as_str()? {
+        "ready" => Some(Feed::Up),
+        "chat.upserted" | "message.upserted" | "message.deleted" => s(&v, "chatID").filter(|c| !c.is_empty()).map(Feed::Chat),
+        "error" => {
+            tracing::warn!("Beeper events: {}", s(&v, "message").unwrap_or_default());
+            None
+        }
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BeeperUser {
@@ -287,6 +311,31 @@ impl BeeperClient {
         Ok(serde_json::from_slice(&data)?)
     }
 
+    pub async fn events(&self, tx: &tokio::sync::mpsc::UnboundedSender<Feed>) -> anyhow::Result<()> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message as Frame, client::IntoClientRequest};
+        let url = format!("{}/v1/ws", self.base_url.replacen("http", "ws", 1));
+        let mut req = url.into_client_request()?;
+        req.headers_mut().insert("Authorization", format!("Bearer {}", self.token).parse()?);
+        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(req)).await??;
+        while let Some(frame) = ws.next().await {
+            let text = match frame? {
+                Frame::Text(t) => t,
+                Frame::Close(_) => break,
+                _ => continue,
+            };
+            let Some(event) = feed_event(&text) else { continue };
+            if event == Feed::Up {
+                let subscribe = json!({ "type": "subscriptions.set", "chatIDs": ["*"] }).to_string();
+                ws.send(Frame::Text(subscribe.into())).await?;
+            }
+            if tx.send(event).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn accounts(&self) -> anyhow::Result<Vec<BeeperAccount>> {
         let v = self.request(Method::GET, "/v1/accounts", &[], None).await?;
         let list = v.as_array().ok_or_else(|| anyhow::anyhow!("unexpected Beeper accounts response"))?;
@@ -303,6 +352,11 @@ impl BeeperClient {
         }
         let v = self.request(Method::GET, "/v1/chats", &q, None).await?;
         Ok(BeeperList::from_json(&v, BeeperChat::from_json))
+    }
+
+    pub async fn chat_with_members(&self, id: &str, max: usize) -> anyhow::Result<BeeperChat> {
+        let v = self.request(Method::GET, &format!("/v1/chats/{}", encode_id(id)), &[("maxParticipantCount", max.to_string())], None).await?;
+        BeeperChat::from_json(&v).ok_or_else(|| anyhow::anyhow!("unexpected Beeper chat response"))
     }
 
     pub async fn chat(&self, id: &str) -> anyhow::Result<BeeperChat> {
@@ -472,7 +526,7 @@ pub fn convert(msg: &BeeperMessage, chat: &BeeperChat, page: &[BeeperMessage], a
     })
 }
 
-pub fn deliver_page(ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], account: &Account, repair: bool) {
+pub fn deliver_page(ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], account: &Account, repair: bool) -> anyhow::Result<()> {
     let converted: Vec<Converted> = page.iter().filter_map(|m| convert(m, chat, page, account)).collect();
     if repair {
         for c in &converted {
@@ -482,10 +536,11 @@ pub fn deliver_page(ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], ac
         }
     }
     let batch: Vec<IncomingMessage> = converted.iter().map(|c| c.message.clone()).collect();
-    ctx.deliver_batch(&batch);
+    ctx.try_deliver_batch(&batch)?;
     for c in &converted {
         ctx.react(&c.message.external_id, &c.reactions);
     }
+    Ok(())
 }
 
 fn register_avatars(chat: &BeeperChat) {
@@ -506,6 +561,14 @@ fn register_avatars(chat: &BeeperChat) {
     }
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct BeeperConnector {
     inner: Arc<BeeperInner>,
 }
@@ -517,6 +580,7 @@ struct BeeperInner {
     backfill_chats: usize,
     last_activity: Mutex<HashMap<String, Option<String>>>,
     ctx: Mutex<Option<Context>>,
+    poll_failing: AtomicBool,
 }
 
 impl BeeperConnector {
@@ -542,6 +606,7 @@ impl BeeperConnector {
                 backfill_chats,
                 last_activity: Mutex::new(HashMap::new()),
                 ctx: Mutex::new(None),
+                poll_failing: AtomicBool::new(false),
             }),
         }
     }
@@ -555,30 +620,80 @@ impl BeeperInner {
     async fn backfill(&self, ctx: &Context) -> anyhow::Result<()> {
         let chats = self.client.chats(self.backfill_chats, &[], None).await?;
         for chat in &chats.items {
-            self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
-            register_avatars(chat);
             let page = self.client.messages(&chat.id, None, None).await?;
-            deliver_page(ctx, chat, &page.items, &self.account, true);
+            self.register_people(chat, &page.items).await;
+            deliver_page(ctx, chat, &page.items, &self.account, true)?;
+            self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
         }
+        avatars::persist();
         Ok(())
     }
 
     async fn poll_once(&self, ctx: &Context) {
-        let Ok(chats) = self.client.chats(self.backfill_chats, &[], None).await else { return };
+        let chats = match self.client.chats(self.backfill_chats, &[], None).await {
+            Ok(c) => c,
+            Err(e) => {
+                self.poll_failing.store(true, Ordering::SeqCst);
+                ctx.status(ConnectorState::Error, Some(format!("Beeper Desktop is unreachable: {e:#}")));
+                return;
+            }
+        };
+        if self.poll_failing.swap(false, Ordering::SeqCst) {
+            ctx.status(ConnectorState::Live, None);
+        }
         for chat in &chats.items {
-            let changed = {
-                let mut la = self.last_activity.lock();
-                let changed = la.get(&chat.id) != Some(&chat.last_activity);
-                la.insert(chat.id.clone(), chat.last_activity.clone());
-                changed
-            };
+            let changed = self.last_activity.lock().get(&chat.id) != Some(&chat.last_activity);
             if !changed && chat.unread_count.unwrap_or(0) <= 0 {
                 continue;
             }
-            register_avatars(chat);
             let Ok(page) = self.client.messages(&chat.id, None, None).await else { continue };
-            deliver_page(ctx, chat, &page.items, &self.account, false);
+            self.register_people(chat, &page.items).await;
+            if deliver_page(ctx, chat, &page.items, &self.account, false).is_ok() {
+                self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
+            }
         }
+        avatars::persist();
+    }
+
+    async fn register_people(&self, chat: &BeeperChat, page: &[BeeperMessage]) {
+        register_avatars(chat);
+        let listed = |id: &str| chat.participants.iter().any(|p| p.id.as_deref() == Some(id));
+        let missing = page.iter().any(|m| m.is_sender != Some(true) && m.sender_id.as_deref().is_some_and(|id| !listed(id)));
+        if missing && let Ok(full) = self.client.chat_with_members(&chat.id, FULL_MEMBERS).await {
+            register_avatars(&full);
+        }
+    }
+
+    async fn sync_chat(&self, ctx: &Context, chat_id: &str) {
+        let (Ok(chat), Ok(page)) = tokio::join!(self.client.chat(chat_id), self.client.messages(chat_id, None, None)) else { return };
+        self.register_people(&chat, &page.items).await;
+        if deliver_page(ctx, &chat, &page.items, &self.account, false).is_ok() {
+            self.last_activity.lock().insert(chat_id.to_string(), chat.last_activity.clone());
+        }
+        avatars::persist();
+    }
+
+    fn listen(self: &Arc<Self>) -> (tokio::sync::mpsc::UnboundedReceiver<Feed>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = self.client.clone();
+        let task = tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                let started = std::time::Instant::now();
+                if let Err(e) = client.events(&tx).await {
+                    tracing::debug!("Beeper events closed: {e:#}");
+                }
+                if tx.send(Feed::Down).is_err() {
+                    return;
+                }
+                if started.elapsed() > Duration::from_secs(60) {
+                    backoff = Duration::from_secs(1);
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        });
+        (rx, task)
     }
 
     async fn refresh(&self, chat_id: &str, expecting: &str) {
@@ -589,8 +704,9 @@ impl BeeperInner {
             let (Ok(chat), Ok(page)) = (self.client.chat(chat_id).await, self.client.messages(chat_id, None, None).await) else {
                 continue;
             };
-            deliver_page(&ctx, &chat, &page.items, &self.account, false);
-            self.last_activity.lock().insert(chat_id.to_string(), chat.last_activity.clone());
+            if deliver_page(&ctx, &chat, &page.items, &self.account, false).is_ok() {
+                self.last_activity.lock().insert(chat_id.to_string(), chat.last_activity.clone());
+            }
             if page.items.iter().any(|m| m.is_sender == Some(true) && m.text.as_deref().unwrap_or("").contains(&prefix)) {
                 return;
             }
@@ -612,9 +728,42 @@ impl birdsong_core::Connector for BeeperConnector {
         if self.inner.poll_interval.is_zero() {
             return Ok(());
         }
+        let (mut feed, task) = self.inner.listen();
+        let _stop = AbortOnDrop(task);
+        let mut live = false;
         loop {
-            tokio::time::sleep(self.inner.poll_interval).await;
-            self.inner.poll_once(&ctx).await;
+            let wait = if live { LIVE_POLL } else { self.inner.poll_interval };
+            let first = tokio::select! {
+                ev = feed.recv() => ev,
+                _ = tokio::time::sleep(wait) => {
+                    self.inner.poll_once(&ctx).await;
+                    continue;
+                }
+            };
+            let Some(first) = first else { anyhow::bail!("Beeper event feed stopped") };
+            tokio::time::sleep(EVENT_SETTLE).await;
+            let mut chats = HashSet::new();
+            let mut resync = false;
+            let mut next = Some(first);
+            while let Some(ev) = next {
+                match ev {
+                    Feed::Up => {
+                        live = true;
+                        resync = true;
+                    }
+                    Feed::Down => live = false,
+                    Feed::Chat(id) => {
+                        chats.insert(id);
+                    }
+                }
+                next = feed.try_recv().ok();
+            }
+            if resync {
+                self.inner.poll_once(&ctx).await;
+            }
+            for id in chats {
+                self.inner.sync_chat(&ctx, &id).await;
+            }
         }
     }
 
@@ -627,6 +776,10 @@ impl birdsong_core::Connector for BeeperConnector {
     }
 
     fn threads_replies(&self) -> bool {
+        true
+    }
+
+    fn supports_reactions(&self) -> bool {
         true
     }
 
@@ -644,8 +797,7 @@ impl birdsong_core::Connector for BeeperConnector {
     }
 
     async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
-        let _ = self.inner.client.mark_read(&conversation.external_id).await;
-        Ok(())
+        self.inner.client.mark_read(&conversation.external_id).await
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

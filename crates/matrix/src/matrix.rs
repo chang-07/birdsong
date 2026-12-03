@@ -78,7 +78,9 @@ struct State {
     room_name_attempted: HashMap<String, Instant>,
     backup_fetch_attempted: HashMap<String, Instant>,
     reactions: HashMap<String, Vec<Reaction>>,
-    reaction_targets: HashMap<String, String>,
+    reaction_targets: HashMap<String, (String, String)>,
+    joined: HashMap<String, Vec<String>>,
+    member_epoch: u64,
 }
 
 impl Directory {
@@ -191,6 +193,13 @@ impl<'a> Sink<'a> {
     fn redact(&mut self, id: &str) {
         self.flush();
         self.ctx.redact(id);
+    }
+
+    fn stored_sender(&mut self, external_id: &str) -> Option<String> {
+        self.flush();
+        let id = birdsong_core::Store::identifier(&[&self.ctx.account_id, external_id]);
+        let m = self.ctx.store.message(&id).ok().flatten()?;
+        (m.account_id == self.ctx.account_id && m.external_id == external_id).then_some(m.sender_handle)
     }
 
     fn react(&mut self, id: &str, keys: &[String]) {
@@ -344,7 +353,7 @@ impl birdsong_core::Connector for MatrixConnector {
         let room = &conversation.external_id;
         let Some(event) = self.last_event_id(room) else { return Ok(()) };
         let path = format!("/_matrix/client/v3/rooms/{}/receipt/m.read/{}", escape(room), escape(&event));
-        let _ = self.inner.http.request(Method::POST, &path, &[], Some(&json!({}))).await;
+        self.inner.http.request(Method::POST, &path, &[], Some(&json!({}))).await?;
         Ok(())
     }
 
@@ -535,13 +544,14 @@ impl Inner {
         *self.crypto.lock() = Some(crypto.clone());
         if let Some(creds) = self.load_backup_credentials() {
             let needs_signature = ctx.cursor(keys::SELF_SIGNED).is_none();
-            ctx.set_cursor(keys::SELF_SIGNED, "1");
             let reset_first = ctx.cursor(keys::BACKUP_BODY_FIX).is_none();
-            ctx.set_cursor(keys::BACKUP_BODY_FIX, "1");
+            let ctx = ctx.clone();
             tokio::spawn(async move {
-                crypto.enable_backup_uploads(&creds.seed, &creds.version, reset_first).await;
-                if needs_signature {
-                    crypto.self_sign_device().await;
+                if crypto.enable_backup_uploads(&creds.seed, &creds.version, reset_first).await && reset_first {
+                    ctx.set_cursor(keys::BACKUP_BODY_FIX, "1");
+                }
+                if needs_signature && crypto.self_sign_device().await {
+                    ctx.set_cursor(keys::SELF_SIGNED, "1");
                 }
                 crypto.upload_pending_backup().await;
             });
@@ -633,6 +643,7 @@ impl Inner {
             let mut st = self.state.lock();
             for room_id in leave.keys() {
                 st.rooms.remove(room_id);
+                st.joined.remove(room_id);
             }
         }
     }
@@ -649,6 +660,10 @@ impl Inner {
             }
             for e in state_events.iter().chain(timeline) {
                 absorb(e, &mut rs, room_id, &mut effects);
+            }
+            if state_events.iter().chain(timeline).any(|e| str_field(e, "type") == Some("m.room.member")) {
+                st.joined.remove(room_id);
+                st.member_epoch = st.member_epoch.wrapping_add(1);
             }
             let previous = rs.title.clone();
             let title = st.dir.title(self.me(), room_id, &rs);
@@ -671,9 +686,11 @@ impl Inner {
                 let target = str_field(event, "redacts")
                     .or_else(|| event.get("content").and_then(|c| str_field(c, "redacts")))
                     .map(str::to_string);
-                if let Some(t) = target {
-                    self.redact_reaction(sink, &t);
-                    sink.redact(&t);
+                if let (Some(t), Some(redacter)) = (target, str_field(event, "sender")) {
+                    self.redact_reaction(sink, &t, redacter);
+                    if sink.stored_sender(&t).as_deref() == Some(redacter) {
+                        sink.redact(&t);
+                    }
                 }
             }
             Some("m.room.encrypted") => self.handle_encrypted(sink, event, room_id).await,
@@ -748,7 +765,10 @@ impl Inner {
             && let Some(target) = str_field(rel, "event_id")
         {
             let replacement = content.get("m.new_content");
-            if let Some(body) = replacement.and_then(|r| str_field(r, "body")) {
+            if let Some(body) = replacement.and_then(|r| str_field(r, "body"))
+                && let Some(editor) = str_field(event, "sender")
+                && sink.stored_sender(target).as_deref() == Some(editor)
+            {
                 let rendered = {
                     let st = self.state.lock();
                     naming::render(
@@ -839,6 +859,7 @@ impl Inner {
             return;
         }
         let reaction_id = str_field(event, "event_id").map(str::to_string);
+        let sender = str_field(event, "sender").unwrap_or_default().to_string();
         sink.flush();
         let seeded = !self.state.lock().reactions.contains_key(target);
         let seed = if seeded { self.stored_reactions(room_id, target) } else { Vec::new() };
@@ -854,17 +875,20 @@ impl Inner {
             list.push(Reaction { event_id: reaction_id.clone(), key: key.to_string() });
             let keys = reaction_keys(list);
             if let Some(r) = reaction_id {
-                st.reaction_targets.insert(r, target.to_string());
+                st.reaction_targets.insert(r, (target.to_string(), sender));
             }
             keys
         };
         sink.react(target, &keys);
     }
 
-    fn redact_reaction(&self, sink: &mut Sink<'_>, reaction_id: &str) {
+    fn redact_reaction(&self, sink: &mut Sink<'_>, reaction_id: &str, redacter: &str) {
         let update = {
             let mut st = self.state.lock();
-            let Some(target) = st.reaction_targets.remove(reaction_id) else { return };
+            if st.reaction_targets.get(reaction_id).is_none_or(|(_, sender)| sender != redacter) {
+                return;
+            }
+            let Some((target, _)) = st.reaction_targets.remove(reaction_id) else { return };
             let Some(list) = st.reactions.get_mut(&target) else { return };
             list.retain(|r| r.event_id.as_deref() != Some(reaction_id));
             (target, reaction_keys(list))
@@ -872,12 +896,15 @@ impl Inner {
         sink.react(&update.0, &update.1);
     }
 
-    async fn fetch_joined_members(&self, room_id: &str) -> Vec<String> {
+    async fn fetch_joined_members(&self, room_id: &str) -> Option<Vec<String>> {
+        let epoch = self.state.lock().member_epoch;
         let path = format!("/_matrix/client/v3/rooms/{}/joined_members", escape(room_id));
-        let Ok(resp) = self.http.get(&path, &[]).await else { return Vec::new() };
-        let Some(joined) = resp.get("joined").and_then(Value::as_object) else { return Vec::new() };
+        let resp = self.http.get(&path, &[]).await.ok()?;
+        let joined = resp.get("joined").and_then(Value::as_object)?;
         let mut avatars_seen = Vec::new();
-        let members = {
+        let mut members: Vec<String> = joined.keys().cloned().collect();
+        members.sort();
+        {
             let mut st = self.state.lock();
             let rs = st.rooms.entry(room_id.to_string()).or_default();
             for (user, profile) in joined {
@@ -887,14 +914,27 @@ impl Inner {
                     avatars_seen.push((user.clone(), a.to_string()));
                 }
             }
-            let mut m: Vec<String> = rs.members.keys().cloned().collect();
-            m.sort();
-            m
-        };
+            if st.member_epoch == epoch && !members.is_empty() {
+                st.joined.insert(room_id.to_string(), members.clone());
+            }
+        }
         for (u, a) in avatars_seen {
             self.register_avatar(&u, &a);
         }
-        members
+        Some(members)
+    }
+
+    async fn encryption_members(&self, room_id: &str) -> Vec<String> {
+        if let Some(cached) = self.state.lock().joined.get(room_id).cloned() {
+            return cached;
+        }
+        if let Some(full) = self.fetch_joined_members(room_id).await.filter(|m| !m.is_empty()) {
+            return full;
+        }
+        let mut known: Vec<String> =
+            self.state.lock().rooms.get(room_id).map(|r| r.members.keys().cloned().collect()).unwrap_or_default();
+        known.sort();
+        known
     }
 
     async fn resolve_sender_names(&self, ctx: &Context) {
@@ -1029,17 +1069,7 @@ impl Inner {
             let crypto = self
                 .crypto()
                 .ok_or_else(|| MatrixError::new("this room is encrypted and encryption is not running yet"))?;
-            let mut members: Vec<String> = self
-                .state
-                .lock()
-                .rooms
-                .get(room_id)
-                .map(|r| r.members.keys().cloned().collect())
-                .unwrap_or_default();
-            members.sort();
-            if members.is_empty() {
-                members = self.fetch_joined_members(room_id).await;
-            }
+            let members = self.encryption_members(room_id).await;
             if members.is_empty() {
                 return Err(MatrixError::new("could not load this room's members to encrypt for").into());
             }
@@ -1165,11 +1195,11 @@ impl Inner {
         let backup = self.http.get("/_matrix/client/v3/room_keys/keys", &[("version", version_id.as_str())]).await?;
         let result = crypto.restore_from_backup(seed.clone(), Value::Object(backup)).await?;
 
-        crypto.enable_backup_uploads(&seed, &version_id, true).await;
-        self.set_cursor(keys::BACKUP_BODY_FIX, "1");
-        if self.cursor(keys::SELF_SIGNED).is_none() {
+        if crypto.enable_backup_uploads(&seed, &version_id, true).await {
+            self.set_cursor(keys::BACKUP_BODY_FIX, "1");
+        }
+        if self.cursor(keys::SELF_SIGNED).is_none() && crypto.self_sign_device().await {
             self.set_cursor(keys::SELF_SIGNED, "1");
-            crypto.self_sign_device().await;
         }
         crypto.upload_pending_backup().await;
         self.unlock_or_resync().await;

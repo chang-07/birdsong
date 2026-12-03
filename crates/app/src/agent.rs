@@ -67,13 +67,15 @@ pub fn transcript(msgs: &[Message]) -> String {
 
 pub fn prompt(title: &str, network: &str, transcript: &str) -> String {
     format!(
-        "You help Chang triage his messages. Below are the latest messages in the {network} chat \"{title}\", oldest first; lines from Chang are marked \"Chang\".\n\n\
+        "You help Chang triage messages. Below are the latest messages in the {network} chat \"{title}\", oldest first; lines from Chang are marked \"Chang\".\n\n\
          {transcript}\n\n\
-         Does Chang owe a reply to the most recent messages? Yes if someone asked him something, asked him to do something, is making plans with him, \
-         or is waiting on him. No for FYIs, reactions, jokes or group chatter not aimed at him, automated or marketing messages, verification codes, \
+         Does Chang owe a reply to the most recent messages? Yes if someone asked Chang something, asked them to do something, is making plans with them, \
+         or is waiting on them. No for FYIs, reactions, jokes or group chatter not aimed at Chang, automated or marketing messages, verification codes, \
          or anything Chang already answered.\n\
-         If yes, write the reply Chang would send: short, in his voice and register from this chat (casual and lowercase if he writes that way), \
-         no greeting or sign-off unless he uses them, and never invent facts, times or commitments he hasn't stated; when unsure, keep it noncommittal. \
+         Also answer No if a real reply needs something only Chang knows and the chat doesn't show: whether they're free, what they think, \
+         what happened, a plan, a promise, a name or a number. Don't paper over that with a vague or made-up answer; Chang will write those themselves.\n\
+         If yes, write the reply Chang would send, using only what this chat already says: short, in Chang's voice and register from this chat \
+         (casual and lowercase if they write that way), no greeting or sign-off unless they use them, no new facts, people, times or commitments. \
          Answer with exactly one line and nothing else:\n\
          REPLY: <the message text>\n\
          or\n\
@@ -136,7 +138,7 @@ pub fn delivered(store: &Arc<Store>, ids: Vec<String>, cx: &mut App) {
             .filter_map(|id| {
                 let (conv, msgs) = store.conversation(&id).ok().flatten()?;
                 let last = msgs.last()?;
-                if conv.kind == AccountKind::Email || looks_like_code(&last.body) {
+                if conv.kind == AccountKind::Email || crate::companion::is_companion(&conv.account_id) || looks_like_code(&last.body) {
                     return None;
                 }
                 crate::notify::banner_for(&conv, last, now).map(|_| conv.id)
@@ -223,6 +225,7 @@ fn run(store: &Store, id: &str, title: Option<String>, network: String) -> Optio
     if last.outbound || last.read {
         return None;
     }
+    let _ = store.delete_stale_auto_drafts();
     let has_pending = store
         .outbox(Some(OutboxStatus::Pending))
         .ok()
@@ -323,14 +326,19 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn live_drafts_a_reply_for_a_direct_question() {
-        let t = "[Tue 2:58 PM] Chang: did you see the new mock\n[Tue 3:01 PM] Mei: yes!! are you free thursday afternoon to go through it together?";
-        let out = crate::assistant::run_plain(&prompt("Mei Lin", "WhatsApp", t)).unwrap_or_default();
-        eprintln!("{out}");
-        assert!(parse_reply(&out).is_some(), "{out}");
-        let t = "[Tue 3:01 PM] Mei: fyi the mock is in figma now\n[Tue 3:02 PM] Chang: nice thanks\n[Tue 3:02 PM] Mei: 👍";
-        let out = crate::assistant::run_plain(&prompt("Mei Lin", "WhatsApp", t)).unwrap_or_default();
-        eprintln!("{out}");
+    fn live_drafts_only_what_the_chat_supports() {
+        let run = |t: &str| {
+            let out = crate::assistant::run_plain(&prompt("Mei Lin", "WhatsApp", t)).unwrap_or_default();
+            eprintln!("---\n{t}\n=> {out}");
+            out
+        };
+        let out = run("[Tue 2:58 PM] Chang: link to the mock is figma.example/abc\n[Tue 3:40 PM] Mei: wait where was the mock again?");
+        assert!(parse_reply(&out).is_some_and(|r| r.contains("figma.example/abc")), "{out}");
+        let out = run("[Tue 3:01 PM] Mei: fyi the mock is in figma now\n[Tue 3:02 PM] Chang: nice thanks\n[Tue 3:02 PM] Mei: 👍");
+        assert!(out.contains("NO_REPLY"), "{out}");
+        let out = run("[Tue 3:01 PM] Mei: are you free thursday afternoon to go through it?");
+        assert!(out.contains("NO_REPLY"), "{out}");
+        let out = run("[Tue 3:01 PM] Mei: how did the call with the vendor go?");
         assert!(out.contains("NO_REPLY"), "{out}");
     }
 }

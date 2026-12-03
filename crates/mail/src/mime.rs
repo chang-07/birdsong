@@ -202,8 +202,19 @@ fn trim_spaces(s: &str) -> &str {
     s.trim_matches(is_swift_space)
 }
 
+const ID_HEADERS: [&str; 3] = ["message-id", "references", "in-reply-to"];
+
+fn decode_header_line(line: &[u8], name: Option<&str>) -> String {
+    match std::str::from_utf8(line) {
+        Ok(s) => s.to_string(),
+        Err(_) if name.is_some_and(|n| ID_HEADERS.contains(&n.to_lowercase().as_str())) => {
+            String::from_utf8_lossy(line).into_owned()
+        }
+        Err(_) => encoding_rs::WINDOWS_1252.decode_without_bom_handling(line).0.into_owned(),
+    }
+}
+
 pub fn parse_headers(data: &[u8]) -> HashMap<String, Vec<String>> {
-    let text = String::from_utf8_lossy(data);
     let mut headers: HashMap<String, Vec<String>> = HashMap::new();
     let mut name: Option<String> = None;
     let mut value = String::new();
@@ -215,20 +226,21 @@ pub fn parse_headers(data: &[u8]) -> HashMap<String, Vec<String>> {
         }
     };
 
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for raw in data.split(|b| *b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         if line.is_empty() {
             continue;
         }
-        if line.starts_with(' ') || line.starts_with('\t') {
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
             value.push(' ');
-            value.push_str(trim_spaces(line));
+            value.push_str(trim_spaces(&decode_header_line(line, name.as_deref())));
             continue;
         }
         flush(&mut name, &mut value, &mut headers);
-        let Some((n, v)) = line.split_once(':') else { continue };
-        name = Some(trim_spaces(n).to_string());
-        value = trim_spaces(v).to_string();
+        let Some(colon) = line.iter().position(|b| *b == b':') else { continue };
+        let n = trim_spaces(&String::from_utf8_lossy(line.get(..colon).unwrap_or_default())).to_string();
+        value = trim_spaces(&decode_header_line(line.get(colon + 1..).unwrap_or_default(), Some(&n))).to_string();
+        name = Some(n);
     }
     flush(&mut name, &mut value, &mut headers);
     headers
@@ -326,8 +338,8 @@ pub fn decode_string(bytes: &[u8], charset: &str) -> String {
     if matches!(label.as_str(), "utf-8" | "utf8" | "us-ascii" | "ascii" | "") {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    if matches!(label.as_str(), "iso-8859-1" | "latin1" | "iso8859-1") {
-        return bytes.iter().map(|b| char::from(*b)).collect();
+    if matches!(label.as_str(), "iso-8859-1" | "latin1" | "iso8859-1" | "latin-1") {
+        return encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned();
     }
     match encoding_rs::Encoding::for_label(label.as_bytes()) {
         Some(enc) => enc.decode(bytes).0.into_owned(),
@@ -374,7 +386,7 @@ pub fn decode_quoted_printable(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_word(token: &str) -> Option<String> {
+fn decode_word(token: &str) -> Option<(String, Vec<u8>)> {
     let mut pieces = token.splitn(3, '?');
     let charset = pieces.next()?;
     let encoding = pieces.next()?.to_ascii_uppercase();
@@ -391,7 +403,7 @@ fn decode_word(token: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(decode_string(&bytes, charset))
+    Some((charset.to_ascii_lowercase(), bytes))
 }
 
 /// RFC 2047. Unlike the Swift original this finds the closing `?=` after the
@@ -404,6 +416,12 @@ pub fn decode_encoded_words(input: &str) -> String {
     let mut result = String::with_capacity(input.len());
     let mut rest = input;
     let mut last_was_word = false;
+    let mut pending: Option<(String, Vec<u8>)> = None;
+    let flush = |pending: &mut Option<(String, Vec<u8>)>, result: &mut String| {
+        if let Some((charset, bytes)) = pending.take() {
+            result.push_str(&decode_string(&bytes, &charset));
+        }
+    };
     while let Some(start) = rest.find("=?") {
         let before = rest.get(..start).unwrap_or_default();
         let after = rest.get(start + 2..).unwrap_or_default();
@@ -412,19 +430,29 @@ pub fn decode_encoded_words(input: &str) -> String {
             .and_then(|a| after.get(a + 1..).and_then(|s| s.find('?')).map(|b| a + 1 + b + 1))
             .and_then(|from| after.get(from..).and_then(|s| s.find("?=")).map(|e| from + e));
         let Some(end) = end else {
+            flush(&mut pending, &mut result);
             result.push_str(rest);
             return result;
         };
         let token = after.get(..end).unwrap_or_default();
-        if !(last_was_word && before.chars().all(char::is_whitespace)) {
+        let adjacent = last_was_word && before.chars().all(char::is_whitespace);
+        if !adjacent {
+            flush(&mut pending, &mut result);
             result.push_str(before);
         }
         match decode_word(token) {
-            Some(decoded) => {
-                result.push_str(&decoded);
+            Some((charset, bytes)) => {
+                match pending.as_mut() {
+                    Some((current, buf)) if *current == charset => buf.extend_from_slice(&bytes),
+                    _ => {
+                        flush(&mut pending, &mut result);
+                        pending = Some((charset, bytes));
+                    }
+                }
                 last_was_word = true;
             }
             None => {
+                flush(&mut pending, &mut result);
                 result.push_str("=?");
                 result.push_str(token);
                 result.push_str("?=");
@@ -433,6 +461,7 @@ pub fn decode_encoded_words(input: &str) -> String {
         }
         rest = after.get(end + 2..).unwrap_or_default();
     }
+    flush(&mut pending, &mut result);
     result.push_str(rest);
     result
 }
@@ -627,6 +656,25 @@ mod tests {
         assert_eq!(decode_encoded_words("=?utf-8?Q?=E2=80=99?="), "\u{2019}");
         assert_eq!(decode_encoded_words("plain =?broken"), "plain =?broken");
         assert_eq!(decode_encoded_words("x =?iso-8859-1?q?caf=E9?= y"), "x café y");
+    }
+
+    #[test]
+    fn multibyte_split_across_encoded_words() {
+        assert_eq!(decode_encoded_words("=?UTF-8?B?w6k=?= =?UTF-8?B?w6k=?="), "éé");
+        assert_eq!(decode_encoded_words("=?utf-8?B?8J+Y?=\r\n =?UTF-8?B?gA==?= ok"), "\u{1F600} ok");
+        assert_eq!(decode_encoded_words("=?utf-8?Q?=E2=80?= =?utf-8?Q?=99s?="), "\u{2019}s");
+        assert_eq!(decode_encoded_words("=?utf-8?Q?a?= =?iso-8859-1?Q?=E9?="), "aé");
+        assert_eq!(decode_encoded_words("=?utf-8?Q?a?= mid =?utf-8?Q?b?="), "a mid b");
+    }
+
+    #[test]
+    fn latin1_means_windows_1252() {
+        assert_eq!(decode_string(&[0x93, b'h', b'i', 0x94, 0x80], "iso-8859-1"), "\u{201C}hi\u{201D}\u{20AC}");
+        assert_eq!(decode_encoded_words("=?ISO-8859-1?Q?=93ok=94?="), "\u{201C}ok\u{201D}");
+        let raw = b"Subject: caf\xe9\r\nFrom: Z\xc3\xb6e <z@example.test>\r\n\r\nbody";
+        let e = parse(raw);
+        assert_eq!(e.subject().as_deref(), Some("caf\u{e9}"));
+        assert_eq!(e.from().unwrap().display_name(), "Z\u{f6}e");
     }
 
     #[test]

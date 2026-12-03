@@ -190,9 +190,33 @@ fn client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(UA)
         .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(6))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 6 || !public_url(attempt.url()) { attempt.stop() } else { attempt.follow() }
+        }))
         .build()
         .ok()
+}
+
+pub fn public_url(u: &reqwest::Url) -> bool {
+    use std::net::IpAddr;
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d != "localhost" && !d.ends_with(".localhost") && !d.ends_with(".local") && !d.ends_with(".internal") && d.contains('.')
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            let ip = IpAddr::V4(ip);
+            !(ip.is_loopback() || ip.is_unspecified() || matches!(ip, IpAddr::V4(v) if v.is_private() || v.is_link_local() || v.is_broadcast() || v.octets()[0] == 100 && (64..128).contains(&v.octets()[1])))
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg = ip.segments()[0];
+            !(ip.is_loopback() || ip.is_unspecified() || (seg & 0xfe00) == 0xfc00 || (seg & 0xffc0) == 0xfe80)
+        }
+        None => false,
+    }
 }
 
 async fn read_limited(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
@@ -208,6 +232,9 @@ async fn read_limited(resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> 
 }
 
 async fn fetch_image(c: &reqwest::Client, u: &str, dir: &std::path::Path) -> Option<PathBuf> {
+    if !reqwest::Url::parse(u).is_ok_and(|p| public_url(&p)) {
+        return None;
+    }
     let resp = c.get(u).send().await.ok()?.error_for_status().ok()?;
     let bytes = read_limited(resp, MAX_IMAGE).await?;
     if bytes.len() >= MAX_IMAGE {
@@ -243,6 +270,9 @@ async fn load(u: String) -> Option<Preview> {
         if p.image.is_some() || p.image_url.is_none() {
             return Some(p);
         }
+    }
+    if !reqwest::Url::parse(&u).is_ok_and(|p| public_url(&p)) {
+        return None;
     }
     let c = client()?;
     let mut preview = if is_image_url(&u) {
@@ -366,7 +396,18 @@ pub fn card(t: &Theme, owner: &str, text: &str, out: bool) -> Option<AnyElement>
 
 #[cfg(test)]
 mod tests {
-    use super::{first_url, fx_status, is_image_url, parse_html};
+    use super::{first_url, fx_status, is_image_url, parse_html, public_url};
+
+    #[test]
+    fn private_targets_are_refused() {
+        let ok = |u: &str| reqwest::Url::parse(u).is_ok_and(|p| public_url(&p));
+        assert!(ok("https://example.com/a"));
+        assert!(ok("http://93.184.216.34/"));
+        for bad in ["http://localhost:8080", "http://127.0.0.1/", "http://192.168.1.1/", "http://10.0.0.5/", "http://169.254.169.254/",
+            "http://[::1]/", "http://printer.local/", "file:///etc/passwd", "http://100.100.1.1/", "http://intranet/"] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
 
     #[test]
     fn finds_and_trims_urls() {

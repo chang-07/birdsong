@@ -806,7 +806,7 @@ async fn beeper_backfill_maps_chats_messages_and_reactions() {
     let by_id: HashMap<&str, &birdsong_core::Message> = msgs.iter().map(|m| (m.external_id.as_str(), m)).collect();
     assert_eq!(by_id.len(), 3);
     assert_eq!(by_id["b1"].body, "hi there 😄");
-    assert!(!by_id["b1"].read);
+    assert!(by_id["b1"].read, "answered by b2, so read");
     assert_eq!(by_id["b1"].reactions, vec!["👍".to_string(), ":party:".to_string()]);
     assert_eq!(by_id["b1"].sent_at, 1_767_225_600_123);
     let (quote, rest) = birdsong_core::text::split_reply(&by_id["b2"].body);
@@ -924,4 +924,314 @@ async fn existing_crypto_store_opens() {
     assert_eq!(c.device_id(), device);
     println!("room keys in store: {:?}", c.room_key_count().await);
     println!("backup enabled: {}", c.backup_enabled().await);
+}
+
+#[tokio::test]
+async fn edits_and_redactions_require_the_original_sender() {
+    home();
+    let (ctx, store, _rx) = context("acct-authz");
+    let c = connector("acct-authz", "https://matrix.example.org");
+    let room = "!authz:example.org";
+    let sync = |events: Value| json!({"rooms": {"join": {room: {"timeline": {"events": events}}}}});
+    c.process_sync(&ctx, &sync(json!([
+        {"type": "m.room.message", "event_id": "$mine", "sender": ME, "origin_server_ts": 1, "content": {"msgtype": "m.text", "body": "my words"}},
+        {"type": "m.room.message", "event_id": "$eves", "sender": "@eve:example.org", "origin_server_ts": 2, "content": {"msgtype": "m.text", "body": "eve words"}},
+        {"type": "m.reaction", "event_id": "$myreact", "sender": ME, "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$eves", "key": "👍"}}},
+        {"type": "m.room.message", "event_id": "$forged", "sender": "@eve:example.org", "origin_server_ts": 3, "content": {"msgtype": "m.text", "body": "* rewritten", "m.new_content": {"msgtype": "m.text", "body": "rewritten"}, "m.relates_to": {"rel_type": "m.replace", "event_id": "$mine"}}},
+        {"type": "m.room.redaction", "event_id": "$x1", "sender": "@eve:example.org", "redacts": "$mine", "content": {}},
+        {"type": "m.room.redaction", "event_id": "$x2", "sender": "@eve:example.org", "redacts": "$myreact", "content": {}},
+        {"type": "m.room.redaction", "event_id": "$x3", "redacts": "$eves", "content": {}}
+    ])))
+    .await;
+    let by_id = |id: &str| messages(&store, "acct-authz", room).into_iter().find(|m| m.external_id == id);
+    assert_eq!(by_id("$mine").unwrap().body, "my words");
+    assert_eq!(by_id("$eves").unwrap().reactions, vec!["👍".to_string()]);
+    assert!(by_id("$eves").is_some());
+
+    c.process_sync(&ctx, &sync(json!([
+        {"type": "m.room.message", "event_id": "$edit", "sender": ME, "origin_server_ts": 4, "content": {"msgtype": "m.text", "body": "* fixed", "m.new_content": {"msgtype": "m.text", "body": "fixed"}, "m.relates_to": {"rel_type": "m.replace", "event_id": "$mine"}}},
+        {"type": "m.room.redaction", "event_id": "$x4", "sender": ME, "redacts": "$myreact", "content": {}},
+        {"type": "m.room.redaction", "event_id": "$x5", "sender": "@eve:example.org", "content": {"redacts": "$eves"}}
+    ])))
+    .await;
+    assert_eq!(by_id("$mine").unwrap().body, "fixed");
+    assert!(by_id("$eves").is_none());
+    assert!(messages(&store, "acct-authz", room).iter().all(|m| m.reactions.is_empty()));
+}
+
+#[cfg(target_os = "macos")]
+fn quarantine_attr(path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut buf = [0u8; 256];
+    let n = unsafe { libc::getxattr(p.as_ptr(), c"com.apple.quarantine".as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0) };
+    (n >= 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[tokio::test]
+async fn media_cache_is_quarantined_and_failures_expire() {
+    home();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let m = mock(Arc::new(move |r: &Req| {
+        if r.path == "/flaky/report.pdf" {
+            return if h.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { (500, vec![], vec![]) } else { (200, vec![], b"%PDF fake".to_vec()) };
+        }
+        (404, vec![], vec![])
+    }))
+    .await;
+    let url = format!("{}/flaky/report.pdf", m.base);
+    let att = birdsong_core::Attachment { filename: "report.pdf".into(), mime_type: "application/pdf".into(), url: Some(url.clone()), ..Default::default() };
+    assert!(media::fetch(&att).await.is_err());
+    assert!(media::fetch(&att).await.is_err());
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a fresh failure is not retried immediately");
+    let past = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61)).unwrap();
+    media::record_failure(&url, past);
+    let path = media::fetch(&att).await.unwrap();
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read(&path).unwrap(), b"%PDF fake");
+
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(0x6553_f100);
+    assert_eq!(media::quarantine_value(stamp), "0081;6553f100;Birdsong;");
+    #[cfg(target_os = "macos")]
+    {
+        let attr = quarantine_attr(&path).expect("quarantine xattr set");
+        assert!(attr.starts_with("0081;") && attr.ends_with(";Birdsong;"), "{attr}");
+        let dir = tempfile::tempdir().unwrap();
+        let avatar = dir.path().join("a.png");
+        media::write_atomic(dir.path(), &avatar, b"img").await.unwrap();
+        assert!(quarantine_attr(&avatar).is_some());
+    }
+}
+
+#[tokio::test]
+async fn read_receipt_failures_are_reported() {
+    home();
+    let failing = mock(Arc::new(|_r: &Req| status(500, json!({"error": "down"})))).await;
+    let (ctx, store, _rx) = context("acct-receipt");
+    let c = connector("acct-receipt", &failing.base);
+    c.process_sync(&ctx, &json!({"rooms": {"join": {"!r:example.org": {"timeline": {"events": [
+        {"type": "m.room.message", "event_id": "$r1", "sender": "@a:example.org", "content": {"body": "hi"}}
+    ]}}}}}))
+    .await;
+    let conv = store.conversation_by_external("acct-receipt", "!r:example.org").unwrap().unwrap();
+    assert!(c.mark_read(&conv).await.is_err());
+
+    let acct = Account { id: "beeper-receipt".into(), kind: AccountKind::Matrix, label: "Beeper".into(), self_handle: "beeper".into(), color_hex: "#000".into() };
+    let b = beeper::BeeperConnector::with_options(acct, beeper::BeeperClient::new(&failing.base, "btok"), std::time::Duration::ZERO, 5);
+    assert!(b.mark_read(&conv).await.is_err());
+}
+
+#[tokio::test]
+async fn beeper_poll_reports_outages_and_refetches_failed_chats() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    home();
+    let chats_down = Arc::new(AtomicBool::new(false));
+    let msgs_down = Arc::new(AtomicBool::new(false));
+    let second = Arc::new(AtomicBool::new(false));
+    let (cd, md, sc) = (chats_down.clone(), msgs_down.clone(), second.clone());
+    let m = mock(Arc::new(move |r: &Req| {
+        let later = sc.load(Ordering::SeqCst);
+        if r.path.starts_with("/v1/chats?") {
+            if cd.load(Ordering::SeqCst) {
+                return status(503, json!({}));
+            }
+            let activity = if later { "2026-01-02T00:00:00Z" } else { "2026-01-01T00:00:00Z" };
+            return ok(json!({"items": [{"id": "!p:beeper.local", "network": "signal", "title": "Pat", "lastActivity": activity, "unreadCount": 0}]}));
+        }
+        if r.path.starts_with("/v1/chats/!p:beeper.local/messages") {
+            if md.load(Ordering::SeqCst) {
+                return status(500, json!({}));
+            }
+            let mut items = vec![json!({"id": "p1", "senderID": "@p", "senderName": "Pat", "timestamp": "2026-01-01T00:00:00Z", "text": "first"})];
+            if later {
+                items.push(json!({"id": "p2", "senderID": "@p", "senderName": "Pat", "timestamp": "2026-01-02T00:00:00Z", "text": "second"}));
+            }
+            return ok(json!({"items": items}));
+        }
+        status(404, json!({}))
+    }))
+    .await;
+    let (ctx, store, mut rx) = context("beeper-poll");
+    let acct = Account { id: "beeper-poll".into(), kind: AccountKind::Matrix, label: "Beeper".into(), self_handle: "beeper".into(), color_hex: "#000".into() };
+    let c = Arc::new(beeper::BeeperConnector::with_options(acct, beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::from_millis(20), 5));
+    let runner = c.clone();
+    let rctx = ctx.clone();
+    let task = tokio::spawn(async move { runner.run(rctx).await });
+
+    let mut states = Vec::new();
+    let mut wait_for = async |rx: &mut UnboundedReceiver<EngineEvent>, want: birdsong_core::ConnectorState| {
+        for _ in 0..200 {
+            while let Ok(ev) = rx.try_recv() {
+                if let EngineEvent::Status { state, .. } = ev {
+                    states.push(state);
+                }
+            }
+            if states.last() == Some(&want) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    };
+    assert!(wait_for(&mut rx, birdsong_core::ConnectorState::Live).await);
+    chats_down.store(true, Ordering::SeqCst);
+    assert!(wait_for(&mut rx, birdsong_core::ConnectorState::Error).await, "outage is reported");
+    chats_down.store(false, Ordering::SeqCst);
+    assert!(wait_for(&mut rx, birdsong_core::ConnectorState::Live).await, "recovers to live");
+
+    msgs_down.store(true, Ordering::SeqCst);
+    second.store(true, Ordering::SeqCst);
+    let failed_fetches = || m.log.lock().iter().filter(|r| r.path.contains("/messages")).count();
+    let before = failed_fetches();
+    for _ in 0..200 {
+        if failed_fetches() >= before + 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    msgs_down.store(false, Ordering::SeqCst);
+    let mut found = false;
+    for _ in 0..200 {
+        if store.conversation_by_external("beeper-poll", "!p:beeper.local").ok().flatten().is_some()
+            && messages(&store, "beeper-poll", "!p:beeper.local").iter().any(|m| m.external_id == "p2")
+        {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    task.abort();
+    assert!(found, "a chat whose fetch failed is fetched again on the next poll");
+}
+
+async fn start_crypto(id: &str, handler: Handler, before_run: impl FnOnce(&std::path::Path)) -> (Arc<MatrixConnector>, Context, Arc<Store>, Mock) {
+    let m = mock(handler).await;
+    let (ctx, store, _rx) = context(id);
+    secrets::set(&secrets::key(id, Purpose::MatrixToken), "tok").unwrap();
+    let c = Arc::new(connector(id, &m.base));
+    let _ = std::fs::remove_dir_all(c.crypto_directory());
+    std::fs::create_dir_all(c.crypto_directory()).unwrap();
+    std::fs::write(c.crypto_directory().join(keys::DEVICE_ID_FILE), "DEV").unwrap();
+    before_run(c.crypto_directory());
+    ctx.set_cursor(keys::OLM_RESET, "1");
+    let runner = c.clone();
+    let rctx = ctx.clone();
+    let task = tokio::spawn(async move { runner.run(rctx).await });
+    for _ in 0..200 {
+        if c.encryption_running() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    task.abort();
+    assert!(c.encryption_running());
+    (c, ctx, store, m)
+}
+
+fn crypto_mock(extra: impl Fn(&Req) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> + Send + Sync + 'static) -> Handler {
+    Arc::new(move |r: &Req| {
+        if let Some(resp) = extra(r) {
+            return resp;
+        }
+        if r.path.contains("/keys/upload") {
+            return ok(json!({"one_time_key_counts": {"signed_curve25519": 50}}));
+        }
+        if r.path.contains("/sync") {
+            return ok(json!({"next_batch": "n"}));
+        }
+        ok(json!({}))
+    })
+}
+
+#[tokio::test]
+async fn backup_cursors_are_set_only_after_their_step_succeeds() {
+    home();
+    let seed = matrix_sdk_crypto::store::types::BackupDecryptionKey::new().to_base64();
+    let (c, ctx, _store, _m) = start_crypto("acct-cursors", crypto_mock(|_| None), |dir| {
+        std::fs::write(dir.join(keys::BACKUP_CREDENTIALS_FILE), json!({"seed": seed, "version": "1"}).to_string()).unwrap();
+    })
+    .await;
+    for _ in 0..200 {
+        if ctx.cursor(keys::BACKUP_BODY_FIX).is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(ctx.cursor(keys::BACKUP_BODY_FIX).as_deref(), Some("1"));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(ctx.cursor(keys::SELF_SIGNED), None, "self-signing without cross-signing keys fails and stays pending");
+    drop(c);
+    secrets::delete(&secrets::key("acct-cursors", Purpose::MatrixToken));
+}
+
+#[tokio::test]
+async fn encrypted_sends_cover_every_joined_member() {
+    home();
+    let room = "!full:example.org";
+    let handler = crypto_mock(|r| {
+        r.path.contains("/joined_members").then(|| {
+            ok(json!({"joined": {ME: {}, "@ann:example.org": {"display_name": "Ann"}, "@carl:example.org": {"display_name": "Carl"}}}))
+        })
+    });
+    let (c, ctx, store, m) = start_crypto("acct-members", handler, |_| {}).await;
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {
+        "state": {"events": [
+            {"type": "m.room.encryption", "state_key": "", "content": {"algorithm": "m.megolm.v1.aes-sha2"}},
+            {"type": "m.room.member", "state_key": "@ann:example.org", "content": {"membership": "join"}},
+            {"type": "m.room.member", "state_key": ME, "content": {"membership": "join"}}
+        ]},
+        "timeline": {"events": [{"type": "m.room.message", "event_id": "$h", "sender": "@ann:example.org", "content": {"body": "hi"}}]}
+    }}}}))
+    .await;
+    let conv = store.conversation_by_external("acct-members", room).unwrap().unwrap();
+    c.send(&conv, "for everyone", None).await.unwrap();
+    let joined_fetches = || m.log.lock().iter().filter(|r| r.path.contains("/joined_members")).count();
+    assert_eq!(joined_fetches(), 1);
+    let log = m.log.lock().clone();
+    assert!(
+        log.iter().any(|r| r.path.contains("/keys/query") && r.json()["device_keys"].get("@carl:example.org").is_some()),
+        "members missing from the lazy-loaded state are tracked for the room key"
+    );
+    let put = log.iter().rev().find(|r| r.method == "PUT" && r.path.contains("/send/m.room.encrypted/")).expect("encrypted send");
+    assert!(!String::from_utf8_lossy(&put.body).contains("for everyone"));
+
+    c.send(&conv, "again", None).await.unwrap();
+    assert_eq!(joined_fetches(), 1, "member list is cached");
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [
+        {"type": "m.room.member", "state_key": "@dee:example.org", "event_id": "$j", "sender": "@dee:example.org", "content": {"membership": "join"}}
+    ]}}}}}))
+    .await;
+    c.send(&conv, "welcome", None).await.unwrap();
+    assert_eq!(joined_fetches(), 2, "membership changes invalidate the cache");
+    secrets::delete(&secrets::key("acct-members", Purpose::MatrixToken));
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_beeper_events_arrive() {
+    let client = beeper::BeeperClient::from_keychain().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move { client.events(&tx).await });
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await.unwrap();
+    assert_eq!(first, Some(beeper::Feed::Up));
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    let mut n = 0;
+    while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+        n += 1;
+        eprintln!("{:?}", matches!(ev, beeper::Feed::Chat(_)));
+    }
+    eprintln!("events: {n}");
+    task.abort();
+}
+
+#[test]
+fn beeper_feed_events_are_parsed() {
+    assert_eq!(beeper::feed_event(r#"{"type":"ready","version":1,"chatIDs":[]}"#), Some(beeper::Feed::Up));
+    assert_eq!(
+        beeper::feed_event(r#"{"type":"message.upserted","seq":1,"ts":"x","chatID":"!c:beeper.local","ids":["m"]}"#),
+        Some(beeper::Feed::Chat("!c:beeper.local".into()))
+    );
+    assert_eq!(beeper::feed_event(r#"{"type":"subscriptions.updated","chatIDs":["*"]}"#), None);
+    assert_eq!(beeper::feed_event("nope"), None);
 }

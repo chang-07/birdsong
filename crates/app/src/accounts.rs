@@ -220,7 +220,7 @@ impl AccountsUi {
             if let Err(e) = m.engine.add_and_start(&config) {
                 m.error = Some(format!("{e:#}"));
             }
-            m.statuses = m.engine.statuses();
+            m.statuses = crate::companion::statuses(&m.engine);
             m.reload(cx);
             cx.notify();
         });
@@ -241,7 +241,7 @@ impl AccountsUi {
                 m.selected = None;
                 m.thread = None;
             }
-            m.statuses = m.engine.statuses();
+            m.statuses = crate::companion::statuses(&m.engine);
             m.reload(cx);
             cx.notify();
         });
@@ -251,7 +251,7 @@ impl AccountsUi {
     pub fn reconnect(&mut self, id: &str, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| {
             m.engine.restart(id);
-            m.statuses = m.engine.statuses();
+            m.statuses = crate::companion::statuses(&m.engine);
             cx.notify();
         });
     }
@@ -629,7 +629,7 @@ pub async fn snapshot_scenes(
         let first = m.statuses.first().map(|s| s.account.id.clone());
         if let Some(id) = first {
             m.engine.apply_status(&id, ConnectorState::Error, Some("Demo: the server rejected those credentials.".into()));
-            m.statuses = m.engine.statuses();
+            m.statuses = crate::companion::statuses(&m.engine);
             cx.notify();
         }
     });

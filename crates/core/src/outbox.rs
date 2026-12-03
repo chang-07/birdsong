@@ -147,10 +147,50 @@ impl Store {
         })
     }
 
-    pub fn set_outbox_body(&self, id: &str, body: &str) -> Result<()> {
+    pub fn delete_stale_auto_drafts(&self) -> Result<usize> {
+        let n = self.write(|c| {
+            Ok(c.execute(
+                "DELETE FROM outbox
+                 WHERE created_by = 'auto-draft'
+                   AND (status = 'rejected'
+                        OR (status = 'pending'
+                            AND EXISTS (SELECT 1 FROM messages m
+                                        WHERE m.conversation_id = outbox.conversation_id AND m.sent_at > outbox.created_at
+                                          AND (m.outbound = 1 OR outbox.edited_at IS NULL))))",
+                [],
+            )?)
+        })?;
+        if n > 0 {
+            self.audit("auto-draft", "delete-stale", Some(&n.to_string()));
+        }
+        Ok(n)
+    }
+
+    pub fn set_outbox_body(&self, id: &str, body: &str) -> Result<bool> {
         self.write(|c| {
-            c.execute("UPDATE outbox SET body = ?1 WHERE id = ?2 AND status = 'pending'", params![body, id])?;
-            Ok(())
+            Ok(c.execute(
+                "UPDATE outbox SET body = ?1, edited_at = ?2 WHERE id = ?3 AND status = 'pending'",
+                params![body, now_millis(), id],
+            )? == 1)
+        })
+    }
+
+    pub fn claim_pending(&self, id: &str) -> Result<bool> {
+        self.write(|c| {
+            Ok(c.execute(
+                "UPDATE outbox SET status = 'approved', approved_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                params![now_millis(), id],
+            )? == 1)
+        })
+    }
+
+    pub fn fail_interrupted_sends(&self) -> Result<usize> {
+        self.write(|c| {
+            Ok(c.execute(
+                "UPDATE outbox SET status = 'failed', error = 'Birdsong quit before this finished sending; check the chat before retrying'
+                 WHERE status = 'approved'",
+                [],
+            )?)
         })
     }
 
@@ -222,14 +262,19 @@ impl Store {
 
     pub fn reject_draft(&self, id: &str, approver: &str) -> std::result::Result<(), OutboxError> {
         let item = self.pending_item(id)?;
-        self.set_outbox_status(id, OutboxStatus::Rejected, None)?;
+        let changed = self.write(|c| Ok(c.execute("UPDATE outbox SET status = 'rejected' WHERE id = ?1 AND status = 'pending'", [id])?))?;
+        if changed != 1 {
+            return Err(OutboxError::NotPending(id.into(), "changed"));
+        }
         self.audit(approver, "reject", Some(&item.conversation_title));
         Ok(())
     }
 
     pub fn edit_draft(&self, id: &str, body: &str, editor: &str) -> std::result::Result<(), OutboxError> {
         let item = self.pending_item(id)?;
-        self.set_outbox_body(id, body)?;
+        if !self.set_outbox_body(id, body)? {
+            return Err(OutboxError::NotPending(id.into(), "changed"));
+        }
         self.audit(editor, "edit", Some(&item.conversation_title));
         Ok(())
     }

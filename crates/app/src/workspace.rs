@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use birdsong_core::{AccountKind, FeedFilter, FeedItem, Message, text};
@@ -13,9 +16,11 @@ use crate::calendar::{CalendarView, CalendarViewEvent};
 use crate::accounts::{AccountsEvent, AccountsUi, OpenAccounts, ShowOnboarding};
 use crate::avatar::avatar;
 use crate::model::SWIPE_MAX;
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::Icon;
 use crate::format;
-use crate::model::{Mode, Model, ModelEvent, Tab};
+use crate::model::{Mode, Model, ModelEvent, PendingSend, PendingState, Tab};
 use crate::palette::{Command, Palette, PaletteEvent, Scope};
 use crate::sources::SourceInfo;
 use crate::theme::{Theme, hex, sender_color, tint};
@@ -68,9 +73,16 @@ pub struct Workspace {
     composer: Entity<TextareaState>,
     pub(crate) outbox_edit: Option<(String, Entity<TextareaState>)>,
     keyboard_nav: bool,
+    drafts: HashMap<String, String>,
+    composer_conv: Option<String>,
+    mention: Option<crate::mention::Mention>,
+    auto_select: bool,
+    booting: bool,
+    read_intent: Option<String>,
+    plain_cache: Rc<RefCell<HashMap<String, (usize, SharedString)>>>,
     content_gen: std::cell::Cell<(u64, u64)>,
     thread_list: ListState,
-    thread_key: Option<(String, usize)>,
+    thread_key: Option<(String, usize, usize)>,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     list_focus: FocusHandle,
@@ -90,7 +102,8 @@ const ROW_HEIGHT: f32 = 58.0;
 impl Workspace {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search or ask"));
-        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message"));
+        let composer =
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder("Message"));
         let mut subs = vec![];
         subs.push(cx.subscribe(&search, |this, s, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -98,20 +111,32 @@ impl Workspace {
                 this.model.update(cx, |m, cx| m.set_search(text, cx));
             }
         }));
-        subs.push(cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { secondary: false, shift: false } = ev {
-                this.send(window, cx);
+        subs.push(cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { secondary: false, shift: false } => {
+                if this.mention.is_some() {
+                    this.pick_mention(None, window, cx);
+                } else {
+                    this.send(window, cx);
+                }
             }
+            InputEvent::Change => this.update_mention(cx),
+            InputEvent::Blur if this.mention.take().is_some() => cx.notify(),
+            _ => {}
         }));
         subs.push(cx.subscribe_in(&model, window, |this, _, ev: &ModelEvent, window, cx| match ev {
             ModelEvent::Reselected => {
+                this.read_intent = this.model.read(cx).selected.clone();
+                this.mark_read_if_intended(window, cx);
                 if this.model.read(cx).mode == Mode::Inbox {
                     this.composer.update(cx, |s, cx| s.focus(window, cx));
                 }
             }
-            ModelEvent::SelectionChanged => {
+            ModelEvent::SelectionChanged { auto } => {
                 this.reveal_selection(cx);
-                this.composer.update(cx, |s, cx| s.set_value("", window, cx));
+                let selected = this.model.read(cx).selected.clone();
+                let automatic = std::mem::take(&mut this.auto_select) || *auto;
+                this.read_intent = if automatic { None } else { selected.clone() };
+                this.swap_draft(selected, window, cx);
                 let from_keys = std::mem::take(&mut this.keyboard_nav) && this.list_focus.is_focused(window);
                 let m = this.model.read(cx);
                 if !from_keys && m.selected.is_some() && m.mode == Mode::Inbox {
@@ -122,16 +147,25 @@ impl Workspace {
             ModelEvent::Toast(t) => this.show_toast(t.clone(), cx),
         }));
         subs.push(cx.observe_in(&model, window, |this, _, window, cx| {
-            this.sync_thread(cx);
+            let (loaded, outbox_open) = {
+                let m = this.model.read(cx);
+                (m.is_loaded(), m.outbox_open)
+            };
+            if loaded && this.booting {
+                this.booting = false;
+                this.auto_select = false;
+            }
+            if !outbox_open {
+                this.outbox_edit = None;
+            }
+            this.sync_thread(window, cx);
             if this.focus.is_focused(window) && this.palette.is_none() && this.model.read(cx).mode == Mode::Inbox {
                 window.focus(&this.list_focus, cx);
             }
             cx.notify();
         }));
-        subs.push(cx.on_focus_lost(window, |this, window, cx| {
-            let target = if this.palette.is_none() && this.model.read(cx).mode == Mode::Inbox { &this.list_focus } else { &this.focus };
-            window.focus(target, cx);
-        }));
+        subs.push(cx.observe_window_activation(window, |this, window, cx| this.mark_read_if_intended(window, cx)));
+        subs.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
         subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe(&calendar, |this, _, ev: &CalendarViewEvent, cx| match ev {
@@ -140,16 +174,27 @@ impl Workspace {
         let assistant_view = cx.new(|cx| crate::assistant::AssistantView::new(model.clone(), window, cx));
         let accounts = cx.new(|cx| AccountsUi::new(model.clone(), cx));
         subs.push(cx.subscribe_in(&accounts, window, |this, _, ev: &AccountsEvent, window, cx| match ev {
-            AccountsEvent::Closed => window.focus(&this.list_focus, cx),
+            AccountsEvent::Closed => this.restore_focus(window, cx),
         }));
         let list_focus = cx.focus_handle();
         window.focus(&list_focus, cx);
+        let auto_select = {
+            let m = model.read(cx);
+            !m.is_loaded() && m.selected.is_none()
+        };
         Self {
             model,
             search,
             composer,
             outbox_edit: None,
             keyboard_nav: false,
+            drafts: HashMap::new(),
+            composer_conv: None,
+            mention: None,
+            auto_select,
+            booting: auto_select,
+            read_intent: None,
+            plain_cache: Rc::default(),
             content_gen: std::cell::Cell::new((0, 0)),
             thread_list: ListState::new(0, ListAlignment::Bottom, px(800.)),
             thread_key: None,
@@ -168,25 +213,189 @@ impl Workspace {
         }
     }
 
-    fn sync_thread(&mut self, cx: &mut Context<Self>) {
+    fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = if self.palette.is_none() && self.model.read(cx).mode == Mode::Inbox { &self.list_focus } else { &self.focus };
+        window.focus(target, cx);
+    }
+
+    fn swap_draft(&mut self, next: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_conv == next {
+            return;
+        }
+        let text = self.composer.read(cx).value().to_string();
+        if let Some(prev) = self.composer_conv.take() {
+            if text.trim().is_empty() {
+                self.drafts.remove(&prev);
+            } else {
+                self.drafts.insert(prev, text);
+            }
+        }
+        let restored = next.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
+        self.composer.update(cx, |s, cx| s.set_value(restored, window, cx));
+        self.composer_conv = next;
+        self.mention = None;
+    }
+
+    fn mention_people(&self, cx: &App) -> Vec<crate::mention::Person> {
         let m = self.model.read(cx);
-        let key = m.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.len()));
+        let Some((conv, msgs)) = m.thread.as_ref() else { return Vec::new() };
+        if conv.kind == AccountKind::Email || crate::companion::is_companion(&conv.account_id) {
+            return Vec::new();
+        }
+        crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+    }
+
+    fn mention_choices(&self, cx: &App) -> Vec<crate::mention::Person> {
+        match &self.mention {
+            Some(at) => crate::mention::matching(&self.mention_people(cx), &at.query),
+            None => Vec::new(),
+        }
+    }
+
+    fn update_mention(&mut self, cx: &mut Context<Self>) {
+        let state = self.composer.read(cx);
+        let found = crate::mention::query_at(&state.value(), state.cursor());
+        let next = found.and_then(|(start, query)| {
+            let ix = self.mention.as_ref().filter(|m| m.start == start).map_or(0, |m| m.ix);
+            let at = crate::mention::Mention { start, query, ix };
+            let shown = crate::mention::matching(&self.mention_people(cx), &at.query).len();
+            (shown > 0).then(|| crate::mention::Mention { ix: at.ix.min(shown - 1), ..at })
+        });
+        if next != self.mention {
+            self.mention = next;
+            cx.notify();
+        }
+    }
+
+    fn move_mention(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        let shown = self.mention_choices(cx).len();
+        let Some(at) = self.mention.as_mut() else { return false };
+        if shown == 0 {
+            return false;
+        }
+        at.ix = if down { (at.ix + 1) % shown } else { (at.ix + shown - 1) % shown };
+        cx.notify();
+        true
+    }
+
+    fn pick_mention(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = self.mention_choices(cx);
+        let Some(at) = self.mention.take() else { return };
+        let Some(person) = choices.get(ix.unwrap_or(at.ix)) else { return };
+        let text = crate::mention::inserted(&person.name);
+        self.composer.update(cx, |s, cx| {
+            let end = s.cursor().max(at.start);
+            s.set_selected_range(at.start..end, cx);
+            s.replace(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn mention_list(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let at = self.mention.as_ref()?;
+        let choices = self.mention_choices(cx);
+        if choices.is_empty() {
+            return None;
+        }
+        let selected = at.ix;
+        Some(
+            div()
+                .id("mentions")
+                .mb(px(6.))
+                .p(px(4.))
+                .rounded(px(10.))
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .children(choices.into_iter().enumerate().map(|(ix, person)| {
+                    let on = ix == selected;
+                    div()
+                        .id(("mention", ix))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(t.hover))
+                        .hover(|s| s.bg(t.hover))
+                        .child(avatar(t, &person.name, &person.handle, 22., None))
+                        .child(div().truncate().text_size(px(13.)).text_color(t.text).child(person.name))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(Some(ix), window, cx)))
+                })),
+        )
+    }
+
+    fn mark_read_if_intended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let current = self.model.read(cx).selected_conversation().map(|c| c.id.clone());
+        if current.is_some() && self.read_intent == current {
+            self.read_intent = None;
+            self.model.update(cx, |m, _| m.mark_read_if_needed());
+        }
+    }
+
+    fn archive(&mut self, cx: &mut Context<Self>) {
+        let before = self.model.read(cx).selected.clone();
+        self.auto_select = true;
+        self.model.update(cx, |m, cx| m.toggle_archived(cx));
+        if self.model.read(cx).selected == before {
+            self.auto_select = false;
+        }
+    }
+
+    fn step_chat(&mut self, offset: isize, from_keys: bool, cx: &mut Context<Self>) {
+        let moves = {
+            let m = self.model.read(cx);
+            let ids: Vec<&str> = if m.is_searching() {
+                m.hits.iter().map(|h| h.message.conversation_id.as_str()).collect()
+            } else {
+                m.items.iter().map(|i| i.conversation.id.as_str()).collect()
+            };
+            match m.selected.as_deref().and_then(|s| ids.iter().position(|i| *i == s)) {
+                Some(i) => (i as isize + offset).clamp(0, ids.len() as isize - 1) as usize != i,
+                None => !ids.is_empty(),
+            }
+        };
+        if !moves {
+            return;
+        }
+        self.keyboard_nav = from_keys;
+        self.model.update(cx, |m, cx| m.select_adjacent(offset, cx));
+    }
+
+    fn sync_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let m = self.model.read(cx);
+        let key = m.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.len(), m.pending_for(&c.id).count()));
         if key == self.thread_key {
             return;
         }
         let same_conv = matches!((&key, &self.thread_key), (Some(a), Some(b)) if a.0 == b.0);
-        let count = key.as_ref().map_or(0, |k| k.1);
-        if same_conv && let Some((_, old)) = self.thread_key {
-            if count >= old {
-                self.thread_list.splice(old..old, count - old);
+        let count = key.as_ref().map_or(0, |k| k.1 + k.2);
+        if same_conv && let (Some((_, sent, _)), Some((_, old_sent, old_pending))) = (&key, &self.thread_key) {
+            // Everything after the messages both states share is re-laid out: a
+            // pending bubble turning into the real message changes the tail.
+            let keep = (*sent).min(*old_sent);
+            let old = old_sent + old_pending;
+            if count >= keep {
+                self.thread_list.splice(keep..old, count - keep);
             } else {
                 self.thread_list.reset(count);
             }
         } else {
             self.thread_list.reset(count);
-            self.model.update(cx, |m, _| m.mark_read_if_needed());
+            self.plain_cache.borrow_mut().clear();
         }
         self.thread_key = key;
+        if !same_conv {
+            self.mark_read_if_intended(window, cx);
+        }
     }
 
     fn reveal_selection(&mut self, cx: &mut Context<Self>) {
@@ -260,7 +469,7 @@ impl Workspace {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        window.focus(&self.list_focus, cx);
+        self.restore_focus(window, cx);
         cx.notify();
     }
 
@@ -297,7 +506,7 @@ impl Workspace {
                 m.sidebar_hidden = !m.sidebar_hidden;
                 cx.notify();
             }),
-            Command::Archive => self.model.update(cx, |m, cx| m.toggle_archived(cx)),
+            Command::Archive => self.archive(cx),
             Command::ToggleRead => self.model.update(cx, |m, cx| m.toggle_read(cx)),
             Command::Mute => self.model.update(cx, |m, cx| m.toggle_muted(cx)),
             Command::Calendar => self.open_calendar(cx),
@@ -382,7 +591,7 @@ impl Workspace {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.model.update(cx, |m, cx| m.set_search(String::new(), cx));
         }
-        window.focus(&self.list_focus, cx);
+        self.restore_focus(window, cx);
     }
 }
 
@@ -419,17 +628,11 @@ impl Render for Workspace {
                 });
                 this.search.update(cx, |s, cx| s.focus(w, cx));
             }))
-            .on_action(cx.listener(|this, _: &NextChat, _, cx| {
-                this.keyboard_nav = true;
-                this.model.update(cx, |m, cx| m.select_adjacent(1, cx))
-            }))
-            .on_action(cx.listener(|this, _: &OpenNextChat, _, cx| this.model.update(cx, |m, cx| m.select_adjacent(1, cx))))
-            .on_action(cx.listener(|this, _: &OpenPrevChat, _, cx| this.model.update(cx, |m, cx| m.select_adjacent(-1, cx))))
-            .on_action(cx.listener(|this, _: &PrevChat, _, cx| {
-                this.keyboard_nav = true;
-                this.model.update(cx, |m, cx| m.select_adjacent(-1, cx))
-            }))
-            .on_action(cx.listener(|this, _: &Archive, _, cx| this.model.update(cx, |m, cx| m.toggle_archived(cx))))
+            .on_action(cx.listener(|this, _: &NextChat, _, cx| this.step_chat(1, true, cx)))
+            .on_action(cx.listener(|this, _: &OpenNextChat, _, cx| this.step_chat(1, false, cx)))
+            .on_action(cx.listener(|this, _: &OpenPrevChat, _, cx| this.step_chat(-1, false, cx)))
+            .on_action(cx.listener(|this, _: &PrevChat, _, cx| this.step_chat(-1, true, cx)))
+            .on_action(cx.listener(|this, _: &Archive, _, cx| this.archive(cx)))
             .on_action(cx.listener(|this, _: &ToggleRead, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx))))
             .on_action(cx.listener(|this, _: &Mute, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx))))
             .on_action(cx.listener(|this, _: &Reply, w, cx| this.composer.update(cx, |s, cx| s.focus(w, cx))))
@@ -450,7 +653,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(0, w, cx))))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             .child(div().flex_1().h_full().min_w_0().child(body))
-            .when(outbox_open, |d| d.child(self.render_outbox(&t, cx)))
+            .when(outbox_open, |d| d.child(self.render_outbox(&t, window, cx)))
             .when_some(self.palette.clone(), |d, p| {
                 d.child(
                     div()
@@ -468,16 +671,69 @@ impl Render for Workspace {
             .child(self.accounts.clone())
             .children(crate::media::viewer_overlay(cx))
             .children(crate::shortcuts::overlay(cx))
-            .when_some(error, |d, e| d.child(self.render_banner(&t, e, true, cx)))
-            .when_some(self.toast.clone(), |d, (text, _)| d.child(self.render_banner(&t, text, false, cx)))
+            .when(error.is_some() || self.toast.is_some(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .children(self.toast.clone().map(|(text, _)| self.render_banner(&t, text, false, cx)))
+                        .children(error.map(|e| self.render_banner(&t, e, true, cx))),
+                )
+            })
+            .when(self.drag_origin.is_some(), |d| d.child(self.drag_tracker(window, cx)))
     }
 }
 
 impl Workspace {
+    fn drag_tracker(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = crate::zoom::unscale(window.viewport_size().width.to_f64() as f32);
+        let sidebar = if self.model.read(cx).sidebar_hidden { 0. } else { 240. };
+        let upper = (viewport - sidebar - 420.).clamp(280., 560.);
+        let entity = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.set_window_cursor_style(CursorStyle::ResizeColumn);
+                let moved = entity.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let _ = moved.update(cx, |this, cx| {
+                        let Some((x0, w0)) = this.drag_origin else { return };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.drag_origin = None;
+                        } else {
+                            this.list_width = (w0 + crate::zoom::unscale(ev.position.x.to_f64() as f32) - x0).clamp(280., upper);
+                        }
+                        cx.notify();
+                    });
+                });
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    let _ = entity.update(cx, |this, cx| {
+                        this.drag_origin = None;
+                        cx.notify();
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
     fn render_banner(&self, t: &Theme, text: String, error: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        div().absolute().bottom(px(18.)).left_0().right_0().flex().justify_center().child(
+        div().flex().justify_center().child(
             div()
-                .id("banner")
+                .id(if error { "banner-error" } else { "banner-toast" })
                 .px(px(14.))
                 .py(px(8.))
                 .rounded(px(8.))
@@ -562,6 +818,11 @@ impl Workspace {
                 row("nav-inbox", "Inbox", inbox_on, (m.inbox_count > 0).then(|| count(m.inbox_count)))
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Tab(Tab::Inbox), w, cx))),
             )
+            .children(m.companion.clone().map(|(id, unread)| {
+                let on = m.mode == Mode::Inbox && m.selected.as_deref() == Some(id.as_str());
+                row("nav-birdsong", "Birdsong", on, (unread > 0).then(|| count(unread as usize)))
+                    .on_click(cx.listener(move |this, _, w, cx| this.run(Command::OpenChat(id.clone()), w, cx)))
+            }))
             .child(
                 row(
                     "nav-unread",
@@ -613,7 +874,7 @@ impl Workspace {
                     .px(px(8.))
                     .text_size(px(11.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text4)
+                    .text_color(t.text3)
                     .child("Accounts"),
             )
             .child(div().id("accounts").flex_1().overflow_y_scroll().children(accounts.into_iter().map(
@@ -679,19 +940,50 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_toolbar(t, width, cx))
+            .child(self.render_toolbar(t, width, viewport - sidebar - width - 1., cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .child(self.render_list(t, width, cx))
-                    .child(self.render_handle(t, width, upper, cx))
+                    .child(self.render_handle(t, width, cx))
                     .child(self.render_thread(t, cx)),
             )
     }
 
-    fn render_toolbar(&self, t: &Theme, list_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn more_menu(&self, m: MoreMenu, cx: &Context<Self>) -> impl IntoElement {
+        let model = self.model.clone();
+        let workspace = cx.entity().downgrade();
+        Button::new("tb-more")
+            .ghost()
+            .small()
+            .icon(Icon::empty().path("icons/ellipsis.svg"))
+            .tooltip("More")
+            .dropdown_menu(move |mut menu, _, _| {
+                let item = |label: &'static str, f: fn(&Entity<Model>, &mut App)| {
+                    let model = model.clone();
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| f(&model, cx))
+                };
+                if m.assist {
+                    menu = menu.item(item("Summarize", crate::assistant::toggle_summary));
+                    if m.suggest {
+                        menu = menu.item(item("Suggest a reply", crate::assistant::suggest_reply));
+                    }
+                    menu = menu.separator();
+                }
+                menu.item(item(if m.unread { "Mark read" } else { "Mark unread" }, |m, cx| m.update(cx, |m, cx| m.toggle_read(cx))))
+                    .item(PopupMenuItem::new(if m.archived { "Move to Inbox" } else { "Archive" }).on_click({
+                        let workspace = workspace.clone();
+                        move |_, _, cx| {
+                            let _ = workspace.update(cx, |w, cx| w.archive(cx));
+                        }
+                    }))
+                    .item(item(if m.muted { "Unmute" } else { "Mute" }, |m, cx| m.update(cx, |m, cx| m.toggle_muted(cx))))
+            })
+    }
+
+    fn render_toolbar(&self, t: &Theme, list_width: f32, thread_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
         let heading = m.list_heading();
         let waiting = (m.tab == Tab::Inbox && m.filter == FeedFilter::All && m.inbox_count > 0)
@@ -705,7 +997,15 @@ impl Workspace {
                 let sub = [info.name.clone(), people].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 (info.title.clone(), sub)
             };
-            (title, subtitle, info, c.external_id.clone(), c.unread_count > 0, c.archived, c.muted)
+            let faces: Vec<(String, String)> = match m.thread.as_ref().filter(|(t, _)| t.id == c.id) {
+                Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+                    .into_iter()
+                    .take(3)
+                    .map(|p| (p.handle, p.name))
+                    .collect(),
+                None => m.items.iter().find(|i| i.conversation.id == c.id).map(|i| i.faces.clone()).unwrap_or_default(),
+            };
+            (title, subtitle, info, (c.external_id.clone(), faces), c.unread_count > 0, c.archived, c.muted, crate::companion::is_companion(&c.account_id))
         });
         let pad = if m.sidebar_hidden { 84. } else { 18. };
         div()
@@ -724,7 +1024,7 @@ impl Workspace {
                     .items_baseline()
                     .gap(px(7.))
                     .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(heading))
-                    .children(waiting.map(|w| div().text_size(px(12.)).text_color(t.text4).child(w))),
+                    .children(waiting.map(|w| div().text_size(px(12.)).text_color(t.text3).child(w))),
             )
             .child(
                 div()
@@ -735,38 +1035,51 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .children(header.map(|(title, subtitle, info, handle, unread, archived, muted)| {
+                    .children(header.map(|(title, subtitle, info, handle, unread, archived, muted, companion)| {
+                        let room = thread_width - HEADER_FIXED;
+                        let suggest = info.glyph != "@" && !companion;
+                        let leading = if companion { 0. } else if suggest { 2. } else { 1. };
+                        let wide = room >= (leading + 3.) * TOOL_SLOT;
+                        let lean = room >= (leading + 1.) * TOOL_SLOT;
+                        let shown = if wide { leading + 3. } else if lean { leading + 1. } else { 1. };
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px((26. + 10. + TITLE_MIN + shown * TOOL_SLOT).min((thread_width - SEARCH_RESERVE).max(0.))))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(avatar(t, &info.title, &handle, 26., Some(&info)))
+                            .child(crate::avatar::chat_avatar(t, &info.title, &handle.0, &handle.1, 26., Some(&info)))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(80.))
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                                     .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(subtitle)),
                             )
-                            .child(tool_button(t, "tb-summarize", "Summarize", "text-align-start", cx.listener(
+                            .when(lean && !companion, |d| d.child(tool_button(t, "tb-summarize", "Summarize", "text-align-start", cx.listener(
                                 |this, _, _, cx| crate::assistant::toggle_summary(&this.model, cx),
-                            )))
-                            .when(info.glyph != "@", |d| d.child(tool_button(t, "tb-suggest", "Suggest a reply", "sparkles", cx.listener(
+                            ))))
+                            .when(lean && suggest, |d| d.child(tool_button(t, "tb-suggest", "Suggest a reply", "sparkles", cx.listener(
                                 |this, _, _, cx| crate::assistant::suggest_reply(&this.model, cx),
                             ))))
-                            .child(tool_button(t, "tb-read", if unread { "Mark read" } else { "Mark unread" }, if unread { "mail-open" } else { "mail" }, cx.listener(
-                                |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx)),
-                            )))
-                            .child(tool_button(t, "tb-archive", if archived { "Move to Inbox" } else { "Archive" }, if archived { "inbox" } else { "archive" }, cx.listener(
-                                |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_archived(cx)),
-                            )))
-                            .child(tool_button(t, "tb-mute", if muted { "Unmute" } else { "Mute" }, if muted { "bell" } else { "bell-off" }, cx.listener(
-                                |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx)),
-                            )))
+                            .map(|d| {
+                                if wide {
+                                    d.child(tool_button(t, "tb-read", if unread { "Mark read" } else { "Mark unread" }, if unread { "mail-open" } else { "mail" }, cx.listener(
+                                        |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx)),
+                                    )))
+                                    .child(tool_button(t, "tb-archive", if archived { "Move to Inbox" } else { "Archive" }, if archived { "inbox" } else { "archive" }, cx.listener(
+                                        |this, _, _, cx| this.archive(cx),
+                                    )))
+                                    .child(tool_button(t, "tb-mute", if muted { "Unmute" } else { "Mute" }, if muted { "bell" } else { "bell-off" }, cx.listener(
+                                        |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx)),
+                                    )))
+                                } else {
+                                    d.child(self.more_menu(MoreMenu { unread, archived, muted, assist: !lean && !companion, suggest }, cx))
+                                }
+                            })
                     }))
                     .when(m.selected_conversation().is_none(), |d| d.child(div().flex_1()))
                     .child(
@@ -779,7 +1092,7 @@ impl Workspace {
             )
     }
 
-    fn render_handle(&self, t: &Theme, width: f32, upper: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_handle(&self, t: &Theme, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let dragging = self.drag_origin.is_some();
         div()
             .id("split-handle")
@@ -800,23 +1113,6 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                             this.drag_origin = Some((crate::zoom::unscale(ev.position.x.to_f64() as f32), width));
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        if let Some((x0, w0)) = this.drag_origin {
-                            if ev.pressed_button != Some(MouseButton::Left) {
-                                this.drag_origin = None;
-                            } else {
-                                this.list_width = (w0 + crate::zoom::unscale(ev.position.x.to_f64() as f32) - x0).clamp(280., upper);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.drag_origin = None;
                             cx.notify();
                         }),
                     ),
@@ -872,7 +1168,7 @@ impl Workspace {
                             .when(on, |d| d.border_b_2().border_color(t.text))
                             .cursor_pointer()
                             .child(label)
-                            .when(n > 0, |d| d.child(div().text_size(px(11.)).text_color(t.text4).child(n.to_string())))
+                            .when(n > 0, |d| d.child(div().text_size(px(11.)).text_color(t.text3).child(n.to_string())))
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.model.update(cx, |m, cx| m.set_filter(FeedFilter::All, cx));
                                 this.run(Command::Tab(tb), w, cx);
@@ -929,26 +1225,49 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(t.text4)
+                .text_color(t.text3)
                 .child(if m.is_loaded() { "Select a conversation" } else { "" })
                 .into_any_element();
         };
         let email = conv.kind == AccountKind::Email;
         let model = self.model.clone();
         let theme = *t;
+        let plain_cache = self.plain_cache.clone();
+        let last_out = m.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.len(), msgs.iter().rposition(|m| m.outbound)));
         let thread = list(self.thread_list.clone(), move |ix, _, cx| {
             let m = model.read(cx);
             let Some((c, msgs)) = m.thread.as_ref() else { return div().into_any_element() };
-            let Some(msg) = msgs.get(ix) else { return div().into_any_element() };
+            let Some(msg) = msgs.get(ix) else {
+                return match m.pending_for(&c.id).nth(ix - msgs.len()) {
+                    Some(p) => pending_bubble(&theme, p, model.clone()).into_any_element(),
+                    None => div().into_any_element(),
+                };
+            };
             let prev = ix.checked_sub(1).and_then(|p| msgs.get(p));
             let next = msgs.get(ix + 1);
             if c.kind == AccountKind::Email {
-                email_card(&theme, msg, ix + 1 == msgs.len()).into_any_element()
+                let body = {
+                    let mut cache = plain_cache.borrow_mut();
+                    match cache.get(&msg.id) {
+                        Some((len, text)) if *len == msg.body.len() => text.clone(),
+                        _ => {
+                            let text = SharedString::from(text::plain(&msg.body));
+                            cache.insert(msg.id.clone(), (msg.body.len(), text.clone()));
+                            text
+                        }
+                    }
+                };
+                email_card(&theme, msg, body, ix + 1 == msgs.len()).into_any_element()
             } else {
-                let receipt = (msgs.iter().rposition(|m| m.outbound) == Some(ix)).then(|| receipt_label(msg.receipt)).flatten();
+                let last = match &last_out {
+                    Some((id, len, last)) if *id == c.id && *len == msgs.len() => *last,
+                    _ => msgs.iter().rposition(|m| m.outbound),
+                };
+                let receipt = (last == Some(ix)).then(|| receipt_label(msg.receipt)).flatten();
                 let swipe = m.swipe.as_ref().filter(|s| s.id == msg.id).map_or(0., |s| s.dx);
                 let replying = m.reply_to.as_ref().is_some_and(|r| r.id == msg.id);
-                let look = BubbleLook { group: c.participants.len() > 2, swipe, receipt, replying };
+                let can_react = m.engine.supports_reactions(&c.account_id);
+                let look = BubbleLook { group: c.participants.len() > 2, swipe, receipt, replying, can_react };
                 chat_bubble(&theme, msg, prev, next, look, model.clone()).into_any_element()
             }
         })
@@ -983,6 +1302,29 @@ impl Workspace {
                             cx.stop_propagation();
                         }
                     }))
+                    .capture_action(cx.listener(|this, _: &gpui_kit::component::input::MoveUp, _, cx| {
+                        if this.move_mention(false, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &gpui_kit::component::input::MoveDown, _, cx| {
+                        if this.move_mention(true, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &gpui_kit::component::input::IndentInline, window, cx| {
+                        if this.mention.is_some() {
+                            this.pick_mention(None, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
+                        if this.mention.take().is_some() {
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .children(self.mention_list(t, cx))
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
                     .children(self.reply_banner(t, cx))
                     .children(self.attachment_tray(t, cx))
@@ -1064,10 +1406,7 @@ impl Workspace {
         let model = self.model.clone();
         Some(div().mb(px(6.)).flex().flex_wrap().gap(px(8.)).children(files.into_iter().enumerate().map(move |(i, path)| {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let image = matches!(
-                path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
-                Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tiff" | "bmp")
-            );
+            let image = is_image_path(&path);
             let model = model.clone();
             div()
                 .relative()
@@ -1145,7 +1484,7 @@ impl Workspace {
                                 .child(format!("Replying to {who}")),
                         )
                         .child(div().truncate().text_size(px(12.5)).text_color(t.text3).child(snippet))
-                        .children(note.map(|n| div().text_size(px(11.)).text_color(t.text4).child(n))),
+                        .children(note.map(|n| div().text_size(px(11.)).text_color(t.text3).child(n))),
                 )
                 .child(
                     div()
@@ -1177,6 +1516,21 @@ impl Workspace {
     }
 
     #[cfg(feature = "snapshot")]
+    pub fn type_for_snapshot(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.insert(text.to_string(), window, cx);
+            s.focus(window, cx);
+        });
+        self.update_mention(cx);
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn composer_text(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    #[cfg(feature = "snapshot")]
     pub fn edit_first_draft_for_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.model.read(cx).pending_outbox().next().map(|i| (i.id.clone(), i.body.clone()));
         if let Some((id, body)) = first {
@@ -1194,7 +1548,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_outbox(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_outbox(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let (vw, vh) = (crate::zoom::unscale(viewport.width.to_f64() as f32), crate::zoom::unscale(viewport.height.to_f64() as f32));
+        let top = (vh * 0.08).clamp(16., 70.);
         let editing = self.outbox_edit.clone();
         let m = self.model.read(cx);
         let items: Vec<_> = m.pending_outbox().cloned().collect();
@@ -1206,7 +1563,7 @@ impl Workspace {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(70.))
+            .pt(px(top))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.model.update(cx, |m, cx| {
                     m.outbox_open = false;
@@ -1217,8 +1574,8 @@ impl Workspace {
                 div()
                     .id("outbox")
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .w(px(560.))
-                    .max_h(px(620.))
+                    .w(px(560f32.min(vw - 32.).max(0.)))
+                    .max_h(px(620f32.min(vh - top - 16.).max(0.)))
                     .overflow_y_scroll()
                     .rounded(px(14.))
                     .bg(t.raised)
@@ -1296,6 +1653,19 @@ impl Workspace {
                     })),
             )
     }
+}
+
+const TOOL_SLOT: f32 = 38.;
+const TITLE_MIN: f32 = 80.;
+const SEARCH_RESERVE: f32 = 18. + 12. + 10. + 110.;
+const HEADER_FIXED: f32 = SEARCH_RESERVE + 26. + 10. + TITLE_MIN + 10.;
+
+struct MoreMenu {
+    unread: bool,
+    archived: bool,
+    muted: bool,
+    assist: bool,
+    suggest: bool,
 }
 
 fn tool_button(
@@ -1376,7 +1746,7 @@ fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Mo
             d.child(div().absolute().left(px(7.)).top(px(24.)).size(px(5.)).rounded_full().bg(t.text))
         })
         .when(selected, |d| d.child(div().absolute().left_0().top(px(9.)).bottom(px(9.)).w(px(2.)).bg(t.text)))
-        .child(avatar(t, &info.title, &c.external_id, 30., None))
+        .child(crate::avatar::chat_avatar(t, &info.title, &c.external_id, &item.faces, 30., None))
         .child(
             div()
                 .flex_1()
@@ -1418,7 +1788,7 @@ fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Mo
                             div()
                                 .flex_none()
                                 .text_size(px(11.5))
-                                .text_color(if unread { t.text2 } else { t.text4 })
+                                .text_color(if unread { t.text2 } else { t.text3 })
                                 .child(format::inbox_label(c.last_activity)),
                         ),
                 )
@@ -1485,10 +1855,103 @@ struct BubbleLook {
     swipe: f32,
     receipt: Option<String>,
     replying: bool,
+    can_react: bool,
+}
+
+fn is_image_path(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tiff" | "bmp")
+    )
+}
+
+/// A message the user has sent that the service hasn't echoed back yet: greyed
+/// while it is on its way, and kept (with a way to retry) if it failed.
+fn pending_bubble(t: &Theme, p: &PendingSend, model: Entity<Model>) -> impl IntoElement {
+    let failed = matches!(p.state, PendingState::Failed(_));
+    let dim = if p.state == PendingState::Sent { 1. } else { 0.45 };
+    let id = p.id;
+    let (retry, menu_model) = (model.clone(), model);
+    let files = p.files.iter().map(|path| {
+        if is_image_path(path) {
+            img(path.clone()).max_w(px(260.)).max_h(px(260.)).rounded(px(10.)).object_fit(ObjectFit::Contain).into_any_element()
+        } else {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            div()
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(10.))
+                .bg(t.raised)
+                .text_size(px(12.5))
+                .text_color(t.text2)
+                .child(div().truncate().child(name))
+                .into_any_element()
+        }
+    });
+    let bubble = (!p.body.is_empty()).then(|| {
+        div()
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(px(16.))
+            .bg(t.bubble_out)
+            .text_color(t.bubble_out_text)
+            .text_size(px(13.5))
+            .line_height(px(19.))
+            .child(p.body.clone())
+    });
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .pt(px(2.))
+        .child({
+            let row = div().id(SharedString::from(format!("pending-{id}"))).w_full().flex().justify_end().child(
+                div()
+                    .max_w(relative(0.72))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.))
+                    .opacity(dim)
+                    .children(files)
+                    .children(bubble),
+            );
+            if failed {
+                row.cursor_pointer()
+                    .on_click(move |_, _, cx| retry.update(cx, |m, cx| m.retry_pending(id, cx)))
+                    .context_menu(move |menu, _, _| {
+                        let (again, drop) = (menu_model.clone(), menu_model.clone());
+                        menu.item(PopupMenuItem::new("Try Again").on_click(move |_, _, cx| {
+                            again.update(cx, |m, cx| m.retry_pending(id, cx));
+                        }))
+                        .item(PopupMenuItem::new("Delete").on_click(move |_, _, cx| {
+                            drop.update(cx, |m, cx| m.discard_pending(id, cx));
+                        }))
+                    })
+                    .into_any_element()
+            } else {
+                row.into_any_element()
+            }
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .px(px(6.))
+                .pt(px(3.))
+                .text_size(px(10.5))
+                .text_color(if failed { t.destructive } else { t.text3 })
+                .child(match p.state {
+                    PendingState::Sending => "Sending…",
+                    PendingState::Sent => "Sent",
+                    PendingState::Failed(_) => "Not sent · click to try again",
+                }),
+        )
 }
 
 fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&Message>, look: BubbleLook, model: Entity<Model>) -> impl IntoElement {
-    let BubbleLook { group, swipe, receipt, replying } = look;
+    let BubbleLook { group, swipe, receipt, replying, can_react } = look;
     let out = msg.outbound;
     let new_day = prev.is_none_or(|p| !format::same_day(p.sent_at, msg.sent_at));
     let first_of_run = new_day || prev.is_none_or(|p| p.sender_handle != msg.sender_handle || msg.sent_at - p.sent_at > 300_000);
@@ -1611,15 +2074,19 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                 .context_menu(move |menu, window, cx| {
                     let (model, id, copy) = (model.clone(), id4.clone(), copy.clone());
                     let (rmodel, rid) = (model.clone(), id.clone());
-                    menu.submenu("React", window, cx, move |sub, _, _| {
-                        REACTIONS.iter().fold(sub, |sub, (emoji, label)| {
-                            let (model, id) = (rmodel.clone(), rid.clone());
-                            sub.item(PopupMenuItem::new(format!("{emoji}  {label}")).on_click(move |_, _, cx| {
-                                model.update(cx, |m, cx| m.react(&id, emoji, cx));
-                            }))
+                    let menu = if can_react {
+                        menu.submenu("React", window, cx, move |sub, _, _| {
+                            REACTIONS.iter().fold(sub, |sub, (emoji, label)| {
+                                let (model, id) = (rmodel.clone(), rid.clone());
+                                sub.item(PopupMenuItem::new(format!("{emoji}  {label}")).on_click(move |_, _, cx| {
+                                    model.update(cx, |m, cx| m.react(&id, emoji, cx));
+                                }))
+                            })
                         })
-                    })
-                    .item(PopupMenuItem::new("Reply").on_click(move |_, _, cx| {
+                    } else {
+                        menu
+                    };
+                    menu.item(PopupMenuItem::new("Reply").on_click(move |_, _, cx| {
                         model.update(cx, |m, cx| m.start_reply(&id, cx));
                     }))
                     .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
@@ -1670,7 +2137,7 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                     .pl(px(6. + inset))
                     .pt(px(3.))
                     .text_size(px(10.5))
-                    .text_color(t.text4)
+                    .text_color(t.text3)
                     .child(match &receipt {
                         Some(r) => format!("{} · {r}", format::time(msg.sent_at)),
                         None => format::time(msg.sent_at),
@@ -1679,8 +2146,7 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
         })
 }
 
-fn email_card(t: &Theme, msg: &Message, last: bool) -> impl IntoElement {
-    let body = text::plain(&msg.body);
+fn email_card(t: &Theme, msg: &Message, body: SharedString, last: bool) -> impl IntoElement {
     let subject = msg.subject.clone().unwrap_or_default();
     let html = msg.html.clone().filter(|h| last && h.len() < 400_000);
     div()

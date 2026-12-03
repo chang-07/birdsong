@@ -66,7 +66,7 @@ pub fn get_for(account_id: &str, purpose: Purpose) -> Option<String> {
 
 pub fn set(key: &str, value: &str) -> std::io::Result<()> {
     let path = file(key);
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     {
         let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(value.as_bytes())?;

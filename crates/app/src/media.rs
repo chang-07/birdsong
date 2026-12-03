@@ -37,6 +37,8 @@ enum State {
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static STATES: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static FAILED_AT: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -86,7 +88,11 @@ fn state(att: &Attachment) -> State {
     let Some(k) = key(att) else { return State::Failed };
     let mut states = STATES.lock();
     if let Some(s) = states.get(&k) {
-        return s.clone();
+        let stale = matches!(s, State::Failed) && FAILED_AT.lock().get(&k).is_none_or(|t| t.elapsed() > RETRY_AFTER);
+        if !stale {
+            return s.clone();
+        }
+        states.remove(&k);
     }
     let Some(rt) = runtime() else { return State::Failed };
     states.insert(k.clone(), State::Loading);
@@ -97,6 +103,7 @@ fn state(att: &Attachment) -> State {
             Ok(m) => State::Ready(m),
             Err(e) => {
                 tracing::debug!("attachment {}: {e:#}", att.filename);
+                FAILED_AT.lock().insert(k.clone(), std::time::Instant::now());
                 State::Failed
             }
         };

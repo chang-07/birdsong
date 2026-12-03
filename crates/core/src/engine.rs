@@ -68,7 +68,10 @@ impl Engine {
     }
 
     pub fn register(&self, config: &AccountConfig) -> anyhow::Result<()> {
-        let connector = (self.factory)(config)?;
+        self.register_connector((self.factory)(config)?)
+    }
+
+    pub fn register_connector(&self, connector: Arc<dyn Connector>) -> anyhow::Result<()> {
         let account = connector.account().clone();
         self.store.upsert_account(&account)?;
         {
@@ -122,7 +125,9 @@ impl Engine {
             t.abort();
         }
         self.statuses.write().retain(|s| s.account.id != id);
-        let _ = self.store.delete_account(id);
+        if let Err(e) = self.store.delete_account(id) {
+            tracing::warn!("could not remove account {id}: {e}");
+        }
         crate::secrets::delete_all(id);
         let _ = self.events.send(EngineEvent::Changed(None));
     }
@@ -149,7 +154,7 @@ impl Engine {
         if !read {
             return;
         }
-        let Ok(Some((conv, _))) = self.store.conversation(conversation_id) else { return };
+        let Ok(Some(conv)) = self.store.conversation_meta(conversation_id) else { return };
         if let Some(c) = self.connector(&conv.account_id) {
             self.rt.spawn(async move {
                 if let Err(e) = c.mark_read(&conv).await {
@@ -175,9 +180,9 @@ impl Engine {
 
     pub async fn react(&self, message_id: &str, emoji: &str) -> anyhow::Result<()> {
         let m = self.store.message(message_id)?.ok_or_else(|| anyhow::anyhow!("that message no longer exists"))?;
-        let (conv, _) = self
+        let conv = self
             .store
-            .conversation(&m.conversation_id)?
+            .conversation_meta(&m.conversation_id)?
             .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
         let c = self
             .connector(&conv.account_id)
@@ -193,9 +198,9 @@ impl Engine {
     }
 
     pub async fn send_files(&self, conversation_id: &str, paths: &[std::path::PathBuf], caption: Option<&str>) -> anyhow::Result<()> {
-        let (conv, _) = self
+        let conv = self
             .store
-            .conversation(conversation_id)?
+            .conversation_meta(conversation_id)?
             .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
         let c = self
             .connector(&conv.account_id)
@@ -207,14 +212,18 @@ impl Engine {
         Ok(())
     }
 
+    pub fn supports_reactions(&self, account_id: &str) -> bool {
+        self.connector(account_id).is_some_and(|c| c.supports_reactions())
+    }
+
     pub fn threads_replies(&self, account_id: &str) -> bool {
         self.connector(account_id).is_some_and(|c| c.threads_replies())
     }
 
     pub async fn send_reply(&self, conversation_id: &str, body: &str, reply_to: Option<&str>) -> anyhow::Result<()> {
-        let (conv, _) = self
+        let conv = self
             .store
-            .conversation(conversation_id)?
+            .conversation_meta(conversation_id)?
             .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
         let c = self
             .connector(&conv.account_id)
@@ -238,7 +247,9 @@ impl Engine {
             self.store.audit(approver, "send-blocked", Some(&net));
             return Err(OutboxError::NetworkBlocked(net));
         }
-        self.store.set_outbox_status(id, OutboxStatus::Approved, None)?;
+        if !self.store.claim_pending(id)? {
+            return Err(OutboxError::NotPending(id.into(), "approved"));
+        }
         let result = self.dispatch(&item).await;
         match result {
             Ok(()) => {
@@ -261,12 +272,25 @@ impl Engine {
         let c = self
             .connector(&item.account_id)
             .ok_or_else(|| anyhow::anyhow!("no connector is running for account {}", item.account_id))?;
-        let conv = match self.store.conversation(&item.conversation_id)? {
-            Some((c, _)) => c,
-            None => self
-                .store
-                .conversation_by_external(&item.account_id, &item.conversation_external_id)?
-                .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?,
+        let found = match self.store.conversation_meta(&item.conversation_id)? {
+            Some(c) => Some(c),
+            None => self.store.conversation_by_external(&item.account_id, &item.conversation_external_id)?,
+        };
+        let conv = match (found, item.envelope.as_ref()) {
+            (Some(c), _) => c,
+            (None, Some(env)) => crate::model::Conversation {
+                id: item.conversation_id.clone(),
+                account_id: item.account_id.clone(),
+                kind: crate::model::AccountKind::Email,
+                external_id: item.conversation_external_id.clone(),
+                title: env.subject.clone(),
+                participants: env.to.iter().chain(env.cc.iter()).cloned().collect(),
+                last_activity: 0,
+                unread_count: 0,
+                archived: false,
+                muted: false,
+            },
+            (None, None) => anyhow::bail!("that conversation no longer exists"),
         };
         c.send(&conv, &item.body, item.envelope.as_ref()).await
     }
@@ -284,6 +308,7 @@ async fn supervise(connector: Arc<dyn Connector>, ctx: Context) {
     let mut backoff = Duration::from_secs(2);
     loop {
         ctx.status(ConnectorState::Connecting, None);
+        let started = std::time::Instant::now();
         let c = connector.clone();
         let run_ctx = ctx.clone();
         let mut inner = AbortOnDrop(tokio::spawn(async move { c.run(run_ctx).await }));
@@ -296,6 +321,9 @@ async fn supervise(connector: Arc<dyn Connector>, ctx: Context) {
         };
         tracing::warn!(account = %ctx.account_id, "connector stopped: {detail}");
         ctx.status(ConnectorState::Error, Some(detail));
+        if started.elapsed() > Duration::from_secs(60) {
+            backoff = Duration::from_secs(2);
+        }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(300));
     }

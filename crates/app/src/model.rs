@@ -26,11 +26,32 @@ pub enum Tab {
 
 #[derive(Clone, Debug)]
 pub enum ModelEvent {
-    SelectionChanged,
+    SelectionChanged { auto: bool },
     Reselected,
     ReplyStarted,
     Toast(String),
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PendingState {
+    Sending,
+    Sent,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingSend {
+    pub id: u64,
+    pub conversation_id: String,
+    pub body: String,
+    pub files: Vec<std::path::PathBuf>,
+    pub started: i64,
+    pub state: PendingState,
+    reply: Option<String>,
+}
+
+const PENDING_ECHO_SLACK: i64 = 5_000;
+const PENDING_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swipe {
@@ -42,6 +63,7 @@ pub struct Swipe {
 #[derive(Default)]
 struct Snapshot {
     items: Vec<FeedItem>,
+    companion: Option<(String, i64)>,
     inbox_count: usize,
     chats_unread: usize,
     mail_unread: usize,
@@ -71,6 +93,10 @@ pub struct Model {
     pub error: Option<String>,
     pub reply_to: Option<Message>,
     pub attachments: Vec<std::path::PathBuf>,
+    pub pending: Vec<PendingSend>,
+    pub companion: Option<(String, i64)>,
+    echoes: Vec<String>,
+    pending_seq: u64,
     pub swipe: Option<Swipe>,
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
@@ -80,6 +106,26 @@ pub struct Model {
 }
 
 impl EventEmitter<ModelEvent> for Model {}
+
+/// Pending sends in `conversation_id` whose real message has shown up in
+/// `msgs`, paired with that message's id. Each outbound message accounts for one
+/// pending send, oldest first, and messages in `taken` already cleared an
+/// earlier send; failed sends never match, since nothing was delivered for them.
+fn echoed(pending: &[PendingSend], conversation_id: &str, msgs: &[Message], taken: &[String]) -> Vec<(u64, String)> {
+    let mut claimed: Vec<&str> = taken.iter().map(String::as_str).collect();
+    let mut arrived = Vec::new();
+    for p in pending.iter().filter(|p| p.conversation_id == conversation_id && !matches!(p.state, PendingState::Failed(_))) {
+        let echo = msgs
+            .iter()
+            .filter(|m| m.outbound && m.sent_at >= p.started - PENDING_ECHO_SLACK)
+            .find(|m| !claimed.contains(&m.id.as_str()));
+        if let Some(m) = echo {
+            claimed.push(&m.id);
+            arrived.push((p.id, m.id.clone()));
+        }
+    }
+    arrived
+}
 
 pub const SWIPE_TRIGGER: f32 = 56.;
 pub const SWIPE_MAX: f32 = 72.;
@@ -104,7 +150,7 @@ impl Model {
         };
         cx.spawn(async move |this, cx| pump(this, events, cx).await).detach();
         let mut m = Self {
-            statuses: engine.statuses(),
+            statuses: crate::companion::statuses(&engine),
             engine,
             store,
             mode: Mode::Inbox,
@@ -127,6 +173,10 @@ impl Model {
             assistant,
             reply_to: None,
             attachments: Vec::new(),
+            pending: Vec::new(),
+            companion: None,
+            echoes: Vec::new(),
+            pending_seq: 0,
             swipe: None,
             reload_gen: 0,
             selection_gen: 0,
@@ -174,6 +224,7 @@ impl Model {
         self.chats_unread = s.chats_unread;
         self.mail_unread = s.mail_unread;
         self.unread_total = s.unread_total;
+        self.companion = s.companion;
         if first_load && self.selected.is_none()
             && let Some(id) = self.items.first().map(|i| i.conversation.id.clone())
         {
@@ -199,7 +250,7 @@ impl Model {
         self.attachments.clear();
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
         self.load_selection(cx);
-        cx.emit(ModelEvent::SelectionChanged);
+        cx.emit(ModelEvent::SelectionChanged { auto });
         cx.notify();
     }
 
@@ -221,6 +272,9 @@ impl Model {
                 let next = result.ok().flatten();
                 if m.thread != next {
                     m.thread = next;
+                    cx.notify();
+                }
+                if m.reconcile_pending() {
                     cx.notify();
                 }
             });
@@ -329,7 +383,7 @@ impl Model {
             let pos = self.items.iter().position(|i| i.conversation.id == id);
             if let Some(next) = pos.and_then(|p| self.items.get(p + 1).or_else(|| p.checked_sub(1).and_then(|q| self.items.get(q)))) {
                 let next = next.conversation.id.clone();
-                self.select(&next, cx);
+                self.select_with(&next, true, cx);
             }
         }
         self.engine.set_archived(&id, archived);
@@ -428,14 +482,117 @@ impl Model {
         let id = c.id.clone();
         let files = std::mem::take(&mut self.attachments);
         self.reply_to = None;
+        self.enqueue(id, caption, files, None, cx);
+    }
+
+    pub fn send(&mut self, body: String, cx: &mut Context<Self>) {
+        let Some(c) = self.selected_conversation() else { return };
+        let id = c.id.clone();
+        let reply = self.reply_to.take().filter(|m| m.conversation_id == id).map(|m| m.id);
+        self.enqueue(id, body, Vec::new(), reply, cx);
+    }
+
+    fn enqueue(&mut self, conversation_id: String, body: String, files: Vec<std::path::PathBuf>, reply: Option<String>, cx: &mut Context<Self>) {
+        self.pending_seq += 1;
+        let id = self.pending_seq;
+        self.pending.push(PendingSend {
+            id,
+            conversation_id,
+            body,
+            files,
+            started: birdsong_core::now_millis(),
+            state: PendingState::Sending,
+            reply,
+        });
+        self.dispatch_pending(id, cx);
+        // The thread list only re-syncs on a notify; without it the bubble
+        // would not appear until the send had already finished.
+        cx.notify();
+    }
+
+    pub fn pending_for<'a>(&'a self, conversation_id: &'a str) -> impl Iterator<Item = &'a PendingSend> {
+        self.pending.iter().filter(move |p| p.conversation_id == conversation_id)
+    }
+
+    pub fn retry_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(p) = self.pending.iter_mut().find(|p| p.id == id) else { return };
+        if !matches!(p.state, PendingState::Failed(_)) {
+            return;
+        }
+        p.state = PendingState::Sending;
+        p.started = birdsong_core::now_millis();
+        self.error = None;
+        self.dispatch_pending(id, cx);
+        cx.notify();
+    }
+
+    pub fn discard_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending.retain(|p| p.id != id);
+        cx.notify();
+    }
+
+    fn dispatch_pending(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(p) = self.pending.iter().find(|p| p.id == id).cloned() else { return };
         let engine = self.engine.clone();
         let rt = engine.runtime().clone();
-        let caption = Some(caption).filter(|c| !c.is_empty());
-        let task = cx
-            .background_executor()
-            .spawn(async move { rt.spawn(async move { engine.send_files(&id, &files, caption.as_deref()).await }).await });
-        self.report(task, "Couldn't send", cx);
+        let task = cx.background_executor().spawn(async move {
+            rt.spawn(async move {
+                if p.files.is_empty() {
+                    engine.send_reply(&p.conversation_id, &p.body, p.reply.as_deref()).await
+                } else {
+                    let caption = Some(p.body.as_str()).filter(|c| !c.is_empty());
+                    engine.send_files(&p.conversation_id, &p.files, caption).await
+                }
+            })
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let err = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(e) => Some(e.to_string()),
+            };
+            let sent = err.is_none();
+            let _ = this.update(cx, |m, cx| {
+                if let Some(p) = m.pending.iter_mut().find(|p| p.id == id) {
+                    p.state = match &err {
+                        None => PendingState::Sent,
+                        Some(e) => PendingState::Failed(e.clone()),
+                    };
+                }
+                if let Some(e) = err {
+                    m.error = Some(format!("Couldn't send: {e}"));
+                }
+                m.reconcile_pending();
+                cx.notify();
+            });
+            if !sent {
+                return;
+            }
+            cx.background_executor().timer(PENDING_LINGER).await;
+            let _ = this.update(cx, |m, cx| {
+                let before = m.pending.len();
+                m.pending.retain(|p| p.id != id || p.state != PendingState::Sent);
+                if m.pending.len() != before {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn reconcile_pending(&mut self) -> bool {
+        let Some((conv, msgs)) = self.thread.as_ref() else { return false };
+        let arrived = echoed(&self.pending, &conv.id, msgs, &self.echoes);
+        if arrived.is_empty() {
+            return false;
+        }
+        self.pending.retain(|p| !arrived.iter().any(|(id, _)| *id == p.id));
+        self.echoes.extend(arrived.into_iter().map(|(_, m)| m));
+        let excess = self.echoes.len().saturating_sub(200);
+        self.echoes.drain(..excess);
+        true
     }
 
     fn report(
@@ -460,35 +617,12 @@ impl Model {
         .detach();
     }
 
-    pub fn send(&mut self, body: String, cx: &mut Context<Self>) {
-        let Some(c) = self.selected_conversation() else { return };
-        let id = c.id.clone();
-        let reply = self.reply_to.take().filter(|m| m.conversation_id == id).map(|m| m.id);
-        let engine = self.engine.clone();
-        let rt = engine.runtime().clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { rt.spawn(async move { engine.send_reply(&id, &body, reply.as_deref()).await }).await });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let err = match result {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(format!("{e:#}")),
-                Err(e) => Some(e.to_string()),
-            };
-            let _ = this.update(cx, |m, cx| {
-                if let Some(e) = err {
-                    m.error = Some(format!("Couldn't send: {e}"));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub fn load_outbox(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let task = cx.background_executor().spawn(async move { store.outbox(None) });
+        let task = cx.background_executor().spawn(async move {
+            let _ = store.delete_stale_auto_drafts();
+            store.outbox(None)
+        });
         cx.spawn(async move |this, cx| {
             let items = task.await.unwrap_or_default();
             let _ = this.update(cx, |m, cx| {
@@ -586,7 +720,7 @@ impl Model {
     }
 
     fn on_engine(&mut self, changed: bool, cx: &mut Context<Self>) {
-        let statuses = self.engine.statuses();
+        let statuses = crate::companion::statuses(&self.engine);
         if statuses != self.statuses {
             self.statuses = statuses;
             cx.notify();
@@ -666,7 +800,11 @@ fn compute(
         (Tab::Inbox, false) => feed,
     };
     shown.truncate(400);
+    let companion = store
+        .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
+        .map(|c| (c.id, c.unread_count));
     Ok(Snapshot {
+        companion,
         inbox_count: everything.iter().filter(|i| needs_you(i, now)).count(),
         chats_unread: everything
             .iter()
@@ -679,4 +817,58 @@ fn compute(
         unread_total: store.counts()?.unread,
         items: shown,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(id: u64, conversation: &str, started: i64, state: PendingState) -> PendingSend {
+        PendingSend { id, conversation_id: conversation.into(), body: "hi".into(), files: vec![], started, state, reply: None }
+    }
+
+    fn message(id: &str, sent_at: i64, outbound: bool) -> Message {
+        Message {
+            id: id.into(),
+            conversation_id: "c".into(),
+            account_id: "a".into(),
+            external_id: id.into(),
+            sender_name: String::new(),
+            sender_handle: String::new(),
+            sent_at,
+            subject: None,
+            body: "hi".into(),
+            outbound,
+            read: true,
+            attachments: vec![],
+            html: None,
+            reactions: vec![],
+            receipt: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_pending_send_stays_until_its_message_arrives() {
+        let p = [pending(1, "c", 10_000, PendingState::Sending)];
+        assert!(echoed(&p, "c", &[message("old", 1_000, true), message("theirs", 10_500, false)], &[]).is_empty());
+        assert_eq!(echoed(&p, "c", &[message("old", 1_000, true), message("new", 10_200, true)], &[]), vec![(1, "new".into())]);
+    }
+
+    #[test]
+    fn each_arrival_clears_one_pending_send_in_order() {
+        let p = [pending(1, "c", 10_000, PendingState::Sent), pending(2, "c", 10_100, PendingState::Sending)];
+        assert_eq!(echoed(&p, "c", &[message("m1", 10_050, true)], &[]), vec![(1, "m1".into())]);
+        assert_eq!(
+            echoed(&p, "c", &[message("m1", 10_050, true), message("m2", 10_150, true)], &[]),
+            vec![(1, "m1".into()), (2, "m2".into())]
+        );
+        let later = [pending(2, "c", 10_100, PendingState::Sending)];
+        assert!(echoed(&later, "c", &[message("m1", 10_050, true)], &["m1".into()]).is_empty());
+    }
+
+    #[test]
+    fn failed_sends_and_other_chats_are_left_alone() {
+        let p = [pending(1, "c", 10_000, PendingState::Failed("offline".into())), pending(2, "other", 10_000, PendingState::Sending)];
+        assert!(echoed(&p, "c", &[message("m1", 10_050, true)], &[]).is_empty());
+    }
 }

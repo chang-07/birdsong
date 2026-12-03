@@ -20,6 +20,7 @@ mail-parser = "0.11"
 tokio-rustls = "0.26"
 rustls = "0.23"
 rustls-platform-verifier = "0.7"
+socket2 = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
 url = "2"
 base64 = "0.22"

@@ -8,6 +8,7 @@ name = "birdsong"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 libc = "0.2"
 birdsong-core.workspace = true
 birdsong-mail = { path = "../mail" }

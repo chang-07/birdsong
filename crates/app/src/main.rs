@@ -4,6 +4,7 @@ mod agent;
 mod avatar;
 mod background;
 mod calendar;
+mod companion;
 mod components;
 mod embeds;
 #[cfg(feature = "snapshot")]
@@ -12,6 +13,7 @@ mod format;
 mod keymap;
 mod keys;
 mod media;
+mod mention;
 mod model;
 mod moonrise;
 mod notify;
@@ -51,11 +53,19 @@ fn boot() -> anyhow::Result<(Arc<Engine>, tokio::sync::mpsc::UnboundedReceiver<b
     std::fs::create_dir_all(paths::support_dir())?;
     let store = Arc::new(Store::open(paths::database())?);
     let config = Configuration::load(&paths::config())?;
+    if let Ok(n) = store.fail_interrupted_sends()
+        && n > 0
+    {
+        tracing::warn!("{n} sends were interrupted by the last quit and marked failed");
+    }
     let (engine, events) = Engine::new(store, rt.handle().clone(), Box::new(factory));
     for account in &config.accounts {
         if let Err(e) = engine.register(account) {
             tracing::warn!("skipping {}: {e:#}", account.label);
         }
+    }
+    if let Err(e) = engine.register_connector(companion::connector()) {
+        tracing::warn!("Birdsong agent chat unavailable: {e:#}");
     }
     engine.start_all();
     Ok((engine, events, rt))
@@ -112,6 +122,7 @@ fn main() {
                 MenuItem::separator(),
                 MenuItem::action("Auto-Draft Replies On/Off", agent::ToggleAutoDraft),
                 MenuItem::action("Open at Login On/Off", agent::ToggleOpenAtLogin),
+                MenuItem::action("Birdsong Check-ins On/Off", companion::ToggleCheckIns),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Quit Birdsong", Quit),
@@ -133,6 +144,7 @@ fn main() {
         notify::install(&model, cx);
         background::keep(&model, cx);
         agent::install(&model, cx);
+        companion::install(&model, cx);
         open_main_window(model, true, cx);
         cx.activate(true);
     });

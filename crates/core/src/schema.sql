@@ -58,7 +58,7 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
   INSERT INTO messages_fts(messages_fts, rowid, subject, body, sender_name, sender_handle)
   VALUES ('delete', old.rowid, old.subject, old.body, old.sender_name, old.sender_handle);
 END;
-CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_fts_au2 AFTER UPDATE OF subject, body, sender_name, sender_handle ON messages BEGIN
   INSERT INTO messages_fts(messages_fts, rowid, subject, body, sender_name, sender_handle)
   VALUES ('delete', old.rowid, old.subject, old.body, old.sender_name, old.sender_handle);
   INSERT INTO messages_fts(rowid, subject, body, sender_name, sender_handle)

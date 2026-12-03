@@ -40,8 +40,14 @@ impl Context {
     }
 
     pub fn deliver_batch(&self, batch: &[IncomingMessage]) -> usize {
+        self.try_deliver_batch(batch).unwrap_or(0)
+    }
+
+    /// Like `deliver_batch`, but reports a failed save so callers can hold their
+    /// sync cursor back and retry the same messages next time.
+    pub fn try_deliver_batch(&self, batch: &[IncomingMessage]) -> anyhow::Result<usize> {
         if batch.is_empty() {
-            return 0;
+            return Ok(0);
         }
         match self.store.ingest_batch(&self.account_id, self.kind, batch) {
             Ok(ids) => {
@@ -50,11 +56,11 @@ impl Context {
                     new += 1;
                     self.changed(Some(id));
                 }
-                new
+                Ok(new)
             }
             Err(e) => {
                 self.status(ConnectorState::Error, Some(format!("could not save messages: {e}")));
-                0
+                Err(anyhow::anyhow!("could not save messages: {e}"))
             }
         }
     }
@@ -128,6 +134,10 @@ pub trait Connector: Send + Sync {
     }
 
     fn threads_replies(&self) -> bool {
+        false
+    }
+
+    fn supports_reactions(&self) -> bool {
         false
     }
 

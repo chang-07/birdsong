@@ -21,7 +21,7 @@ pub const CURSOR_LASTUID: &str = "lastuid";
 pub const CURSOR_HTML_BACKFILL: &str = "html-backfill";
 
 const FETCH_CHUNK: u32 = 50;
-const IDLE_REFRESH: Duration = Duration::from_secs(24 * 60);
+const IDLE_REFRESH: Duration = Duration::from_secs(8 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_SEEN_QUEUE: usize = 10_000;
 
@@ -98,34 +98,36 @@ impl ImapConnector {
 
         match stored_uid {
             Some(last) if stored_validity.as_deref() == Some(validity.as_str()) => {
-                if ctx.cursor(CURSOR_HTML_BACKFILL).is_none() {
-                    self.backfill_recent(&mut client, ctx, None).await?;
+                if ctx.cursor(CURSOR_HTML_BACKFILL).as_deref() != Some("1") {
+                    self.backfill_recent(&mut client, ctx).await?;
                     ctx.set_cursor(CURSOR_HTML_BACKFILL, "1");
                 }
                 self.fetch_after(&mut client, ctx, last).await?;
             }
             _ => {
-                ctx.set_cursor(CURSOR_HTML_BACKFILL, "1");
+                let last = client.last_uid().await?;
+                ctx.set_cursor(CURSOR_HTML_BACKFILL, "0");
+                ctx.set_cursor(CURSOR_LASTUID, &last.to_string());
                 ctx.set_cursor(CURSOR_UIDVALIDITY, &validity);
-                self.backfill_recent(&mut client, ctx, Some(0)).await?;
+                self.backfill_recent(&mut client, ctx).await?;
+                ctx.set_cursor(CURSOR_HTML_BACKFILL, "1");
             }
         }
         Ok(client)
     }
 
-    async fn backfill_recent(&self, client: &mut ImapClient, ctx: &Context, base: Option<u32>) -> anyhow::Result<()> {
+    async fn backfill_recent(&self, client: &mut ImapClient, ctx: &Context) -> anyhow::Result<()> {
         let total = client.exists;
         if total == 0 || self.backfill == 0 {
             return Ok(());
         }
         let from = total.saturating_sub(self.backfill).saturating_add(1).max(1);
-        let mut base = base;
         let mut start = from;
         while start <= total {
             let end = start.saturating_add(FETCH_CHUNK - 1);
             let range = if end >= total { format!("{start}:*") } else { format!("{start}:{end}") };
             let fetched = client.fetch(&range, false).await?;
-            self.deliver(ctx, fetched, base.take()).await?;
+            self.deliver(ctx, fetched).await?;
             if end >= total {
                 break;
             }
@@ -141,7 +143,7 @@ impl ImapConnector {
         uids.dedup();
         for chunk in uids.chunks(FETCH_CHUNK as usize) {
             let fetched = client.fetch(&uid_set(chunk), true).await?;
-            self.deliver(ctx, fetched, None).await?;
+            self.deliver(ctx, fetched).await?;
         }
         Ok(())
     }
@@ -151,20 +153,20 @@ impl ImapConnector {
         self.fetch_after(client, ctx, last).await
     }
 
-    async fn deliver(&self, ctx: &Context, fetched: Vec<FetchedMessage>, base: Option<u32>) -> anyhow::Result<()> {
+    async fn deliver(&self, ctx: &Context, fetched: Vec<FetchedMessage>) -> anyhow::Result<()> {
         if fetched.is_empty() {
             return Ok(());
         }
         let account = self.account.clone();
         let worker = ctx.clone();
-        let base =
-            base.unwrap_or_else(|| ctx.cursor(CURSOR_LASTUID).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0));
+        let validity = ctx.cursor(CURSOR_UIDVALIDITY).unwrap_or_default();
+        let base = ctx.cursor(CURSOR_LASTUID).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         let highest = tokio::task::spawn_blocking(move || {
-            let batch: Vec<IncomingMessage> = fetched.iter().filter_map(|f| convert(f, &account)).collect();
-            worker.deliver_batch(&batch);
-            fetched.iter().map(|f| f.uid).fold(base, u32::max)
+            let batch: Vec<IncomingMessage> = fetched.iter().map(|f| convert(f, &account, &validity)).collect();
+            worker.try_deliver_batch(&batch)?;
+            anyhow::Ok(fetched.iter().map(|f| f.uid).fold(base, u32::max))
         })
-        .await?;
+        .await??;
         if highest > 0 {
             ctx.set_cursor(CURSOR_LASTUID, &highest.to_string());
         }
@@ -173,9 +175,15 @@ impl ImapConnector {
 
     async fn flush_seen(&self, client: &mut ImapClient) -> anyhow::Result<()> {
         let ids = std::mem::take(&mut *self.seen_queue.lock());
+        let validity = client.uid_validity.clone();
         for (i, id) in ids.iter().enumerate() {
             let result = async {
-                for uid in client.search_message_id(id).await? {
+                let uids = match synthetic_uid(id, &validity) {
+                    Some(uid) => vec![uid],
+                    None if id.starts_with("imap:") => vec![],
+                    None => client.search_message_id(id).await?,
+                };
+                for uid in uids {
                     client.add_seen_flag(uid).await?;
                 }
                 anyhow::Ok(())
@@ -233,9 +241,9 @@ impl ImapConnector {
     }
 }
 
-pub fn convert(item: &FetchedMessage, account: &Account) -> Option<IncomingMessage> {
+pub fn convert(item: &FetchedMessage, account: &Account, uid_validity: &str) -> IncomingMessage {
     let email = mime::parse(&item.source);
-    let message_id = email.message_id()?;
+    let message_id = email.message_id().unwrap_or_else(|| synthetic_id(uid_validity, item.uid));
     let sender = email.from();
     let sender_handle = sender.as_ref().map(|s| s.address.to_lowercase()).unwrap_or_else(|| "unknown".into());
     let participants: BTreeSet<String> =
@@ -244,7 +252,7 @@ pub fn convert(item: &FetchedMessage, account: &Account) -> Option<IncomingMessa
     let normalized = mime::normalize_subject(&subject);
     let thread_key = mime::thread_key(&email);
     let outbound = sender_handle == account.self_handle.to_lowercase();
-    Some(IncomingMessage {
+    IncomingMessage {
         external_id: message_id,
         thread_key,
         thread_title: if normalized.is_empty() { "(no subject)".into() } else { normalized },
@@ -258,7 +266,15 @@ pub fn convert(item: &FetchedMessage, account: &Account) -> Option<IncomingMessa
         read: item.flags.iter().any(|f| f == "\\Seen"),
         attachments: email.attachments,
         html: email.html,
-    })
+    }
+}
+
+fn synthetic_id(uid_validity: &str, uid: u32) -> String {
+    format!("imap:{uid_validity}:{uid}")
+}
+
+fn synthetic_uid(id: &str, uid_validity: &str) -> Option<u32> {
+    id.strip_prefix("imap:")?.strip_prefix(uid_validity)?.strip_prefix(':')?.parse().ok()
 }
 
 fn reply_subject(subject: Option<&str>, title: &str) -> String {
@@ -334,8 +350,12 @@ impl Connector for ImapConnector {
                 let messages = &thread.1;
                 let last = messages.last();
                 let subject = reply_subject(last.and_then(|m| m.subject.as_deref()), &conversation.title);
-                let references: Vec<String> =
-                    messages.iter().skip(messages.len().saturating_sub(3)).map(|m| m.external_id.clone()).collect();
+                let references: Vec<String> = messages
+                    .iter()
+                    .skip(messages.len().saturating_sub(3))
+                    .map(|m| m.external_id.clone())
+                    .filter(|id| !id.starts_with("imap:"))
+                    .collect();
                 let raw = build_message(
                     &OutgoingMessage {
                         from_name: &self.display_name,
@@ -344,7 +364,7 @@ impl Connector for ImapConnector {
                         cc: &[],
                         subject: &subject,
                         body,
-                        in_reply_to: last.map(|m| m.external_id.as_str()),
+                        in_reply_to: last.map(|m| m.external_id.as_str()).filter(|id| !id.starts_with("imap:")),
                         references: &references,
                     },
                     now,
@@ -411,5 +431,29 @@ mod tests {
         assert_eq!(reply_subject(Some("RE: x"), "t"), "RE: x");
         assert_eq!(reply_subject(Some("Lunch"), "t"), "Re: Lunch");
         assert_eq!(reply_subject(None, "Title"), "Re: Title");
+    }
+
+    #[test]
+    fn messages_without_message_id_get_a_uid_based_id() {
+        let account = Account {
+            id: "a".into(),
+            kind: birdsong_core::AccountKind::Email,
+            label: "A".into(),
+            self_handle: "me@example.test".into(),
+            color_hex: String::new(),
+        };
+        let item = FetchedMessage {
+            uid: 42,
+            flags: vec![],
+            source: b"From: A <a@example.test>\r\nSubject: hi\r\n\r\nbody\r\n".to_vec(),
+        };
+        let m = convert(&item, &account, "7");
+        assert_eq!(m.external_id, "imap:7:42");
+        assert_eq!(m.body, "body");
+        assert_eq!(synthetic_uid(&m.external_id, "7"), Some(42));
+        assert_eq!(synthetic_uid(&m.external_id, "8"), None);
+        assert_eq!(synthetic_uid("<a@x.test>", "7"), None);
+        let with_id = FetchedMessage { source: b"Message-ID: <m@x.test>\r\n\r\nx".to_vec(), ..item };
+        assert_eq!(convert(&with_id, &account, "7").external_id, "<m@x.test>");
     }
 }

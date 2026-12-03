@@ -402,7 +402,7 @@ fn mark_read_writes_read_requests() {
     );
     assert_eq!(
         ok(&env, "mark_read", json!({"all": true})),
-        "Marked 3 conversations as read in Birdsong: Sam Rivera (1), Quarterly invoice (1), Book Club (1)."
+        "Marked 1 conversation as read in Birdsong: Book Club (1)."
     );
     let dir = support(env.home.path()).join("requests");
     let mut ids: Vec<Vec<String>> = std::fs::read_dir(&dir)
@@ -414,8 +414,7 @@ fn mark_read_writes_read_requests() {
     ids.sort_by_key(Vec::len);
     assert_eq!(ids.len(), 2);
     assert_eq!(ids[0].len(), 1);
-    assert_eq!(ids[1].len(), 3);
-    assert!(ids[1].contains(&ids[0][0]));
+    assert_eq!(ids[1], ids[0]);
 }
 
 #[test]
