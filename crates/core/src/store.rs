@@ -526,6 +526,36 @@ impl Store {
         self.read(|c| Ok(c.prepare_cached("SELECT * FROM messages WHERE id = ?1")?.query_row([id], message_row).optional()?))
     }
 
+    /// External ids and read flags of the newest inbound messages of an account, for
+    /// reconciling against the server's flags.
+    pub fn inbound_read_states(&self, account_id: &str, limit: i64) -> Result<Vec<(String, bool)>> {
+        self.read(|c| {
+            let mut s = c.prepare_cached(
+                "SELECT external_id, read FROM messages WHERE account_id = ?1 AND outbound = 0
+                 ORDER BY sent_at DESC LIMIT ?2",
+            )?;
+            let rows = s.query_map(params![account_id, limit], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Sets one message's read flag. Returns its conversation id only when the flag changed.
+    pub fn set_message_read(&self, account_id: &str, external_id: &str, read: bool) -> Result<Option<String>> {
+        self.write(|c| {
+            let conv: Option<String> = c
+                .prepare_cached(
+                    "SELECT conversation_id FROM messages WHERE account_id = ?1 AND external_id = ?2 AND read != ?3",
+                )?
+                .query_row(params![account_id, external_id, read], |r| r.get(0))
+                .optional()?;
+            if conv.is_some() {
+                c.prepare_cached("UPDATE messages SET read = ?3 WHERE account_id = ?1 AND external_id = ?2")?
+                    .execute(params![account_id, external_id, read])?;
+            }
+            Ok(conv)
+        })
+    }
+
     pub fn remove_message(&self, account_id: &str, external_id: &str) -> Result<Option<String>> {
         self.write(|c| {
             let conv: Option<String> = c
@@ -535,6 +565,11 @@ impl Store {
             if conv.is_some() {
                 c.prepare_cached("DELETE FROM messages WHERE account_id = ?1 AND external_id = ?2")?
                     .execute([account_id, external_id])?;
+                // Don't leave an empty thread behind in the feed.
+                c.prepare_cached(
+                    "DELETE FROM conversations WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1)",
+                )?
+                .execute([conv.as_deref().unwrap_or_default()])?;
             }
             Ok(conv)
         })

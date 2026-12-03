@@ -69,6 +69,14 @@ async fn stage(dir: &Path, path: &Path) -> anyhow::Result<PathBuf> {
     Ok(target)
 }
 
+/// Builds the osascript argv. The `--` stops osascript parsing user text (a body
+/// like "-hello") as one of its own options.
+pub(crate) fn osascript_argv(script: &str, args: &[&str]) -> Vec<String> {
+    let mut argv = vec!["-e".to_string(), script.to_string(), "--".to_string()];
+    argv.extend(args.iter().map(|a| (*a).to_string()));
+    argv
+}
+
 async fn run_send(script: &str, arg: &str, chat_guid: &str) -> anyhow::Result<()> {
     run_script(script, &[arg, chat_guid]).await
 }
@@ -78,9 +86,7 @@ async fn run_script(script: &str, args: &[&str]) -> anyhow::Result<()> {
         bail!("Messages is not running; open it, then approve again");
     }
     let out = tokio::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .args(args)
+        .args(osascript_argv(script, args))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -91,4 +97,20 @@ async fn run_script(script: &str, args: &[&str]) -> anyhow::Result<()> {
         bail!("Messages refused the send: {}", detail.trim());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing)]
+mod argv_tests {
+    use super::*;
+
+    #[test]
+    fn double_dash_precedes_user_arguments() {
+        let argv = osascript_argv(SEND_SCRIPT, &["-hello", "iMessage;-;+15550100"]);
+        let dd = argv.iter().position(|a| a == "--").expect("has --");
+        let body = argv.iter().position(|a| a == "-hello").expect("has body");
+        assert_eq!(argv[0], "-e");
+        assert!(dd < body);
+        assert_eq!(dd, 2);
+    }
 }

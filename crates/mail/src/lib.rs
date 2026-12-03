@@ -6,6 +6,7 @@ pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod oauth;
+pub mod refresh_lock;
 pub mod setup;
 pub mod smtp;
 

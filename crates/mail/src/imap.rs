@@ -160,6 +160,52 @@ impl ImapClient {
         Ok(parse_fetch(r.untagged))
     }
 
+    /// UID, flags and Message-ID header only, for flag/deletion reconciliation.
+    pub async fn fetch_headers(&mut self, range: &str) -> ImapResult<Vec<FetchedMessage>> {
+        let r = self.execute(&format!("UID FETCH {range} (UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")).await?;
+        if !r.is_ok() {
+            return err(format!("fetch failed: {}", r.text));
+        }
+        Ok(parse_fetch(r.untagged))
+    }
+
+    /// The mailbox the server marks `\Sent` (RFC 6154), if it advertises one.
+    pub async fn special_use_sent(&mut self) -> ImapResult<Option<String>> {
+        let r = self.execute("LIST \"\" \"*\"").await?;
+        if !r.is_ok() {
+            return Ok(None);
+        }
+        Ok(r.untagged.iter().find_map(|l| sent_from_list_line(&l.text)))
+    }
+
+    /// APPENDs a complete RFC 822 message (CRLF line endings) to `mailbox`.
+    pub async fn append(&mut self, mailbox: &str, flags: &str, message: &[u8]) -> ImapResult<()> {
+        let tag = self.next_tag();
+        let prefix = format!("{tag} ");
+        self.conn.write(format!("{tag} APPEND {} ({flags}) {{{}}}\r\n", quote(mailbox)?, message.len()).as_bytes()).await?;
+        loop {
+            let line = self.conn.read_line().await?;
+            if line.starts_with('+') {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix(&prefix) {
+                return err(format!("server refused APPEND: {}", truncate(rest)));
+            }
+        }
+        let mut data = message.to_vec();
+        data.extend_from_slice(b"\r\n");
+        self.conn.write(&data).await?;
+        loop {
+            let line = self.conn.read_line().await?;
+            if let Some(rest) = line.strip_prefix(&prefix) {
+                if rest.starts_with("OK") {
+                    return Ok(());
+                }
+                return err(format!("server refused APPEND: {}", truncate(rest)));
+            }
+        }
+    }
+
     pub async fn last_uid(&mut self) -> ImapResult<u32> {
         if let Some(next) = self.uid_next {
             return Ok(next.saturating_sub(1));
@@ -324,6 +370,43 @@ impl ImapClient {
     }
 }
 
+/// `* LIST (\\HasNoChildren \\Sent) "/" "Sent Items"` becomes `Some("Sent Items")`.
+pub fn sent_from_list_line(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("* LIST ")?;
+    let (attrs, rest) = rest.strip_prefix('(')?.split_once(')')?;
+    if !attrs.split(' ').any(|a| a.eq_ignore_ascii_case("\\Sent")) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    // Skip the hierarchy delimiter: a quoted char or NIL.
+    let rest = if let Some(r) = rest.strip_prefix("NIL") {
+        r
+    } else {
+        let inner = rest.strip_prefix('"')?;
+        let mut chars = inner.char_indices();
+        let mut end = None;
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '"' => {
+                    end = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        inner.get(end? + 1..)?
+    };
+    let name = rest.trim();
+    let name = match name.strip_prefix('"') {
+        Some(q) => q.strip_suffix('"')?.replace("\\\"", "\"").replace("\\\\", "\\"),
+        None => name.to_string(),
+    };
+    if name.is_empty() { None } else { Some(name) }
+}
+
 fn is_activity(line: &ImapLine) -> bool {
     line.text.contains("EXISTS") || line.text.contains("RECENT")
 }
@@ -415,6 +498,15 @@ mod tests {
         assert_eq!(trailing_literal_size("* OK {}").unwrap(), None);
         assert!(trailing_literal_size("* OK {99999999999999999999999999}").is_err());
         assert_eq!(trailing_literal_size("plain").unwrap(), None);
+    }
+
+    #[test]
+    fn sent_mailbox_from_special_use() {
+        assert_eq!(sent_from_list_line("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Items\"").as_deref(), Some("Sent Items"));
+        assert_eq!(sent_from_list_line("* LIST (\\Sent) \".\" Sent").as_deref(), Some("Sent"));
+        assert_eq!(sent_from_list_line("* LIST (\\Sent) NIL \"Gesendet\"").as_deref(), Some("Gesendet"));
+        assert_eq!(sent_from_list_line("* LIST (\\HasNoChildren) \"/\" \"INBOX\""), None);
+        assert_eq!(sent_from_list_line("* LIST (\\Drafts) \"/\" \"Sent\""), None);
     }
 
     #[test]

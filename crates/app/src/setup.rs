@@ -971,10 +971,11 @@ impl Setup {
     fn render_google(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         if self.editing_google {
             let ready = !self.value(&self.f.client_id, cx).trim().is_empty() && !self.value(&self.f.client_secret, cx).trim().is_empty();
-            const STEPS: [&str; 5] = [
+            const STEPS: [&str; 6] = [
                 "Create or pick any project.",
                 "APIs & Services → Library → enable the Gmail API.",
                 "OAuth consent screen → External → add yourself as a test user.",
+                "On the same screen, press Publish app so the status reads In production. In Testing, Google expires your sign-in every 7 days.",
                 "Credentials → Create credentials → OAuth client ID → Desktop app.",
                 "Copy the client ID and secret below.",
             ];
@@ -1048,7 +1049,7 @@ impl Setup {
                 "Open App registrations in Microsoft Entra and choose New registration.",
                 "Name it Birdsong and pick Accounts in any organizational directory and personal Microsoft accounts.",
                 "Under Redirect URI choose Public client/native and enter http://localhost.",
-                "In API permissions, add Microsoft Graph delegated IMAP.AccessAsUser.All, SMTP.Send and offline_access.",
+                "In API permissions choose Add a permission → APIs my organization uses → Office 365 Exchange Online → Delegated permissions, and tick IMAP.AccessAsUser.All and SMTP.Send. Then add Microsoft Graph → Delegated → offline_access.",
                 "Copy the Application (client) ID from the overview page.",
             ];
             let ready = !self.value(&self.f.ms_client, cx).trim().is_empty();

@@ -94,6 +94,13 @@ impl Context {
         }
     }
 
+    /// Applies a read flag that changed on the server.
+    pub fn set_read(&self, external_id: &str, read: bool) {
+        if let Ok(Some(c)) = self.store.set_message_read(&self.account_id, external_id, read) {
+            self.changed(Some(c));
+        }
+    }
+
     pub fn rename(&self, thread_key: &str, title: &str) {
         if self.store.rename_conversation(&self.account_id, thread_key, title).is_ok() {
             self.changed(None);
