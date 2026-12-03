@@ -1,92 +1,32 @@
-# Omnibox — build status (2026-11-03)
+# Birdsong status (2026-12-03)
 
-Branch `beeper-connector` (pushed). Everything below is verified headless on
-chang-m5 unless noted.
+Birdsong is a Rust workspace (`crates/*`) with a GPUI macOS app and a command-line tool. The original Swift app (Omnibox) has been deleted. This page says what works now and what is unfinished. [README.md](../README.md) covers building and running.
 
-## Working and proven
+## Working
 
-**Messaging via Beeper (Discord, Instagram, Facebook, LinkedIn, WhatsApp,
-Beeper/Matrix).** The local Beeper Desktop API is the backend, not Matrix
-directly (Matrix was flaky).
-- `BeeperClient` — REST wrapper; token from `$BEEPER_TOKEN` or the login
-  keychain (`beeper-desktop-api` / `beeper`).
-- `BeeperConnector` — maps chats/messages into the unified store.
-- `OmniboxCLI` — the agent's read interface and a headless approval surface.
+- **Sources.** IMAP/SMTP mail with password or OAuth (Google, Microsoft 365, Fastmail), Apple Mail, iMessage/SMS, Beeper through Beeper Desktop's local API, Matrix with end-to-end encryption, and Calendar (Calendar app, Google, Outlook, read-only). Demo accounts are built in.
+- **Outbox approval gate.** Drafts from the assistant, the MCP server or auto-draft land as `pending` in the outbox. Only a person approves them, in the app (⌘⇧E) or with `omnibox approve`. The MCP server has no approve tool. Approval cards show To, Cc, subject and account from the stored envelope. "Send all" asks for confirmation and sends one draft at a time, stopping at the first failure. Sends interrupted by a quit are marked failed on the next launch.
+- **MCP server.** `omnibox mcp` serves search, list/read for chats, mail and events, the three draft tools, `list_outbox`, and `mark_read`. The app's own assistant runs with `mark_read` disallowed.
+- **Assistant.** Ask, summarize and suggest-reply run Claude Code with the MCP server as its only tool source. Auto-draft is off by default, and onboarding says message text goes to Anthropic. Birdsong check-ins are on by default (see Privacy in the README).
+- **Discord.** Sends through Beeper are allowed. The old policy block was removed; a draft to a Discord chat carries a warning that Discord may ban accounts that send automated messages.
+- **Mail.** STARTTLS on port 587 works, so Microsoft 365 accounts can send as well as read. Refresh tokens that rotate (Microsoft, Fastmail) are saved under a lock shared by the app and the CLI.
+- **CLI.** It shares IMAP, MIME and OAuth code with the app through the mail crate. The golden tests in `crates/cli/tests/golden.rs` pin its output.
 
-**Agent send gate (approval required).** `OutboxService` + `outbox`/`audit_log`
-tables. A draft lands `pending` and only sends after approval — enforced in
-code, not a prompt. **Discord is blocked** by policy (its bridge is a user
-account; automated sends risk a ban). Unit tests 6/6 green.
+## Checks (2026-12-03, main plus the cleanup branch)
 
-**Mail — all four accounts.** Gmail x2 (schangchang.li@, shengchang7.li@),
-UWO/Microsoft 365 (sli3244@uwo.ca), Fastmail (hi@chang.work). OAuth refresh
-tokens imported from Thunderbird; `AccountConfig.oauthProvider`
-(`google`/`microsoft`/`fastmail`) selects the token endpoint. Microsoft rotates
-refresh tokens on every use; the resolver persists the new one. Verified for
-all four: refresh → XOAUTH2 → `SELECT INBOX`. UWO is read-only for now:
-Microsoft SMTP needs STARTTLS on 587 and `SMTPClient` only does implicit TLS.
+- `cargo clippy --workspace --all-targets`: no warnings.
+- `cargo test --workspace`: 321 passed, 0 failed, 9 ignored (live-network and manual fixtures).
 
-**`omnibox mcp` — agent interface with the gate built in.** Stdio MCP server
-with tools `list_accounts`, `list_chats`, `read_chat`, `list_mail`, `read_mail`,
-`draft_message`, `list_outbox`. There is no approve tool. Drafts look up the
-chat's real network from Beeper, and approval re-checks it before sending, so a
-Discord chat is refused even if the caller lies about the network.
+## Unfinished or known limits
 
-Live e2e done: a real message drafted → approved → sent to the "Note to self"
-chat → confirmed on read-back. Discord refused. No message sent to any real
-contact.
+- **Names on disk still say Omnibox.** The data folder (`~/Library/Application Support/Omnibox`), `omnibox.sqlite`, the bundle id `com.omnibox.app`, the `omnibox` command, `OmniboxCLI`, the MCP server name `omnibox` and the Keychain service names are unchanged, because renaming them moves user data and resets macOS permissions. A separate change does that with a migration.
+- **The CLI keeps its own small HTTP client** (`crates/cli/src/http.rs`, `net.rs`) for the Beeper and calendar GET requests. The mail crate has no generic HTTP client to replace it with.
+- **Beeper needs Beeper Desktop running on the same Mac.** Its API listens on localhost only.
+- **Calendar is read-only.** Birdsong cannot create or change events.
+- **macOS only.** There is no Linux or Windows build.
+- **Screenshots need a second Mac.** `scripts/snapshot-m2.sh` builds here and renders on chang-m2. It has not been run since it was rewritten for the Rust app.
+- **Secrets are files, not Keychain items.** They are in `secrets/` with mode 0600. The CLI can still read an older Keychain entry and copies it into the files.
 
-**Email sends through the gate.** `mail-draft`/`mail-reply` (and MCP
-`draft_email`/`draft_email_reply`) queue a pending email with recipients,
-subject and reply threading; approval sends via SMTP. STARTTLS on 587 added for
-Microsoft 365, so UWO sends too. Live-tested: self-addressed emails from UWO
-and Fastmail plus a threaded reply all delivered.
+## Not planned here
 
-**iMessage/SMS.** Read-only reader over `~/Library/Messages/chat.db` (decodes
-the binary `attributedBody` that newer macOS uses, names from Contacts).
-Chats merge into `chats`/`list_chats`; ids like `any;-;+1…` route to iMessage.
-Drafts go through the same gate; approval sends with AppleScript to Messages.
-`IMessageConnector` feeds the app.
-
-## How to use it today (headless, on m5)
-
-```bash
-cd ~/Personal/birdsong && swift build --product OmniboxCLI
-export BEEPER_TOKEN=$(security find-generic-password -s beeper-desktop-api -a beeper -w)
-BIN=.build/debug/OmniboxCLI
-$BIN accounts
-$BIN chats --limit 40
-$BIN read "<chatID>" --limit 20
-$BIN mail [--account fastmail] [--limit 15]
-$BIN mail-read <account> <uid>
-$BIN draft "<chatID>" "your message"   # queues pending; network looked up live
-$BIN outbox --pending
-$BIN approve "<id>"      # sends; Discord is refused
-$BIN reject  "<id>"
-```
-
-Re-run the checks:
-`./scripts/beeper-e2e/run.sh` (live send to Note-to-self) and
-`./scripts/mail-check/run.sh` (Gmail OAuth).
-
-## Not done / known limits
-
-- **The SwiftUI app's Beeper features can't run under the machine rules yet.**
-  The Beeper API is localhost-only on m5, and a GUI window on m5 is off-limits
-  for the agent; chang-m2 can't reach m5's local API. The app builds and the
-  approval UI (`OutboxView`, Cmd-Shift-E) compiles, but you run the GUI
-  yourself on m5, or we expose Beeper to m2. The **CLI is the working Beeper
-  surface today.**
-- iMessage send verified live (self-chat, 2026-11-03). Messages must be running;
-  the app process needs Full Disk Access to read `chat.db`.
-- **Register the MCP server** (installed at `~/.local/bin/omnibox`):
-  `claude mcp add omnibox -s user -- ~/.local/bin/omnibox mcp`. Remove the raw
-  `beeper` MCP entry if you want the agent to have no ungated send path.
-- Matrix crypto build was broken on this machine; fixed both bugs
-  (`arm64`→`aarch64`, binding-generator bin name) so the full package links.
-
-## Config
-
-`~/Library/Application Support/Omnibox/config.json` now has Beeper + the two
-Gmail accounts; secrets are 0600 files under `Omnibox/secrets/`. A timestamped
-backup of the previous config sits beside it.
+`docs/agent-spec.md` is the original Swift-era design note. Its architecture sketch (`OmniboxKit`, `omnibox-mcp`, `omniboxd`) no longer matches the code; the outbox and safety sections still describe the intent.
