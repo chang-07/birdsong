@@ -1235,3 +1235,296 @@ fn beeper_feed_events_are_parsed() {
     assert_eq!(beeper::feed_event(r#"{"type":"subscriptions.updated","chatIDs":["*"]}"#), None);
     assert_eq!(beeper::feed_event("nope"), None);
 }
+
+async fn run_until(c: &Arc<MatrixConnector>, ctx: &Context, mut done: impl FnMut() -> bool) {
+    let runner = c.clone();
+    let rctx = ctx.clone();
+    let task = tokio::spawn(async move { runner.run(rctx).await });
+    for _ in 0..200 {
+        if done() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    task.abort();
+}
+
+fn prepared(id: &str, base: &str) -> (Arc<MatrixConnector>, Context, Arc<Store>) {
+    let (ctx, store, _rx) = context(id);
+    secrets::set(&secrets::key(id, Purpose::MatrixToken), "tok").unwrap();
+    let c = Arc::new(connector(id, base));
+    let _ = std::fs::remove_dir_all(c.crypto_directory());
+    std::fs::create_dir_all(c.crypto_directory()).unwrap();
+    std::fs::write(c.crypto_directory().join(keys::DEVICE_ID_FILE), "DEV").unwrap();
+    ctx.set_cursor(keys::OLM_RESET, "1");
+    (c, ctx, store)
+}
+
+fn text_event(id: &str, ts: u64) -> Value {
+    json!({"type": "m.room.message", "event_id": id, "sender": "@ann:example.org", "origin_server_ts": ts, "content": {"msgtype": "m.text", "body": id}})
+}
+
+#[tokio::test]
+async fn limited_timelines_are_back_paginated_until_the_gap_closes() {
+    home();
+    let room = "!gap:example.org";
+    let m = mock(crypto_mock(move |r: &Req| {
+        if r.path.contains("/sync") && r.path.contains("since=s0") {
+            return Some(ok(json!({"next_batch": "s1", "rooms": {"join": {room: {"timeline": {"limited": true, "prev_batch": "p1", "events": [text_event("$new", 50)]}}}}})));
+        }
+        if r.path.contains("/sync") && r.path.contains("since=s1") {
+            return Some(ok(json!({"next_batch": "s1"})));
+        }
+        if r.path.contains("/messages") && r.path.contains("from=p1") {
+            return Some(ok(json!({"chunk": [text_event("$g3", 40), text_event("$g2", 30)], "end": "p2"})));
+        }
+        if r.path.contains("/messages") && r.path.contains("from=p2") {
+            return Some(ok(json!({"chunk": [text_event("$g1", 20), text_event("$old", 10)], "end": "p3"})));
+        }
+        None
+    }))
+    .await;
+    let (c, ctx, store) = prepared("acct-gap", &m.base);
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [text_event("$old", 10)]}}}}})).await;
+    ctx.set_cursor(keys::SINCE, "s0");
+    run_until(&c, &ctx, || ctx.cursor("since").as_deref() == Some("s1")).await;
+    let mut ids: Vec<String> = messages(&store, "acct-gap", room).into_iter().map(|m| m.external_id).collect();
+    ids.sort();
+    assert_eq!(ids, ["$g1", "$g2", "$g3", "$new", "$old"]);
+    assert_eq!(ctx.cursor("since").as_deref(), Some("s1"));
+    let log = m.log.lock().clone();
+    let incremental = log.iter().find(|r| r.path.contains("since=s0")).unwrap();
+    assert!(incremental.path.contains("filter="), "incremental syncs carry the lazy-load filter");
+    let pages = log.iter().filter(|r| r.path.contains("/messages")).count();
+    assert!(pages >= 2, "paged back until the stored event was reached");
+    secrets::delete(&secrets::key("acct-gap", Purpose::MatrixToken));
+}
+
+#[tokio::test]
+async fn failed_gap_fill_keeps_the_since_token() {
+    home();
+    let room = "!gapfail:example.org";
+    let m = mock(crypto_mock(move |r: &Req| {
+        if r.path.contains("/sync") && r.path.contains("since=s0") {
+            return Some(ok(json!({"next_batch": "s1", "rooms": {"join": {room: {"timeline": {"limited": true, "prev_batch": "p1", "events": [text_event("$new", 50)]}}}}})));
+        }
+        if r.path.contains("/messages") {
+            return Some(status(500, json!({"errcode": "M_UNKNOWN"})));
+        }
+        None
+    }))
+    .await;
+    let (c, ctx, _store) = prepared("acct-gapfail", &m.base);
+    ctx.set_cursor(keys::SINCE, "s0");
+    run_until(&c, &ctx, || m.log.lock().iter().any(|r| r.path.contains("/messages"))).await;
+    assert_eq!(ctx.cursor("since").as_deref(), Some("s0"), "an unfilled gap must not be skipped");
+    secrets::delete(&secrets::key("acct-gapfail", Purpose::MatrixToken));
+}
+
+fn session_db(path: &std::path::Path, with_table: bool) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    if with_table {
+        db.execute_batch("CREATE TABLE session (id INTEGER); INSERT INTO session VALUES (1), (2);").unwrap();
+    } else {
+        db.execute_batch("CREATE TABLE other (id INTEGER);").unwrap();
+    }
+}
+
+fn session_count(path: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(path).unwrap().query_row("SELECT COUNT(*) FROM session", [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn olm_reset_runs_once_per_crypto_store_even_after_readding_the_account() {
+    home();
+    let (c, ctx, _store) = prepared("acct-olm", "http://127.0.0.1:9");
+    let db = c.crypto_directory().join(crypto::STORE_FILE);
+    let marker = c.crypto_directory().join(keys::OLM_RESET_MARKER);
+    std::fs::remove_file(c.crypto_directory().join(keys::DEVICE_ID_FILE)).unwrap();
+    let (fresh_ctx, _s, _rx) = context("acct-olm");
+
+    session_db(&db, true);
+    c.reset_olm_sessions_once(&fresh_ctx).await;
+    assert_eq!(session_count(&db), 0, "the first run clears the stale sessions");
+    assert!(marker.is_file());
+    assert_eq!(fresh_ctx.cursor(keys::OLM_RESET).as_deref(), Some("1"));
+
+    // Account removed and re-added: sync_state is empty, the crypto dir is not.
+    rusqlite::Connection::open(&db).unwrap().execute("INSERT INTO session VALUES (7)", []).unwrap();
+    let (readded_ctx, _s2, _rx2) = context("acct-olm");
+    assert!(readded_ctx.cursor(keys::OLM_RESET).is_none());
+    c.reset_olm_sessions_once(&readded_ctx).await;
+    assert_eq!(session_count(&db), 1, "healthy sessions survive a re-add");
+    let _ = ctx;
+}
+
+#[tokio::test]
+async fn olm_reset_tolerates_schema_changes_and_respects_the_legacy_cursor() {
+    home();
+    let (c, ctx, _store) = prepared("acct-olm2", "http://127.0.0.1:9");
+    let db = c.crypto_directory().join(crypto::STORE_FILE);
+    let marker = c.crypto_directory().join(keys::OLM_RESET_MARKER);
+    let (blank, _s, _rx) = context("acct-olm2");
+    session_db(&db, false);
+    c.reset_olm_sessions_once(&blank).await;
+    assert!(marker.is_file(), "a schema mismatch is logged and not retried");
+
+    // Stores that already ran the old cursor-gated reset only get the marker.
+    std::fs::remove_file(&marker).unwrap();
+    session_db(&db, true);
+    c.reset_olm_sessions_once(&ctx).await;
+    assert!(marker.is_file());
+    assert_eq!(session_count(&db), 2);
+}
+
+#[tokio::test]
+async fn new_crypto_stores_are_encrypted_and_legacy_stores_keep_opening() {
+    home();
+    let http = Arc::new(transport::Http::new(Url::parse("http://127.0.0.1:9").unwrap(), None));
+
+    let fresh = home().join("crypto-tests").join("enc-fresh");
+    let _ = std::fs::remove_dir_all(&fresh);
+    let c = crypto::Crypto::open(ME, "ENCDEV", &fresh, http.clone()).await.unwrap();
+    drop(c);
+    assert!(fresh.join(crypto::ENCRYPTED_MARKER).is_file());
+    assert!(crypto::keychain::get(&fresh.to_string_lossy()).is_some());
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(crypto::store_device_id(&fresh).await.as_deref(), Some("ENCDEV"), "reopens with the saved passphrase");
+    let c = crypto::Crypto::open(ME, "ENCDEV", &fresh, http.clone()).await.unwrap();
+    assert_eq!(c.device_id(), "ENCDEV");
+    drop(c);
+
+    // Losing the passphrase must fail loudly, never fall back to opening plaintext.
+    crypto::keychain::FAKE.lock().remove(&fresh.to_string_lossy().into_owned());
+    assert!(crypto::Crypto::open(ME, "ENCDEV", &fresh, http.clone()).await.is_err());
+
+    let legacy = home().join("crypto-tests").join("enc-legacy");
+    let _ = std::fs::remove_dir_all(&legacy);
+    std::fs::create_dir_all(&legacy).unwrap();
+    {
+        use matrix_sdk_crypto::OlmMachineBuilder;
+        let store = matrix_sdk_sqlite::SqliteCryptoStore::open(&legacy, None).await.unwrap();
+        let user = ruma_user(ME);
+        OlmMachineBuilder::new(&user, "OLDDEV".into()).with_crypto_store(store).build().await.unwrap();
+    }
+    let c = crypto::Crypto::open(ME, "OLDDEV", &legacy, http).await.unwrap();
+    assert_eq!(c.device_id(), "OLDDEV");
+    assert!(!legacy.join(crypto::ENCRYPTED_MARKER).exists(), "existing plaintext stores are not converted");
+    assert!(crypto::keychain::get(&legacy.to_string_lossy()).is_none());
+}
+
+fn ruma_user(id: &str) -> ruma::OwnedUserId {
+    ruma::UserId::parse(id).unwrap()
+}
+
+#[test]
+fn crypto_log_is_capped_rotated_and_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("support");
+    let path = logs.join("crypto.log");
+    for i in 0..40 {
+        crate::cryptolog::write_capped(&path, 200, &format!("line number {i} with some padding"));
+    }
+    let rotated = logs.join("crypto.log.1");
+    assert!(rotated.is_file());
+    assert!(std::fs::metadata(&path).unwrap().len() < 400, "live log stays near the cap");
+    for f in [&path, &rotated] {
+        assert_eq!(std::fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(std::fs::metadata(&logs).unwrap().permissions().mode() & 0o777, 0o700);
+    assert!(!logs.join("crypto.log.2").exists());
+}
+
+#[tokio::test]
+async fn backup_credentials_file_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(keys::BACKUP_CREDENTIALS_FILE);
+    std::fs::write(&file, br#"{"seed":"s","version":"1"}"#).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(matrix::load_backup_credentials_file(dir.path()).is_some());
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn beeper_backfill_skips_a_failing_chat() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path.starts_with("/v1/chats?") {
+            return ok(json!({"items": [
+                {"id": "!bad:beeper.local", "network": "signal", "title": "Bad", "lastActivity": "2026-01-01T00:00:00Z"},
+                {"id": "!good:beeper.local", "network": "signal", "title": "Good", "lastActivity": "2026-01-01T00:00:00Z"}
+            ]}));
+        }
+        if r.path.starts_with("/v1/chats/!bad:beeper.local/messages") {
+            return status(500, json!({}));
+        }
+        if r.path.starts_with("/v1/chats/!good:beeper.local/messages") {
+            return ok(json!({"items": [{"id": "g1", "senderID": "@g", "senderName": "Gus", "timestamp": "2026-01-01T00:00:00Z", "text": "hello"}]}));
+        }
+        status(404, json!({}))
+    }))
+    .await;
+    let (ctx, store, _rx) = context("beeper-skip");
+    let acct = Account { id: "beeper-skip".into(), kind: AccountKind::Matrix, label: "Beeper".into(), self_handle: "beeper".into(), color_hex: "#000".into() };
+    let c = beeper::BeeperConnector::with_options(acct, beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::ZERO, 5);
+    c.run(ctx).await.unwrap();
+    assert_eq!(messages(&store, "beeper-skip", "!good:beeper.local").len(), 1);
+}
+
+#[tokio::test]
+async fn beeper_poll_pages_forward_from_the_saved_cursor() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path.starts_with("/v1/chats?") {
+            return ok(json!({"items": [{"id": "!q:beeper.local", "network": "signal", "title": "Quinn", "lastActivity": "2026-01-01T00:00:00Z", "unreadCount": 1}]}));
+        }
+        if r.path.starts_with("/v1/chats/!q:beeper.local/messages") {
+            let msg = |id: &str, ts: &str| json!({"id": id, "senderID": "@q", "senderName": "Quinn", "timestamp": ts, "text": id});
+            if r.path.contains("cursor=c1") {
+                return ok(json!({"items": [msg("q2", "2026-01-01T00:02:00Z")], "newestCursor": "c2", "hasMore": true}));
+            }
+            if r.path.contains("cursor=c2") {
+                return ok(json!({"items": [msg("q3", "2026-01-01T00:03:00Z")], "newestCursor": "c3", "hasMore": false}));
+            }
+            return ok(json!({"items": [msg("q1", "2026-01-01T00:01:00Z")], "newestCursor": "c1"}));
+        }
+        status(404, json!({}))
+    }))
+    .await;
+    let (ctx, store, _rx) = context("beeper-cursor");
+    let acct = Account { id: "beeper-cursor".into(), kind: AccountKind::Matrix, label: "Beeper".into(), self_handle: "beeper".into(), color_hex: "#000".into() };
+    let c = Arc::new(beeper::BeeperConnector::with_options(acct, beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::from_millis(20), 5));
+    let runner = c.clone();
+    let rctx = ctx.clone();
+    let task = tokio::spawn(async move { runner.run(rctx).await });
+    for _ in 0..200 {
+        if ctx.cursor("beeper.cursor.!q:beeper.local").as_deref() == Some("c3") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    task.abort();
+    let mut ids: Vec<String> = messages(&store, "beeper-cursor", "!q:beeper.local").into_iter().map(|m| m.external_id).collect();
+    ids.sort();
+    assert_eq!(ids, ["q1", "q2", "q3"], "every page since the cursor is stored");
+    assert!(m.log.lock().iter().any(|r| r.path.contains("direction=after")));
+}
+
+#[tokio::test]
+async fn undecryptable_attachments_are_not_cached_as_files() {
+    home();
+    let m = mock(Arc::new(|r: &Req| if r.path == "/enc/blob" { (200, vec![], b"ciphertext-bytes".to_vec()) } else { (404, vec![], vec![]) })).await;
+    let att = birdsong_core::Attachment {
+        filename: "x.bin".into(),
+        mime_type: "application/octet-stream".into(),
+        size: 0,
+        url: Some(format!("{}/enc/blob", m.base)),
+        key: Some(ssss::encode_base64(&[1u8; 7])),
+        iv: Some(ssss::encode_base64(&[0u8; 16])),
+    };
+    assert!(media::fetch(&att).await.is_err());
+    assert!(media::cached_path(&att).is_none(), "ciphertext must not be stored as the attachment");
+}

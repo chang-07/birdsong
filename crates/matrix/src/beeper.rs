@@ -561,6 +561,13 @@ fn register_avatars(chat: &BeeperChat) {
     }
 }
 
+/// Most pages one chat may read per poll when catching up from its cursor.
+const MAX_POLL_PAGES: usize = 5;
+
+fn cursor_key(chat_id: &str) -> String {
+    format!("beeper.cursor.{chat_id}")
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -620,12 +627,71 @@ impl BeeperInner {
     async fn backfill(&self, ctx: &Context) -> anyhow::Result<()> {
         let chats = self.client.chats(self.backfill_chats, &[], None).await?;
         for chat in &chats.items {
-            let page = self.client.messages(&chat.id, None, None).await?;
-            self.register_people(chat, &page.items).await;
-            deliver_page(ctx, chat, &page.items, &self.account, true)?;
-            self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
+            // One bad chat must not stop the rest; it stays out of
+            // `last_activity`, so the next poll tries it again.
+            if let Err(e) = self.backfill_chat(ctx, chat).await {
+                tracing::warn!(chat = %chat.id, "Beeper backfill skipped a chat: {e:#}");
+            }
         }
         avatars::persist();
+        Ok(())
+    }
+
+    async fn backfill_chat(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
+        // Catch up on anything newer than the cursor saved by the last run before
+        // the latest page below replaces it.
+        if ctx.cursor(&cursor_key(&chat.id)).is_some() {
+            self.catch_up(ctx, chat).await?;
+        }
+        let page = self.client.messages(&chat.id, None, None).await?;
+        self.register_people(chat, &page.items).await;
+        deliver_page(ctx, chat, &page.items, &self.account, true)?;
+        if let Some(c) = &page.newest_cursor {
+            ctx.set_cursor(&cursor_key(&chat.id), c);
+        }
+        self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
+        Ok(())
+    }
+
+    /// Pages forward from the saved cursor (at most `MAX_POLL_PAGES` pages) and
+    /// saves the new cursor once each page is stored. Without a saved cursor it
+    /// reads the latest page. A rejected cursor falls back to the latest page.
+    async fn catch_up(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
+        let key = cursor_key(&chat.id);
+        let Some(mut cursor) = ctx.cursor(&key) else {
+            let page = self.client.messages(&chat.id, None, None).await?;
+            self.register_people(chat, &page.items).await;
+            deliver_page(ctx, chat, &page.items, &self.account, false)?;
+            if let Some(c) = &page.newest_cursor {
+                ctx.set_cursor(&key, c);
+            }
+            return Ok(());
+        };
+        for _ in 0..MAX_POLL_PAGES {
+            let page = match self.client.messages(&chat.id, Some(&cursor), Some("after")).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::debug!(chat = %chat.id, "Beeper cursor rejected, reading the latest page: {e:#}");
+                    let page = self.client.messages(&chat.id, None, None).await?;
+                    self.register_people(chat, &page.items).await;
+                    deliver_page(ctx, chat, &page.items, &self.account, false)?;
+                    if let Some(c) = &page.newest_cursor {
+                        ctx.set_cursor(&key, c);
+                    }
+                    return Ok(());
+                }
+            };
+            self.register_people(chat, &page.items).await;
+            deliver_page(ctx, chat, &page.items, &self.account, false)?;
+            let next = page.newest_cursor.filter(|n| *n != cursor);
+            if let Some(n) = &next {
+                ctx.set_cursor(&key, n);
+            }
+            match next {
+                Some(n) if page.has_more == Some(true) => cursor = n,
+                _ => break,
+            }
+        }
         Ok(())
     }
 
@@ -646,9 +712,7 @@ impl BeeperInner {
             if !changed && chat.unread_count.unwrap_or(0) <= 0 {
                 continue;
             }
-            let Ok(page) = self.client.messages(&chat.id, None, None).await else { continue };
-            self.register_people(chat, &page.items).await;
-            if deliver_page(ctx, chat, &page.items, &self.account, false).is_ok() {
+            if self.catch_up(ctx, chat).await.is_ok() {
                 self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
             }
         }

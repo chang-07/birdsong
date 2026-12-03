@@ -39,6 +39,72 @@ use crate::cryptolog;
 use crate::transport::{Http, escape};
 
 pub const STORE_FILE: &str = "matrix-sdk-crypto.sqlite3";
+/// Written (inside the crypto directory) when a store was created encrypted.
+/// Its absence next to an existing store means the store is a legacy plaintext one.
+pub const ENCRYPTED_MARKER: &str = "store-encrypted";
+#[cfg(not(test))]
+const KEYCHAIN_SERVICE: &str = "Birdsong crypto store";
+
+#[cfg(not(test))]
+mod keychain {
+    pub fn get(account: &str) -> Option<String> {
+        let data = security_framework::passwords::get_generic_password(super::KEYCHAIN_SERVICE, account).ok()?;
+        String::from_utf8(data).ok().filter(|s| !s.is_empty())
+    }
+
+    pub fn set(account: &str, value: &str) -> bool {
+        security_framework::passwords::set_generic_password(super::KEYCHAIN_SERVICE, account, value.as_bytes()).is_ok()
+    }
+}
+
+/// Tests never touch the real login Keychain.
+#[cfg(test)]
+pub(crate) mod keychain {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    use parking_lot::Mutex;
+
+    pub static FAKE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+
+    pub fn get(account: &str) -> Option<String> {
+        FAKE.lock().get(account).cloned()
+    }
+
+    pub fn set(account: &str, value: &str) -> bool {
+        FAKE.lock().insert(account.to_string(), value.to_string());
+        true
+    }
+}
+
+fn keychain_account(dir: &Path) -> String {
+    dir.to_string_lossy().into_owned()
+}
+
+/// Decides how to open the crypto store in `dir`. Never downgrades: a store
+/// marked encrypted must open with its Keychain passphrase or fail, and an
+/// existing unmarked store keeps opening unencrypted. Only a brand new store
+/// gets a fresh random passphrase, saved to the Keychain before the marker is
+/// written (and if the Keychain refuses, the store is created unencrypted).
+pub(crate) fn store_passphrase(dir: &Path) -> anyhow::Result<Option<String>> {
+    let marker = dir.join(ENCRYPTED_MARKER);
+    let account = keychain_account(dir);
+    if marker.exists() {
+        return keychain::get(&account)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("the crypto store passphrase is missing from the Keychain; refusing to open the encrypted store"));
+    }
+    if dir.join(STORE_FILE).exists() {
+        return Ok(None);
+    }
+    let pass = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    if !keychain::set(&account, &pass) || keychain::get(&account).as_deref() != Some(pass.as_str()) {
+        cryptolog::write("could not save a crypto store passphrase to the Keychain; creating the store unencrypted");
+        return Ok(None);
+    }
+    crate::matrix::write_private(&marker, b"1")?;
+    Ok(Some(pass))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SyncSlice {
@@ -119,7 +185,12 @@ pub async fn store_device_id(dir: &Path) -> Option<String> {
         return None;
     }
     let dir = dir.to_path_buf();
-    let opened = guarded("open store", async move { Ok(SqliteCryptoStore::open(&dir, None).await?) }).await.ok()?;
+    let opened = guarded("open store", async move {
+        let pass = store_passphrase(&dir)?;
+        Ok(SqliteCryptoStore::open(&dir, pass.as_deref()).await?)
+    })
+    .await
+    .ok()?;
     let account = opened.load_account().await.ok()??;
     Some(account.device_id().to_string())
 }
@@ -137,11 +208,16 @@ impl Crypto {
     pub(crate) async fn open(user_id: &str, device_id: &str, dir: &Path, http: Arc<Http>) -> anyhow::Result<Self> {
         let user = UserId::parse(user_id).map_err(|e| anyhow::anyhow!("invalid Matrix user id {user_id}: {e}"))?;
         tokio::fs::create_dir_all(dir).await?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await;
+        }
         let d = dir.to_path_buf();
         let u = user.clone();
         let device = device_id.to_string();
         let machine: OlmMachine = guarded("open", async move {
-            let store = SqliteCryptoStore::open(&d, None).await?;
+            let pass = store_passphrase(&d)?;
+            let store = SqliteCryptoStore::open(&d, pass.as_deref()).await?;
             Ok(OlmMachineBuilder::new(&u, device.as_str().into()).with_crypto_store(store).build().await?)
         })
         .await?;

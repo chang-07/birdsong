@@ -180,7 +180,15 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
     let bytes = if att.is_encrypted() {
         let key = att.key.clone();
         let iv = att.iv.clone();
-        tokio::task::spawn_blocking(move || decrypt_if_needed(&raw, key.as_deref(), iv.as_deref()).unwrap_or(raw)).await?
+        let plain = tokio::task::spawn_blocking(move || decrypt_if_needed(&raw, key.as_deref(), iv.as_deref())).await?;
+        match plain {
+            Some(p) => p,
+            None => {
+                // Never cache the ciphertext as if it were the file.
+                record_failure(url_str, Instant::now());
+                anyhow::bail!("the attachment could not be decrypted");
+            }
+        }
     } else {
         raw
     };
