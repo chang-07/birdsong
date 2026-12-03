@@ -239,7 +239,7 @@
    "name": "draft_email_reply"
   },
   {
-   "description": "Mark conversations read in Birdsong (and send read receipts where the network supports it). Never sends a message. Pass chats (ids or exact names), or all: true.",
+   "description": "Mark conversations read in Birdsong. This can send read receipts that other people see on networks like Beeper and iMessage. Never sends a message. Pass chats (ids or exact names), or all: true.",
    "inputSchema": {
     "properties": {
      "all": {

@@ -89,8 +89,11 @@ pub fn parse_reply(out: &str) -> Option<String> {
     (!body.is_empty() && body.chars().count() <= 1000).then(|| body.to_string())
 }
 
+/// Auto-draft sends message text to Anthropic through Claude Code, so it stays off until the user turns it on.
+const DEFAULT_ENABLED: bool = false;
+
 pub fn install(model: &Entity<Model>, cx: &mut App) {
-    cx.set_global(AgentState { enabled: load().unwrap_or(true), ..Default::default() });
+    cx.set_global(AgentState { enabled: load().unwrap_or(DEFAULT_ENABLED), ..Default::default() });
     let m = model.clone();
     cx.on_action(move |_: &ToggleAutoDraft, cx| {
         let on = cx.try_global::<AgentState>().is_some_and(|s| !s.enabled);
@@ -297,7 +300,12 @@ fn save(_: bool) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{looks_like_code, parse_reply, prompt};
+    use super::{DEFAULT_ENABLED, looks_like_code, parse_reply, prompt};
+
+    #[test]
+    fn auto_draft_is_off_by_default() {
+        const { assert!(!DEFAULT_ENABLED) };
+    }
 
     #[test]
     fn codes_are_skipped() {

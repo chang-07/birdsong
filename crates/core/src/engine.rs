@@ -250,6 +250,9 @@ impl Engine {
         if !self.store.claim_pending(id)? {
             return Err(OutboxError::NotPending(id.into(), "approved"));
         }
+        // Re-read after claiming: edits are refused once the item is no longer pending,
+        // so this is the final body, not the one read before an edit landed.
+        let item = self.store.outbox_item(id)?.ok_or_else(|| OutboxError::NotFound(id.into()))?;
         let result = self.dispatch(&item).await;
         match result {
             Ok(()) => {
