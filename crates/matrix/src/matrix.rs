@@ -40,7 +40,9 @@ pub mod keys {
     pub const BACKUP_VERSION: &str = "backup_version";
     pub const BACKUP_CREDENTIALS_FILE: &str = "backup-credentials.json";
     pub const DEVICE_ID_FILE: &str = "device-id";
-    pub const PREFS_DOMAIN: &str = "com.omnibox.app";
+    /// Where the Swift app (bundle id com.omnibox.app) saved each Matrix account's device id. Read-only fallback;
+    /// the Rust app keeps device ids in files, so this domain never follows the bundle id.
+    pub const LEGACY_PREFS_DOMAIN: &str = "com.omnibox.app";
 
     pub fn encrypted(room_id: &str) -> String {
         format!("enc.{room_id}")
@@ -402,7 +404,7 @@ fn describe(e: &anyhow::Error) -> String {
 }
 
 fn read_prefs_device(account_id: &str) -> Option<String> {
-    let path = dirs::home_dir()?.join("Library/Preferences").join(format!("{}.plist", keys::PREFS_DOMAIN));
+    let path = dirs::home_dir()?.join("Library/Preferences").join(format!("{}.plist", keys::LEGACY_PREFS_DOMAIN));
     let value = plist::Value::from_file(path).ok()?;
     value
         .as_dictionary()?

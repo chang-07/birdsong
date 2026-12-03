@@ -81,6 +81,21 @@ fn keychain_account(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
 }
 
+/// The passphrase is filed under the store's absolute path, so renaming the data folder
+/// (Omnibox to Birdsong) leaves it under the old path. Fall back to that and copy it under the
+/// new one; the old item stays in place for older builds.
+fn saved_passphrase(dir: &Path, account: &str) -> Option<String> {
+    if let Some(pass) = keychain::get(account) {
+        return Some(pass);
+    }
+    let renamed = birdsong_core::paths::swap_support_dir_name(dir)?;
+    let pass = keychain::get(&renamed.to_string_lossy())?;
+    if !keychain::set(account, &pass) {
+        cryptolog::write("found the crypto store passphrase under the old folder name but could not copy it to the new one");
+    }
+    Some(pass)
+}
+
 /// Decides how to open the crypto store in `dir`. Never downgrades: a store
 /// marked encrypted must open with its Keychain passphrase or fail, and an
 /// existing unmarked store keeps opening unencrypted. Only a brand new store
@@ -90,7 +105,7 @@ pub(crate) fn store_passphrase(dir: &Path) -> anyhow::Result<Option<String>> {
     let marker = dir.join(ENCRYPTED_MARKER);
     let account = keychain_account(dir);
     if marker.exists() {
-        return keychain::get(&account)
+        return saved_passphrase(dir, &account)
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("the crypto store passphrase is missing from the Keychain; refusing to open the encrypted store"));
     }

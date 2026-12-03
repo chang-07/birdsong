@@ -22,7 +22,10 @@ const CACHE_DIRS: [&str; 4] = ["media", "avatars", "requests", "link-previews"];
 /// Other directories that may exist and must be private when they do.
 const OTHER_DIRS: [&str; 3] = ["secrets", "crypto", "assistant"];
 /// Top-level files that must be 0600 (the SQLite sidecars appear and vanish).
-const PRIVATE_FILES: [&str; 10] = [
+const PRIVATE_FILES: [&str; 13] = [
+    "birdsong.sqlite",
+    "birdsong.sqlite-wal",
+    "birdsong.sqlite-shm",
     "omnibox.sqlite",
     "omnibox.sqlite-wal",
     "omnibox.sqlite-shm",

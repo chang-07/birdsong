@@ -194,27 +194,31 @@ pub fn claude_path() -> Option<PathBuf> {
     fixed.into_iter().chain(on_path).find(|p| executable(p))
 }
 
-pub fn omnibox_path() -> Option<PathBuf> {
-    let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("OmniboxCLI")));
-    bundled.into_iter().chain([home().join(".local/bin/omnibox")]).find(|p| executable(p))
+/// The command-line tool that serves MCP to Claude Code: the copy inside this bundle first,
+/// then an installed one. The old names are the fallback for bundles and installs from before the rename.
+pub fn cli_path() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+    let bundled = beside.into_iter().flat_map(|d| [d.join("birdsong-cli"), d.join("OmniboxCLI")]);
+    let installed = [home().join(".local/bin/birdsong"), home().join(".local/bin/omnibox")];
+    bundled.chain(installed).find(|p| executable(p))
 }
 
-pub fn mcp_config(omnibox: &str) -> String {
-    let path = serde_json::to_string(omnibox).unwrap_or_else(|_| format!("\"{omnibox}\""));
-    format!(r#"{{"mcpServers":{{"omnibox":{{"command":{path},"args":["mcp"]}}}}}}"#)
+pub fn mcp_config(cli: &str) -> String {
+    let path = serde_json::to_string(cli).unwrap_or_else(|_| format!("\"{cli}\""));
+    format!(r#"{{"mcpServers":{{"birdsong":{{"command":{path},"args":["mcp"]}}}}}}"#)
 }
 
-fn common_args(omnibox: &str) -> Vec<String> {
+fn common_args(cli: &str) -> Vec<String> {
     [
         "--setting-sources",
         "project",
         "--strict-mcp-config",
         "--mcp-config",
-        &mcp_config(omnibox),
+        &mcp_config(cli),
         "--tools",
         "",
         "--allowedTools",
-        "mcp__omnibox",
+        "mcp__birdsong",
         "--append-system-prompt",
         SYSTEM_PROMPT,
         // Read receipts are visible to other people and the agent can be prompt-injected: never allow it.
@@ -225,21 +229,21 @@ fn common_args(omnibox: &str) -> Vec<String> {
     .to_vec()
 }
 
-const DISALLOWED: &str = "mcp__omnibox__mark_read";
+const DISALLOWED: &str = "mcp__birdsong__mark_read";
 pub const NO_PERSIST: &str = "--no-session-persistence";
 
-pub fn stream_args(prompt: &str, omnibox: &str, session_id: Option<&str>) -> Vec<String> {
+pub fn stream_args(prompt: &str, cli: &str, session_id: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "stream-json", "--verbose"].map(String::from).to_vec();
-    args.extend(common_args(omnibox));
+    args.extend(common_args(cli));
     if let Some(sid) = session_id {
         args.extend(["--resume".to_string(), sid.to_string()]);
     }
     args
 }
 
-pub fn oneshot_args(prompt: &str, omnibox: &str) -> Vec<String> {
+pub fn oneshot_args(prompt: &str, cli: &str) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "text"].map(String::from).to_vec();
-    args.extend(common_args(omnibox));
+    args.extend(common_args(cli));
     args.push(NO_PERSIST.to_string());
     args
 }
@@ -281,7 +285,7 @@ pub fn parse_line(line: &str) -> Vec<StreamEvent> {
                     .iter()
                     .filter_map(|b| match b.get("type").and_then(|t| t.as_str()) {
                         Some("text") => str_of(b, "text").map(StreamEvent::Text),
-                        Some("tool_use") => str_of(b, "name").map(|n| StreamEvent::Tool(n.replace("mcp__omnibox__", ""))),
+                        Some("tool_use") => str_of(b, "name").map(|n| StreamEvent::Tool(n.replace("mcp__birdsong__", "").replace("mcp__omnibox__", ""))),
                         _ => None,
                     })
                     .collect()
@@ -470,10 +474,10 @@ pub fn run_plain(prompt: &str) -> Result<String, String> {
 }
 
 pub fn run_oneshot(prompt: &str) -> Result<String, String> {
-    let (Some(claude), Some(omnibox)) = (claude_path(), omnibox_path()) else {
-        return Err("Claude Code or the omnibox CLI isn't installed.".into());
+    let (Some(claude), Some(cli)) = (claude_path(), cli_path()) else {
+        return Err("Claude Code or the Birdsong command-line tool isn't installed.".into());
     };
-    let out = output_within(command(&claude, &oneshot_args(prompt, &omnibox.to_string_lossy())), TOOLS_LIMIT)?;
+    let out = output_within(command(&claude, &oneshot_args(prompt, &cli.to_string_lossy())), TOOLS_LIMIT)?;
     let text = out.stdout.trim().to_string();
     let code = exit_code(out.status);
     if code != 0 || text.is_empty() {
@@ -484,9 +488,9 @@ pub fn run_oneshot(prompt: &str) -> Result<String, String> {
 }
 
 /// `persist: false` makes the run leave no Claude Code session file (and `resume` is then ignored).
-pub fn turn_args(prompt: &str, omnibox: &str, resume: Option<&str>, system: &str, persist: bool) -> Vec<String> {
+pub fn turn_args(prompt: &str, cli: &str, resume: Option<&str>, system: &str, persist: bool) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "json"].map(String::from).to_vec();
-    let mut common = common_args(omnibox);
+    let mut common = common_args(cli);
     if let Some(i) = common.iter().position(|a| a == "--append-system-prompt")
         && let Some(v) = common.get_mut(i + 1)
     {
@@ -512,10 +516,10 @@ pub fn parse_turn(stdout: &str) -> Option<(String, Option<String>)> {
 }
 
 pub fn run_turn(prompt: &str, resume: Option<&str>, system: &str, persist: bool) -> Result<(String, Option<String>), String> {
-    let (Some(claude), Some(omnibox)) = (claude_path(), omnibox_path()) else {
-        return Err("Claude Code or the omnibox CLI isn't installed.".into());
+    let (Some(claude), Some(cli)) = (claude_path(), cli_path()) else {
+        return Err("Claude Code or the Birdsong command-line tool isn't installed.".into());
     };
-    let out = output_within(command(&claude, &turn_args(prompt, &omnibox.to_string_lossy(), resume, system, persist)), TOOLS_LIMIT)?;
+    let out = output_within(command(&claude, &turn_args(prompt, &cli.to_string_lossy(), resume, system, persist)), TOOLS_LIMIT)?;
     parse_turn(&out.stdout).ok_or_else(|| {
         let msg = out.stderr.trim().to_string();
         if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg }
@@ -728,10 +732,10 @@ impl Assistant {
         let Some(claude) = claude_path() else {
             return self.fail("Claude Code isn't installed. Install it, sign in with `claude`, then try again.");
         };
-        let Some(omnibox) = omnibox_path() else {
-            return self.fail("The omnibox CLI isn't installed at ~/.local/bin/omnibox.");
+        let Some(cli) = cli_path() else {
+            return self.fail("The Birdsong command-line tool isn't installed. Build with BIRDSONG_INSTALL=1 or reinstall the app.");
         };
-        let args = stream_args(&scoped, &omnibox.to_string_lossy(), self.session_id.as_deref());
+        let args = stream_args(&scoped, &cli.to_string_lossy(), self.session_id.as_deref());
         let (child, mut rx) = match spawn_stream(&claude, &args) {
             Ok(v) => v,
             Err(e) => return self.fail(&format!("Couldn't start Claude: {e}")),
@@ -1924,7 +1928,7 @@ mod tests {
 
     #[test]
     fn stream_args_match_swift() {
-        let args = stream_args("hi", "/u/.local/bin/omnibox", None);
+        let args = stream_args("hi", "/u/.local/bin/birdsong", None);
         assert_eq!(&args[..5], ["-p", "hi", "--output-format", "stream-json", "--verbose"]);
         assert_eq!(
             &args[5..15],
@@ -1933,16 +1937,16 @@ mod tests {
                 "project",
                 "--strict-mcp-config",
                 "--mcp-config",
-                r#"{"mcpServers":{"omnibox":{"command":"/u/.local/bin/omnibox","args":["mcp"]}}}"#,
+                r#"{"mcpServers":{"birdsong":{"command":"/u/.local/bin/birdsong","args":["mcp"]}}}"#,
                 "--tools",
                 "",
                 "--allowedTools",
-                "mcp__omnibox",
+                "mcp__birdsong",
                 "--append-system-prompt",
             ]
         );
         assert_eq!(args[15], SYSTEM_PROMPT);
-        assert_eq!(&args[16..], ["--disallowedTools", "mcp__omnibox__mark_read"]);
+        assert_eq!(&args[16..], ["--disallowedTools", "mcp__birdsong__mark_read"]);
         assert_eq!(args.len(), 18);
         let resumed = stream_args("hi", "/x", Some("sess-1"));
         assert_eq!(&resumed[18..], ["--resume", "sess-1"]);
@@ -1953,7 +1957,7 @@ mod tests {
     }
 
     fn disallows_mark_read(args: &[String]) -> bool {
-        args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1] == "mcp__omnibox__mark_read")
+        args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1] == "mcp__birdsong__mark_read")
     }
 
     #[test]
@@ -2058,10 +2062,10 @@ mod tests {
         assert_eq!(scope_note(&set(&[])), "");
     }
 
-    const FIXTURE: &str = r#"{"type":"system","subtype":"init","session_id":"s-42","tools":["mcp__omnibox__list_chats"]}
-{"type":"assistant","message":{"content":[{"type":"text","text":"Checking your chats."},{"type":"tool_use","id":"t1","name":"mcp__omnibox__list_chats","input":{}}]}}
+    const FIXTURE: &str = r#"{"type":"system","subtype":"init","session_id":"s-42","tools":["mcp__birdsong__list_chats"]}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Checking your chats."},{"type":"tool_use","id":"t1","name":"mcp__birdsong__list_chats","input":{}}]}}
 {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"..."}]}}
-{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__omnibox__read_chat","input":{"id":"!a:b"}},{"type":"tool_use","id":"t3","name":"mcp__omnibox__draft_message","input":{}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__birdsong__read_chat","input":{"id":"!a:b"}},{"type":"tool_use","id":"t3","name":"mcp__birdsong__draft_message","input":{}}]}}
 not json
 {"type":"assistant","message":{"content":[{"type":"text","text":"Queued a reply to Sam."}]}}
 {"type":"result","subtype":"success","is_error":false,"result":"Queued a reply to Sam.","session_id":"s-42"}"#;

@@ -242,7 +242,7 @@ impl Server {
             "initialize" => json!({
                 "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "omnibox", "version": "0.1"},
+                "serverInfo": {"name": "birdsong", "version": "0.1"},
                 "instructions": INSTRUCTIONS,
             }),
             "ping" => json!({}),

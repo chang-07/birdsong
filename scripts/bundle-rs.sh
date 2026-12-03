@@ -1,11 +1,14 @@
 #!/bin/bash
 # Builds Birdsong.app from the Rust crates: the GPUI app (crates/app) as the
-# bundle executable and the omnibox CLI (crates/cli) beside it.
+# bundle executable (Contents/MacOS/Birdsong) and the CLI (crates/cli) beside it as
+# Contents/MacOS/birdsong-cli. The old names OmniboxCLI and omnibox stay as symlinks to
+# it, so MCP registrations and scripts from before the rename keep working.
 #
 #   scripts/bundle-rs.sh <output-dir>
 #
 # Environment:
-#   BIRDSONG_INSTALL=1       also copy the CLI to ~/.local/bin/omnibox (off by default;
+#   BIRDSONG_INSTALL=1       also install the CLI as ~/.local/bin/birdsong, with
+#                            ~/.local/bin/omnibox as a symlink to it (off by default;
 #                            building never touches anything outside <output-dir>)
 #   BIRDSONG_SIGN_IDENTITY   override the signing identity
 #   BIRDSONG_APP_FEATURES    extra cargo features for birdsong-app, e.g. "snapshot"
@@ -37,8 +40,8 @@ if [ -n "${BIRDSONG_APP_FEATURES:-}" ]; then
 fi
 (cd "$ROOT" && cargo build --release -p birdsong-app -p birdsong-cli ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"})
 
-APP_BIN="$TARGET/release/birdsong"
-CLI_BIN="$TARGET/release/omnibox"
+APP_BIN="$TARGET/release/birdsong-app"
+CLI_BIN="$TARGET/release/birdsong"
 for bin in "$APP_BIN" "$CLI_BIN"; do
     if [ ! -x "$bin" ]; then
         echo "error: no executable at $bin" >&2
@@ -46,12 +49,15 @@ for bin in "$APP_BIN" "$CLI_BIN"; do
     fi
 done
 
-EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST" 2>/dev/null || echo Omnibox)"
+EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST" 2>/dev/null || echo Birdsong)"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$APP_BIN" "$APP/Contents/MacOS/$EXECUTABLE"
-cp "$CLI_BIN" "$APP/Contents/MacOS/OmniboxCLI"
+cp "$CLI_BIN" "$APP/Contents/MacOS/birdsong-cli"
+# Compatibility names for the Swift-era bundle layout and the `omnibox` command.
+ln -s birdsong-cli "$APP/Contents/MacOS/OmniboxCLI"
+ln -s birdsong-cli "$APP/Contents/MacOS/omnibox"
 cp "$PLIST" "$APP/Contents/Info.plist"
 if [ -f "$ICON" ]; then
     cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
@@ -78,11 +84,11 @@ pick_identity() {
 }
 IDENTITY="${BIRDSONG_SIGN_IDENTITY:-$(pick_identity)}"
 if [ -n "$IDENTITY" ] \
-    && codesign --force --sign "$IDENTITY" --timestamp=none "$APP/Contents/MacOS/OmniboxCLI" >/dev/null 2>&1 \
+    && codesign --force --sign "$IDENTITY" --timestamp=none "$APP/Contents/MacOS/birdsong-cli" >/dev/null 2>&1 \
     && codesign --force --sign "$IDENTITY" --timestamp=none "$APP" >/dev/null 2>&1; then
     echo "Signed with $(security find-identity -v -p codesigning | awk -v id="$IDENTITY" '$2 == id {sub(/^[^"]*"/, ""); sub(/"$/, ""); print; exit}')"
 else
-    { codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/OmniboxCLI" \
+    { codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/birdsong-cli" \
         && codesign --force --sign - --timestamp=none "$APP"; } >/dev/null 2>&1 \
         || echo "warning: could not sign the bundle" >&2
     echo "warning: ad-hoc signed; Full Disk Access resets on every rebuild" >&2
@@ -91,17 +97,18 @@ fi
 echo "Built $APP"
 
 if [ "${BIRDSONG_INSTALL:-0}" = 1 ]; then
-    DEST="$HOME/.local/bin/omnibox"
-    mkdir -p "$(dirname "$DEST")"
-    TMP="$DEST.new.$$"
-    if cp "$APP/Contents/MacOS/OmniboxCLI" "$TMP" && chmod 755 "$TMP" && mv -f "$TMP" "$DEST"; then
-        echo "Installed the omnibox CLI to $DEST"
+    BIN_DIR="$HOME/.local/bin"
+    mkdir -p "$BIN_DIR"
+    TMP="$BIN_DIR/.birdsong.new.$$"
+    LINK="$BIN_DIR/.omnibox.new.$$"
+    if cp "$APP/Contents/MacOS/birdsong-cli" "$TMP" && chmod 755 "$TMP" && mv -f "$TMP" "$BIN_DIR/birdsong" \
+        && ln -s birdsong "$LINK" && mv -f "$LINK" "$BIN_DIR/omnibox"; then
+        echo "Installed the CLI as $BIN_DIR/birdsong ($BIN_DIR/omnibox is a link to it)"
     else
-        rm -f "$TMP"
-        echo "warning: could not install the CLI to $DEST" >&2
+        rm -f "$TMP" "$LINK"
+        echo "warning: could not install the CLI to $BIN_DIR" >&2
     fi
-fi
-if [ "${BIRDSONG_INSTALL:-0}" != 1 ]; then
-    echo "The CLI was not installed. Set BIRDSONG_INSTALL=1 to copy it to ~/.local/bin/omnibox."
+else
+    echo "The CLI was not installed. Set BIRDSONG_INSTALL=1 to install it as ~/.local/bin/birdsong."
 fi
 echo "Run it with:  open \"$APP\""

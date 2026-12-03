@@ -15,6 +15,11 @@ use crate::rt::block_on;
 
 pub use birdsong_mail::ResolvedSecret as Secret;
 
+/// Keychain service for items saved under the app's id. Read first.
+const KEYCHAIN_SERVICE: &str = "work.chang.birdsong";
+/// The Swift app's service name. Read as a fallback so an old sign-in still works.
+const LEGACY_KEYCHAIN_SERVICE: &str = "com.omnibox.app";
+
 /// Calendar links ask for different scopes than the mail accounts of the same provider.
 pub fn google_calendar() -> OAuthProvider {
     OAuthProvider { scope: "https://www.googleapis.com/auth/calendar.readonly openid email".into(), ..OAuthProvider::google() }
@@ -39,7 +44,7 @@ pub fn secret(key: &str) -> Option<String> {
     if std::env::var("BIRDSONG_NO_KEYCHAIN").is_ok_and(|v| v == "1") {
         return None;
     }
-    let v = security_token("com.omnibox.app", key)?;
+    let v = security_token(KEYCHAIN_SERVICE, key).or_else(|| security_token(LEGACY_KEYCHAIN_SERVICE, key))?;
     let _ = secrets::set(key, &v);
     Some(v)
 }

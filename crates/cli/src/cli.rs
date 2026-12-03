@@ -5,7 +5,7 @@ use crate::commands::Commands;
 use crate::error::{Res, fail};
 use crate::mcp::Server;
 
-pub const USAGE: &str = "usage: omnibox <command>
+pub const USAGE: &str = "usage: birdsong <command>
   accounts
   chats [--limit N] [--unread] [--source beeper|imessage] [--network NAME] [--query NAME]
   read <chat id or name> [--limit N]
@@ -124,6 +124,10 @@ pub fn run(argv: &[String]) -> i32 {
         println!("{USAGE}");
         return 0;
     };
+    // Move a pre-rename data folder first, so this process and the app agree on where it is.
+    if let birdsong_core::paths::DirMigration::Failed(why) = birdsong_core::paths::ensure_migrated() {
+        let _ = writeln!(std::io::stderr(), "warning: {why}; using the old folder");
+    }
     let cmd = Commands::new();
     match dispatch(&cmd, command, rest) {
         Ok(Outcome::Print(s)) => {

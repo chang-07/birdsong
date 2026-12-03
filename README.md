@@ -2,7 +2,7 @@
 
 Birdsong is a macOS app that puts mail, iMessage, Beeper chats, Matrix rooms and your calendar in one inbox. You read, search and reply in one window. An assistant built on Claude Code can read the same data and queue draft replies, but nothing is sent until you approve it in the app.
 
-It is a Rust workspace with a GPUI front end. It began as a Swift app called Omnibox. The Swift code is gone, but some on-disk names (data folder, database file, bundle id, the `omnibox` command) still say Omnibox. [docs/STATUS.md](docs/STATUS.md) has the current state.
+It is a Rust workspace with a GPUI front end. It began as a Swift app called Omnibox; if you ran that build, read [Upgrading from the Omnibox build](#upgrading-from-the-omnibox-build). [docs/STATUS.md](docs/STATUS.md) has the current state.
 
 ## Sources
 
@@ -27,9 +27,9 @@ scripts/bundle-rs.sh out        # builds out/Birdsong.app (release)
 open out/Birdsong.app
 ```
 
-The script builds `crates/app` as the bundle executable and puts the command-line tool next to it as `Contents/MacOS/OmniboxCLI`. It signs with the first valid Apple Development identity it finds, or with `BIRDSONG_SIGN_IDENTITY` if set. With an ad-hoc signature, macOS forgets the permissions below on every rebuild.
+The script builds `crates/app` as the bundle executable (`Contents/MacOS/Birdsong`) and puts the command-line tool next to it as `Contents/MacOS/birdsong-cli`. The old names `OmniboxCLI` and `omnibox` are kept there as symlinks. It signs with the first valid Apple Development identity it finds, or with `BIRDSONG_SIGN_IDENTITY` if set. With an ad-hoc signature, macOS forgets the permissions below on every rebuild.
 
-The script installs nothing outside the output folder. To also copy the command-line tool to `~/.local/bin/omnibox`, run it with `BIRDSONG_INSTALL=1`.
+The script installs nothing outside the output folder. To also install the command-line tool as `~/.local/bin/birdsong` (with `~/.local/bin/omnibox` as a link to it), run it with `BIRDSONG_INSTALL=1`.
 
 ## Tests
 
@@ -42,10 +42,10 @@ cargo clippy --workspace --all-targets
 
 ## Where things live
 
-Everything is under `~/Library/Application Support/Omnibox/`:
+Everything is under `~/Library/Application Support/Birdsong/`:
 
 - `config.json`: the account list (no secrets).
-- `omnibox.sqlite`: the message store and the outbox.
+- `birdsong.sqlite`: the message store and the outbox.
 - `secrets/`: passwords, OAuth refresh tokens and Matrix tokens, one file each, mode 0600.
 - `media/`, `avatars/`, `link-previews/`, `crypto/`: caches and Matrix key state.
 
@@ -53,24 +53,24 @@ Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script
 
 ## Drafts, approval and the MCP server
 
-Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘⇧E) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The `omnibox approve <id>` command exists for a person at a terminal.
+Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘⇧E) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The `birdsong approve <id>` command exists for a person at a terminal.
 
-`omnibox mcp` is a stdio MCP server for Claude Code or any other MCP client. Its tools:
+`birdsong mcp` is a stdio MCP server for Claude Code or any other MCP client. Its tools:
 
 - Read: `search`, `list_accounts`, `list_chats`, `read_chat`, `list_mail`, `read_mail`, `list_events`, `list_outbox`
 - Queue drafts: `draft_message`, `draft_email`, `draft_email_reply`
 - `mark_read`, which sends read receipts to other people. The app's own assistant is not allowed to call it.
 
-Register it with Claude Code. If you built with `BIRDSONG_INSTALL=1`:
+Register it with Claude Code. Point at the copy inside the app:
 
 ```bash
-claude mcp add omnibox -s user -- ~/.local/bin/omnibox mcp
+claude mcp add birdsong -s user -- /Applications/Birdsong.app/Contents/MacOS/birdsong-cli mcp
 ```
 
-Otherwise point at the copy inside the app:
+or, if you built with `BIRDSONG_INSTALL=1`, at the installed one:
 
 ```bash
-claude mcp add omnibox -s user -- /Applications/Birdsong.app/Contents/MacOS/OmniboxCLI mcp
+claude mcp add birdsong -s user -- ~/.local/bin/birdsong mcp
 ```
 
 ## Permissions
@@ -98,5 +98,15 @@ The assistant runs the `claude` command (Claude Code) on your Mac. When you ask 
 | `crates/mail` | IMAP, SMTP, MIME, OAuth, Apple Mail. |
 | `crates/matrix` | Matrix client, end-to-end encryption, Beeper. |
 | `crates/local` | iMessage, contacts, calendar, demo accounts. |
-| `crates/cli` | The `omnibox` command and MCP server. |
+| `crates/cli` | The `birdsong` command and MCP server. |
 | `crates/app` | The GPUI app. |
+
+## Upgrading from the Omnibox build
+
+The first launch of this version renames things on disk. Nothing is deleted.
+
+- **Data folder.** `~/Library/Application Support/Omnibox` is moved to `.../Birdsong`, and a symlink is left at the old path, so an older `omnibox` binary still finds its data.
+- **Database.** `omnibox.sqlite` becomes `birdsong.sqlite`, but only when Birdsong is the one process using it. If an `omnibox mcp` that Claude Code started still has it open, the rename waits for a later launch. A symlink `omnibox.sqlite` is left behind.
+- **Bundle id.** `com.omnibox.app` is now `work.chang.birdsong`. macOS treats this as a different app, so it asks again for Full Disk Access, Contacts, Automation, Calendars and notifications, and Open at Login has to be turned on again. Add the new app under Full Disk Access by hand. The Keychain may ask once to let the new app read the Matrix key passphrase; choose Always Allow.
+- **Saved settings.** Shortcuts, zoom, link previews and auto-draft are copied from the old bundle id.
+- **Claude Code.** Re-register the MCP server with the `claude mcp add birdsong` command above (and `claude mcp remove omnibox -s user` for the old entry). The tools are now named `mcp__birdsong__*`. Saved assistant conversations are kept: their history folder under `~/.claude/projects` is renamed with the data folder.
