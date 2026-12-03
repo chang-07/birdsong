@@ -159,7 +159,7 @@ fn pinned_state_keys_and_paths() {
     assert_eq!(keys::encrypted("!r:x"), "enc.!r:x");
     assert_eq!(keys::share_fix("!r:x"), "sharefix1.!r:x");
     assert_eq!(keys::device_default("matrix-a-b"), "matrix.device.matrix-a-b");
-    assert_eq!(keys::PREFS_DOMAIN, "com.omnibox.app");
+    assert_eq!(keys::LEGACY_PREFS_DOMAIN, "com.omnibox.app");
     assert_eq!(keys::BACKUP_CREDENTIALS_FILE, "backup-credentials.json");
     assert_eq!(crypto::STORE_FILE, "matrix-sdk-crypto.sqlite3");
     assert_eq!(secrets::key("acct", Purpose::MatrixToken), "acct.matrix-token");
@@ -1412,6 +1412,30 @@ async fn new_crypto_stores_are_encrypted_and_legacy_stores_keep_opening() {
     assert_eq!(c.device_id(), "OLDDEV");
     assert!(!legacy.join(crypto::ENCRYPTED_MARKER).exists(), "existing plaintext stores are not converted");
     assert!(crypto::keychain::get(&legacy.to_string_lossy()).is_none());
+}
+
+#[test]
+fn crypto_passphrase_is_found_after_the_data_folder_is_renamed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("Omnibox/crypto/acct");
+    let new = tmp.path().join("Birdsong/crypto/acct");
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.join(crypto::ENCRYPTED_MARKER), b"1").unwrap();
+    let (old_key, new_key) = (old.to_string_lossy().into_owned(), new.to_string_lossy().into_owned());
+
+    // Saved under the old path only, as every existing install has it.
+    crypto::keychain::FAKE.lock().insert(old_key.clone(), "pass-1".into());
+    assert_eq!(crypto::store_passphrase(&new).unwrap().as_deref(), Some("pass-1"));
+    assert_eq!(crypto::keychain::get(&new_key).as_deref(), Some("pass-1"), "copied under the new path");
+    assert_eq!(crypto::keychain::get(&old_key).as_deref(), Some("pass-1"), "old item left for older builds");
+
+    // Once copied, the new path wins even if the old item changes or goes away.
+    crypto::keychain::FAKE.lock().remove(&old_key);
+    assert_eq!(crypto::store_passphrase(&new).unwrap().as_deref(), Some("pass-1"));
+
+    // Missing everywhere is still a hard error, never a plaintext store.
+    crypto::keychain::FAKE.lock().remove(&new_key);
+    assert!(crypto::store_passphrase(&new).is_err());
 }
 
 fn ruma_user(id: &str) -> ruma::OwnedUserId {
