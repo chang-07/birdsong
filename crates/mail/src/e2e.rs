@@ -32,6 +32,11 @@ struct Mailbox {
     msgs: Vec<Msg>,
     log: Vec<String>,
     no_idle: bool,
+    /// Untagged `* LIST` lines returned for `LIST "" "*"`.
+    list: Vec<String>,
+    /// (mailbox, flags, message) for each accepted APPEND.
+    appended: Vec<(String, String, Vec<u8>)>,
+    refuse_append: bool,
 }
 
 impl Mailbox {
@@ -113,7 +118,25 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                             } else {
                                 s.msgs.get((n as usize).wrapping_sub(1)).map(|m| (n as usize - 1, m))
                             };
-                            if let Some((i, m)) = found {
+                            if let (Some((i, m)), true) = (found, upper.contains("HEADER.FIELDS")) {
+                                let text = String::from_utf8_lossy(&m.raw).into_owned();
+                                let mut header: String = text
+                                    .split("\r\n")
+                                    .filter(|l| l.to_lowercase().starts_with("message-id:"))
+                                    .map(|l| format!("{l}\r\n"))
+                                    .collect();
+                                header.push_str("\r\n");
+                                out.extend(
+                                    format!(
+                                        "* {} FETCH (UID {} FLAGS ({}) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{header})\r\n",
+                                        i + 1,
+                                        m.uid,
+                                        m.flags.join(" "),
+                                        header.len()
+                                    )
+                                    .bytes(),
+                                );
+                            } else if let Some((i, m)) = found {
                                 out.extend(
                                     format!(
                                         "* {} FETCH (UID {} FLAGS ({}) BODY[] {{{}}}\r\n",
@@ -129,6 +152,38 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                             }
                         }
                         out.extend(format!("{tag} OK fetched\r\n").bytes());
+                    } else if upper == "UID SEARCH ALL" {
+                        let s = state.lock();
+                        let all: Vec<String> = s.msgs.iter().map(|m| m.uid.to_string()).collect();
+                        out.extend(format!("* SEARCH {}\r\n{tag} OK\r\n", all.join(" ")).bytes());
+                    } else if upper.starts_with("LIST ") {
+                        let s = state.lock();
+                        for l in &s.list {
+                            out.extend(format!("{l}\r\n").bytes());
+                        }
+                        out.extend(format!("{tag} OK listed\r\n").bytes());
+                    } else if upper.starts_with("APPEND ") {
+                        let size: usize = rest.rsplit('{').next().unwrap().trim_end_matches('}').parse().unwrap();
+                        let (refuse, mailbox, flags) = {
+                            let s = state.lock();
+                            let mailbox = rest.split('"').nth(1).unwrap_or_default().to_string();
+                            let flags = rest.split(['(', ')']).nth(1).unwrap_or_default().to_string();
+                            (s.refuse_append, mailbox, flags)
+                        };
+                        if refuse {
+                            out.extend(format!("{tag} NO [OVERQUOTA] no room\r\n").bytes());
+                        } else {
+                            w.write_all(b"+ go ahead\r\n").await.unwrap();
+                            let mut data = Vec::new();
+                            while data.len() < size + 2 {
+                                let Ok(Some(l)) = lines.next_line().await else { return };
+                                data.extend(l.as_bytes());
+                                data.extend(b"\r\n");
+                            }
+                            data.truncate(size);
+                            state.lock().appended.push((mailbox, flags, data));
+                            out.extend(format!("{tag} OK [APPENDUID 1 1] appended\r\n").bytes());
+                        }
                     } else if upper.starts_with("UID SEARCH UID") {
                         let spec = rest.split(' ').nth(3).unwrap();
                         let s = state.lock();
@@ -284,13 +339,11 @@ fn start(store: Arc<Store>, cfg: &AccountConfig) -> Harness {
     Harness { store, connector, task, _rx: rx }
 }
 
+/// In-memory test stores use shared-cache locking, so a poll that lands mid-write gets
+/// "table is locked". Count that poll as zero; `eventually` polls again.
 fn message_count(store: &Store) -> usize {
-    store
-        .feed(&FeedQuery { limit: 1000, ..Default::default() })
-        .unwrap()
-        .iter()
-        .map(|f| store.conversation(&f.conversation.id).unwrap().unwrap().1.len())
-        .sum()
+    let Ok(feed) = store.feed(&FeedQuery { limit: 1000, ..Default::default() }) else { return 0 };
+    feed.iter().map(|f| store.conversation(&f.conversation.id).ok().flatten().map_or(0, |c| c.1.len())).sum()
 }
 
 async fn eventually(what: &str, f: impl Fn() -> bool) {
@@ -597,4 +650,129 @@ async fn failed_store_write_holds_the_cursor() {
     eventually("retry delivers", || message_count(&store) == 1).await;
     eventually("cursor advances", || store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref() == Some("2")).await;
     h.task.abort();
+}
+
+fn reply_target(store: &Store) -> birdsong_core::Conversation {
+    store.conversation_by_external("test-acct", "<root@x.test>").unwrap().expect("thread")
+}
+
+async fn synced_thread() -> (Arc<Mutex<Mailbox>>, Arc<Mutex<SmtpLog>>, AccountConfig, Arc<Store>, Harness) {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 4, ..Default::default() }));
+    mailbox.lock().add(email("<root@x.test>", &[], "Ada <ada@example.test>", "Lunch", "Lunch?"), false);
+    let imap_port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let smtp_log = Arc::new(Mutex::new(SmtpLog::default()));
+    let smtp_port = fake_smtp(smtp_log.clone()).await;
+    let cfg = config(imap_port, smtp_port, 10);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 1).await;
+    eventually("idle", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    (mailbox, smtp_log, cfg, store, h)
+}
+
+#[tokio::test]
+async fn sent_mail_is_appended_to_the_special_use_sent_mailbox() {
+    let (mailbox, smtp_log, _cfg, store, h) = synced_thread().await;
+    mailbox.lock().list = vec![
+        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"".into(),
+        "* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent Items\"".into(),
+    ];
+    h.connector.send(&reply_target(&store), "On my way", None).await.unwrap();
+    let m = mailbox.lock();
+    assert_eq!(m.appended.len(), 1, "{:?}", m.log);
+    let (name, flags, data) = &m.appended[0];
+    assert_eq!(name, "Sent Items");
+    assert_eq!(flags, "\\Seen");
+    let text = String::from_utf8_lossy(data);
+    assert!(text.contains("Subject: Re: Lunch\r\n"), "{text}");
+    assert!(text.ends_with("On my way"), "{text}");
+    // The copy is the very message that went over SMTP.
+    let id = text.lines().find(|l| l.starts_with("Message-ID:")).unwrap();
+    assert!(smtp_log.lock().data.contains(id));
+    h.task.abort();
+}
+
+#[tokio::test]
+async fn sent_copy_falls_back_to_a_mailbox_named_sent() {
+    let (mailbox, _smtp, _cfg, store, h) = synced_thread().await;
+    h.connector.send(&reply_target(&store), "Hi", None).await.unwrap();
+    assert_eq!(mailbox.lock().appended.first().map(|a| a.0.clone()).as_deref(), Some("Sent"));
+    h.task.abort();
+}
+
+#[tokio::test]
+async fn a_refused_sent_copy_does_not_fail_the_send() {
+    let (mailbox, smtp_log, _cfg, store, h) = synced_thread().await;
+    mailbox.lock().refuse_append = true;
+    h.connector.send(&reply_target(&store), "Still goes out", None).await.unwrap();
+    assert!(mailbox.lock().appended.is_empty());
+    assert!(smtp_log.lock().data.contains("Still goes out"));
+    let (_, msgs) = store.conversation(&reply_target(&store).id).unwrap().unwrap();
+    assert!(msgs.iter().any(|m| m.outbound && m.body == "Still goes out"));
+    h.task.abort();
+}
+
+fn unread(store: &Store, ext: &str) -> Option<i64> {
+    store.conversation_by_external("test-acct", ext).unwrap().map(|c| c.unread_count)
+}
+
+#[tokio::test]
+async fn remote_reads_and_deletions_are_pulled_on_reconnect() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 4, ..Default::default() }));
+    {
+        let mut m = mailbox.lock();
+        m.add(email("<a@x.test>", &[], "A <a@example.test>", "A", "a"), false);
+        m.add(email("<b@x.test>", &[], "B <b@example.test>", "B", "b"), false);
+        m.add(email("<c@x.test>", &[], "C <c@example.test>", "C", "c"), false);
+    }
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 10);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 3).await;
+    h.task.abort();
+    assert_eq!(unread(&store, "<a@x.test>"), Some(1));
+
+    // Meanwhile, on another device: read A, delete B.
+    {
+        let mut m = mailbox.lock();
+        m.msgs[0].flags.push("\\Seen".into());
+        m.msgs.remove(1);
+    }
+    let h2 = start(store.clone(), &cfg);
+    eventually("remote read applied", || unread(&store, "<a@x.test>") == Some(0)).await;
+    eventually("remote delete applied", || unread(&store, "<b@x.test>").is_none()).await;
+    assert_eq!(unread(&store, "<c@x.test>"), Some(1), "untouched mail stays");
+    h2.task.abort();
+}
+
+#[tokio::test]
+async fn uidvalidity_change_resyncs_flags_and_drops_vanished_mail() {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 1, ..Default::default() }));
+    {
+        let mut m = mailbox.lock();
+        m.add(email("<a@x.test>", &[], "A <a@example.test>", "A", "a"), false);
+        m.add(email("<b@x.test>", &[], "B <b@example.test>", "B", "b"), false);
+    }
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 10);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 2).await;
+    h.task.abort();
+
+    // The server renumbered everything: new validity, B is gone, A is now read.
+    {
+        let mut m = mailbox.lock();
+        m.validity = 2;
+        m.msgs.clear();
+        m.next_uid = 100;
+        let uid = m.add(email("<a@x.test>", &[], "A <a@example.test>", "A", "a"), true);
+        assert_eq!(uid, 101);
+    }
+    let h2 = start(store.clone(), &cfg);
+    eventually("flags resynced", || unread(&store, "<a@x.test>") == Some(0)).await;
+    eventually("vanished mail dropped", || unread(&store, "<b@x.test>").is_none()).await;
+    assert_eq!(store.sync_state("test-acct", CURSOR_UIDVALIDITY).unwrap().as_deref(), Some("2"));
+    h2.task.abort();
 }

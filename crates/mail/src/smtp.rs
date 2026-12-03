@@ -19,9 +19,9 @@ fn err<T>(msg: impl Into<String>) -> SmtpResult<T> {
     Err(SmtpError::Protocol(msg.into()))
 }
 
-/// Implicit TLS, or STARTTLS when the port is 587 (as in the Swift client).
+/// Implicit TLS only on 465 (SMTPS); 25, 587 and 2525 start in plaintext and upgrade with STARTTLS.
 pub fn security_for_port(port: u16) -> Security {
-    if port == 587 { Security::StartTls } else { Security::Tls }
+    if port == 465 { Security::Tls } else { Security::StartTls }
 }
 
 pub struct SmtpClient {
@@ -243,6 +243,14 @@ pub fn build_message(m: &OutgoingMessage<'_>, date: chrono::DateTime<chrono::Loc
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_port_465_is_implicit_tls() {
+        assert_eq!(security_for_port(465), Security::Tls);
+        for port in [25, 587, 2525] {
+            assert_eq!(security_for_port(port), Security::StartTls, "port {port}");
+        }
+    }
 
     #[test]
     fn stuffing() {

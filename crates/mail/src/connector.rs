@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use birdsong_core::{
@@ -10,7 +10,7 @@ use birdsong_core::{
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
-use crate::credentials::{CredentialResolver, ResolvedSecret, SecretStore};
+use crate::credentials::{CredentialResolver, NeedsReauth, ResolvedSecret, SecretStore};
 use crate::imap::{FetchedMessage, IdleEnd, ImapClient, uid_set};
 use crate::mime;
 use crate::net::Security;
@@ -24,9 +24,34 @@ const FETCH_CHUNK: u32 = 50;
 const IDLE_REFRESH: Duration = Duration::from_secs(8 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_SEEN_QUEUE: usize = 10_000;
+/// A session must stay up this long before a later drop starts the backoff over.
+const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// How often flags and deletions are reconciled with the server while connected.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Newest messages compared per reconcile pass.
+const RECONCILE_WINDOW: usize = 1000;
+/// Messages missing from the window that are checked individually per pass.
+const RECONCILE_VERIFY_MAX: usize = 200;
+/// Retry delay when only the user can fix the sign-in.
+const REAUTH_RETRY: Duration = Duration::from_secs(10 * 60);
 
 pub fn imap_security_for_port(port: u16) -> Security {
     if port == 143 { Security::StartTls } else { Security::Tls }
+}
+
+/// Whether a session has been up long enough to forget earlier failures.
+fn session_was_healthy(up_for: Duration) -> bool {
+    up_for >= HEALTHY_AFTER
+}
+
+fn backoff_delay(attempt: u32) -> Duration {
+    Duration::from_secs(2u64.pow(attempt.min(6)).min(60))
+}
+
+/// Gmail and Exchange Online file SMTP submissions in Sent themselves.
+fn server_saves_sent_copy(imap_host: &str) -> bool {
+    let host = imap_host.to_lowercase();
+    ["gmail.com", "googlemail.com", "office365.com", "outlook.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 pub struct ImapConnector {
@@ -79,8 +104,7 @@ impl ImapConnector {
         smtp.port_or(465)
     }
 
-    async fn connect_and_sync(&self, ctx: &Context) -> anyhow::Result<ImapClient> {
-        ctx.status(ConnectorState::Connecting, None);
+    async fn open_client(&self) -> anyhow::Result<ImapClient> {
         let auth = self.credentials.imap_auth().await?;
         let port = self.imap_port();
         let security = self.security.unwrap_or_else(|| imap_security_for_port(port));
@@ -89,6 +113,12 @@ impl ImapConnector {
             ResolvedSecret::Password(p) => client.login(&auth.username, p).await?,
             ResolvedSecret::AccessToken(t) => client.authenticate_oauth(&auth.username, t).await?,
         }
+        Ok(client)
+    }
+
+    async fn connect_and_sync(&self, ctx: &Context) -> anyhow::Result<ImapClient> {
+        ctx.status(ConnectorState::Connecting, None);
+        let mut client = self.open_client().await?;
         client.select(&self.mailbox).await?;
         ctx.status(ConnectorState::Live, None);
 
@@ -113,7 +143,77 @@ impl ImapConnector {
                 ctx.set_cursor(CURSOR_HTML_BACKFILL, "1");
             }
         }
+        // After a UIDVALIDITY change this is the full resync of what we already hold.
+        self.reconcile_quietly(&mut client, ctx).await;
         Ok(client)
+    }
+
+    async fn reconcile_quietly(&self, client: &mut ImapClient, ctx: &Context) {
+        if let Err(e) = self.reconcile(client, ctx).await {
+            tracing::warn!(account = %self.account.id, "imap: flag sync failed: {e:#}");
+        }
+    }
+
+    /// Pulls remote read state and deletions into the store for messages we already hold.
+    ///
+    /// Only the newest `RECONCILE_WINDOW` messages on each side are compared. A stored
+    /// message missing from the server window is removed only after the server confirms
+    /// no message has that id, so a window mismatch can never drop mail.
+    async fn reconcile(&self, client: &mut ImapClient, ctx: &Context) -> anyhow::Result<()> {
+        let store = ctx.store.clone();
+        let account_id = ctx.account_id.clone();
+        let held = tokio::task::spawn_blocking(move || store.inbound_read_states(&account_id, RECONCILE_WINDOW as i64)).await??;
+        if held.is_empty() {
+            return Ok(());
+        }
+        let validity = client.uid_validity.clone();
+        let mut all = client.uid_search("ALL").await?;
+        all.sort_unstable();
+        all.dedup();
+        let live: HashSet<u32> = all.iter().copied().collect();
+        let window = all.get(all.len().saturating_sub(RECONCILE_WINDOW)..).unwrap_or_default();
+
+        let mut server: HashMap<String, bool> = HashMap::new();
+        for chunk in window.chunks(FETCH_CHUNK as usize * 4) {
+            for f in client.fetch_headers(&uid_set(chunk)).await? {
+                let id = mime::parse(&f.source).message_id().unwrap_or_else(|| synthetic_id(&validity, f.uid));
+                server.insert(id, f.flags.iter().any(|x| x == "\\Seen"));
+            }
+        }
+        let pending: HashSet<String> = self.seen_queue.lock().iter().cloned().collect();
+
+        let mut vanished: Vec<String> = Vec::new();
+        let mut to_verify: Vec<&str> = Vec::new();
+        for (id, read) in &held {
+            if let Some(remote_read) = server.get(id) {
+                if remote_read != read && !pending.contains(id) {
+                    let (ctx, id, remote_read) = (ctx.clone(), id.clone(), *remote_read);
+                    tokio::task::spawn_blocking(move || ctx.set_read(&id, remote_read)).await?;
+                }
+            } else if id.starts_with("imap:") {
+                // Synthetic ids carry the UIDVALIDITY they were minted under; ones from an
+                // older validity can't be mapped to a UID, so they stay.
+                if let Some(uid) = synthetic_uid(id, &validity)
+                    && !all.is_empty()
+                    && !live.contains(&uid)
+                {
+                    vanished.push(id.clone());
+                }
+            } else {
+                to_verify.push(id);
+            }
+        }
+        for id in to_verify.into_iter().take(RECONCILE_VERIFY_MAX) {
+            let hits = client.uid_search(&format!("HEADER MESSAGE-ID {}", crate::imap::quote(id)?)).await?;
+            if hits.is_empty() {
+                vanished.push(id.to_string());
+            }
+        }
+        if !vanished.is_empty() {
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || vanished.iter().for_each(|id| ctx.redact(id))).await?;
+        }
+        Ok(())
     }
 
     async fn backfill_recent(&self, client: &mut ImapClient, ctx: &Context) -> anyhow::Result<()> {
@@ -202,10 +302,19 @@ impl ImapConnector {
 
     async fn session(&self, ctx: &Context, attempt: &mut u32) -> anyhow::Result<()> {
         let mut client = self.connect_and_sync(ctx).await?;
-        *attempt = 0;
-        let result = async {
+        let started = Instant::now();
+        let mut last_reconcile = started;
+        let result: anyhow::Result<()> = async {
             loop {
                 self.flush_seen(&mut client).await?;
+                if session_was_healthy(started.elapsed()) {
+                    // Healthy long enough that the next drop starts from a short delay.
+                    *attempt = 0;
+                }
+                if last_reconcile.elapsed() >= RECONCILE_INTERVAL {
+                    self.reconcile_quietly(&mut client, ctx).await;
+                    last_reconcile = Instant::now();
+                }
                 let (end, _) = client.idle(IDLE_REFRESH, &self.wake).await?;
                 match end {
                     IdleEnd::Activity | IdleEnd::Refresh => self.drain_new(&mut client, ctx).await?,
@@ -223,11 +332,31 @@ impl ImapConnector {
         }
         .await;
         client.close().await;
+        if result.is_err() && session_was_healthy(started.elapsed()) {
+            *attempt = 0;
+        }
         result
     }
 
     fn context(&self) -> anyhow::Result<Context> {
         self.ctx.lock().clone().ok_or_else(|| anyhow::anyhow!("{} is not connected yet", self.account.label))
+    }
+
+    /// Files a copy of an SMTP-sent message in the Sent mailbox (SPECIAL-USE `\\Sent`, else
+    /// "Sent"), over its own connection so the idle one is left alone.
+    async fn save_to_sent(&self, raw: &[u8]) -> anyhow::Result<()> {
+        if self.security.is_none() && server_saves_sent_copy(&self.imap.host) {
+            return Ok(());
+        }
+        let mut client = self.open_client().await?;
+        let result = async {
+            let mailbox = client.special_use_sent().await?.unwrap_or_else(|| "Sent".to_string());
+            client.append(&mailbox, "\\Seen", raw).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        client.logout().await;
+        result
     }
 
     async fn smtp_deliver(&self, smtp: &ServerConfig, recipients: &[String], message: &[u8]) -> anyhow::Result<()> {
@@ -299,8 +428,9 @@ impl Connector for ImapConnector {
                 tracing::warn!(account = %self.account.id, "imap: {e:#}");
                 ctx.status(ConnectorState::Error, Some(format!("{e:#}")));
                 attempt = attempt.saturating_add(1);
-                let delay = 2u64.pow(attempt.min(6)).min(60);
-                tokio::time::sleep(Duration::from_secs(delay)).await;
+                // A dead sign-in won't heal by retrying, so don't hammer the provider.
+                let delay = if e.downcast_ref::<NeedsReauth>().is_some() { REAUTH_RETRY } else { backoff_delay(attempt) };
+                tokio::time::sleep(delay).await;
             }
         }
     }
@@ -375,6 +505,10 @@ impl Connector for ImapConnector {
         };
 
         self.smtp_deliver(&smtp, &recipients, &raw).await?;
+        if let Err(e) = self.save_to_sent(&raw).await {
+            // The message is already on its way; a missing Sent copy must not fail the send.
+            tracing::warn!(account = %self.account.id, "could not save a copy to Sent: {e:#}");
+        }
 
         let echo = IncomingMessage {
             external_id: message_id,
@@ -425,6 +559,24 @@ impl Connector for ImapConnector {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_resets_only_after_a_healthy_session() {
+        assert!(!session_was_healthy(Duration::from_secs(1)));
+        assert!(!session_was_healthy(Duration::from_secs(59)));
+        assert!(session_was_healthy(Duration::from_secs(60)));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(6), Duration::from_secs(60));
+        assert_eq!(backoff_delay(40), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn gmail_and_exchange_keep_their_own_sent_copy() {
+        assert!(server_saves_sent_copy("imap.gmail.com"));
+        assert!(server_saves_sent_copy("outlook.office365.com"));
+        assert!(!server_saves_sent_copy("imap.fastmail.com"));
+        assert!(!server_saves_sent_copy("mail.notgmail.com"));
+    }
 
     #[test]
     fn reply_subjects() {

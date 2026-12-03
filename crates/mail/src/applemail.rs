@@ -487,14 +487,20 @@ end run";
         false
     }
 
+    /// Builds the osascript argv. The `--` stops osascript parsing user text (a
+    /// subject like "-hello") as one of its own options.
+    pub(super) fn osascript_argv(script: &str, args: &[&str]) -> Vec<String> {
+        let mut argv = vec!["-e".to_string(), script.to_string(), "--".to_string()];
+        argv.extend(args.iter().map(|a| (*a).to_string()));
+        argv
+    }
+
     async fn osascript(script: &str, args: &[&str]) -> anyhow::Result<()> {
         if cfg!(test) {
             bail!("Mail scripting is disabled in tests");
         }
         let out = tokio::process::Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(script)
-            .args(args)
+            .args(osascript_argv(script, args))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -524,6 +530,14 @@ end run";
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osascript_argv_puts_double_dash_before_user_text() {
+        let argv = script::osascript_argv(script::COMPOSE, &["-hello", "-body", "a@b.c", ""]);
+        let dd = argv.iter().position(|a| a == "--").unwrap();
+        assert_eq!(dd, 2);
+        assert!(argv.iter().position(|a| a == "-hello").unwrap() > dd);
+    }
 
     #[test]
     fn folders_from_mailbox_urls() {

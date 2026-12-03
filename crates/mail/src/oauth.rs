@@ -10,10 +10,22 @@ use tokio::net::TcpListener;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct OAuthError(pub String);
+pub struct OAuthError(pub String, pub bool);
+
+impl OAuthError {
+    fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into(), false)
+    }
+
+    /// True when the provider said the refresh token is dead (`invalid_grant`):
+    /// retrying with the same token can never work; the user has to reconnect.
+    pub fn is_invalid_grant(&self) -> bool {
+        self.1
+    }
+}
 
 fn oerr<T>(msg: impl Into<String>) -> Result<T, OAuthError> {
-    Err(OAuthError(msg.into()))
+    Err(OAuthError(msg.into(), false))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,20 +118,22 @@ impl OAuthClient {
     pub async fn authorize(&self, login_hint: Option<&str>, open: &UrlOpener) -> Result<OAuthTokens, OAuthError> {
         let verifier = random_url_safe(64);
         let challenge = code_challenge(&verifier);
+        let state = random_url_safe(32);
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
-            .map_err(|e| OAuthError(format!("could not open the sign-in listener: {e}")))?;
-        let port = listener.local_addr().map_err(|e| OAuthError(format!("listener has no port: {e}")))?.port();
+            .map_err(|e| OAuthError::new(format!("could not open the sign-in listener: {e}")))?;
+        let port = listener.local_addr().map_err(|e| OAuthError::new(format!("listener has no port: {e}")))?.port();
         let redirect_uri = format!("http://127.0.0.1:{port}");
 
         let mut url = url::Url::parse(&self.provider.authorization_endpoint)
-            .map_err(|_| OAuthError("could not build the authorization URL".into()))?;
+            .map_err(|_| OAuthError::new("could not build the authorization URL"))?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("client_id", &self.client_id)
                 .append_pair("redirect_uri", &redirect_uri)
                 .append_pair("response_type", "code")
                 .append_pair("scope", &self.provider.scope)
+                .append_pair("state", &state)
                 .append_pair("code_challenge", &challenge)
                 .append_pair("code_challenge_method", "S256")
                 .append_pair("access_type", "offline")
@@ -128,11 +142,11 @@ impl OAuthClient {
                 q.append_pair("login_hint", hint);
             }
         }
-        open(url.as_str()).map_err(|e| OAuthError(format!("could not open the browser: {e:#}")))?;
+        open(url.as_str()).map_err(|e| OAuthError::new(format!("could not open the browser: {e:#}")))?;
 
-        let code = tokio::time::timeout(self.redirect_timeout, await_code(listener))
+        let code = tokio::time::timeout(self.redirect_timeout, await_code(listener, &state))
             .await
-            .map_err(|_| OAuthError("timed out waiting for the browser redirect".into()))??;
+            .map_err(|_| OAuthError::new("timed out waiting for the browser redirect"))??;
         self.exchange(&code, &verifier, &redirect_uri).await
     }
 
@@ -175,9 +189,9 @@ impl OAuthClient {
             .body(body)
             .send()
             .await
-            .map_err(|e| OAuthError(format!("token request failed: {e}")))?;
+            .map_err(|e| OAuthError::new(format!("token request failed: {e}")))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| OAuthError(format!("token request failed: {e}")))?;
+        let bytes = resp.bytes().await.map_err(|e| OAuthError::new(format!("token request failed: {e}")))?;
         parse_token_response(status.is_success(), &bytes)
     }
 }
@@ -186,7 +200,9 @@ pub fn parse_token_response(success: bool, body: &[u8]) -> Result<OAuthTokens, O
     let json: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
     let s = |k: &str| json.get(k).and_then(|v| v.as_str()).map(String::from);
     if !success {
-        return oerr(s("error_description").or_else(|| s("error")).unwrap_or_else(|| "token request failed".into()));
+        let invalid_grant = s("error").as_deref() == Some("invalid_grant");
+        let msg = s("error_description").or_else(|| s("error")).unwrap_or_else(|| "token request failed".into());
+        return Err(OAuthError(msg, invalid_grant));
     }
     let Some(access_token) = s("access_token") else { return oerr("token response contained no access token") };
     let lifetime = json
@@ -239,27 +255,35 @@ pub fn xoauth2_initial_response(user: &str, access_token: &str) -> String {
 
 enum Redirect {
     Ignore,
+    /// A request to the loopback port whose `state` is not ours. Answered with an
+    /// error page, but the flow keeps waiting for the real redirect.
+    Reject,
     Done(Result<String, OAuthError>),
 }
 
-async fn await_code(listener: TcpListener) -> Result<String, OAuthError> {
+async fn await_code(listener: TcpListener, expected_state: &str) -> Result<String, OAuthError> {
     loop {
-        let (mut sock, _) = listener.accept().await.map_err(|e| OAuthError(format!("sign-in listener failed: {e}")))?;
+        let (mut sock, _) = listener.accept().await.map_err(|e| OAuthError::new(format!("sign-in listener failed: {e}")))?;
         let mut buf = vec![0u8; 8192];
         let n = match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf)).await {
             Ok(Ok(n)) => n,
             _ => continue,
         };
         let request = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
-        let outcome = parse_request(&request);
+        let outcome = parse_request(&request, expected_state);
         let body = match &outcome {
             Redirect::Ignore => {
                 let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                 continue;
             }
+            Redirect::Reject => {
+                "<html><body style=\"font-family:-apple-system;padding:3rem;text-align:center\">\
+                 <h2>Authorization failed</h2><p>This sign-in request did not start in Birdsong.</p></body></html>"
+                    .to_string()
+            }
             Redirect::Done(Ok(_)) => {
                 "<html><body style=\"font-family:-apple-system;padding:3rem;text-align:center\">\
-                 <h2>Omnibox is connected</h2><p>You can close this tab.</p></body></html>"
+                 <h2>Birdsong is connected</h2><p>You can close this tab.</p></body></html>"
                     .to_string()
             }
             Redirect::Done(Err(e)) => format!(
@@ -284,7 +308,7 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn parse_request(request: &str) -> Redirect {
+fn parse_request(request: &str, expected_state: &str) -> Redirect {
     let Some(path) = request.lines().next().and_then(|l| l.split(' ').nth(1)) else {
         return Redirect::Done(oerr("could not read the redirect request"));
     };
@@ -295,6 +319,9 @@ fn parse_request(request: &str) -> Redirect {
         return Redirect::Ignore;
     }
     let get = |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+    if get("state").as_deref() != Some(expected_state) {
+        return Redirect::Reject;
+    }
     if let Some(e) = get("error") {
         return Redirect::Done(oerr(format!("the authorization was declined ({e})")));
     }
@@ -343,10 +370,27 @@ mod tests {
 
     #[test]
     fn redirect_parsing() {
-        assert!(matches!(parse_request("GET /?code=abc&scope=x HTTP/1.1\r\n"), Redirect::Done(Ok(c)) if c == "abc"));
-        assert!(matches!(parse_request("GET /favicon.ico HTTP/1.1\r\n"), Redirect::Ignore));
-        assert!(matches!(parse_request("GET /?error=access_denied HTTP/1.1\r\n"), Redirect::Done(Err(_))));
-        assert!(matches!(parse_request(""), Redirect::Done(Err(_))));
+        let p = |r: &str| parse_request(r, "st");
+        assert!(matches!(p("GET /?code=abc&state=st&scope=x HTTP/1.1\r\n"), Redirect::Done(Ok(c)) if c == "abc"));
+        assert!(matches!(p("GET /favicon.ico HTTP/1.1\r\n"), Redirect::Ignore));
+        assert!(matches!(p("GET /?error=access_denied&state=st HTTP/1.1\r\n"), Redirect::Done(Err(_))));
+        assert!(matches!(p(""), Redirect::Done(Err(_))));
+    }
+
+    #[test]
+    fn redirect_with_wrong_or_missing_state_is_rejected() {
+        let p = |r: &str| parse_request(r, "st");
+        assert!(matches!(p("GET /?code=abc&state=evil HTTP/1.1\r\n"), Redirect::Reject));
+        assert!(matches!(p("GET /?code=abc HTTP/1.1\r\n"), Redirect::Reject));
+        assert!(matches!(p("GET /?error=access_denied HTTP/1.1\r\n"), Redirect::Reject));
+    }
+
+    #[test]
+    fn invalid_grant_is_flagged() {
+        let e = parse_token_response(false, br#"{"error":"invalid_grant","error_description":"Token revoked"}"#).unwrap_err();
+        assert!(e.is_invalid_grant());
+        let e = parse_token_response(false, br#"{"error":"temporarily_unavailable"}"#).unwrap_err();
+        assert!(!e.is_invalid_grant());
     }
 
     #[tokio::test]
@@ -393,15 +437,22 @@ mod tests {
             let url = url::Url::parse(u)?;
             let redirect = url.query_pairs().find(|(k, _)| k == "redirect_uri").map(|(_, v)| v.into_owned()).unwrap();
             assert!(url.query_pairs().any(|(k, v)| k == "code_challenge_method" && v == "S256"));
+            let state = url.query_pairs().find(|(k, _)| k == "state").map(|(_, v)| v.into_owned()).unwrap();
+            assert!(state.len() >= 32);
             tokio::spawn(async move {
                 let addr = redirect.trim_start_matches("http://").to_string();
                 let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
                 s.write_all(b"GET /favicon.ico HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
-                s.write_all(b"GET /?code=the-code HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+                s.write_all(b"GET /?code=forged&state=wrong HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+                let mut forged = String::new();
+                let _ = s.read_to_string(&mut forged).await;
+                assert!(forged.contains("did not start in Birdsong"));
+                let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                s.write_all(format!("GET /?code=the-code&state={state} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
                 let mut out = String::new();
                 let _ = s.read_to_string(&mut out).await;
-                assert!(out.contains("Omnibox is connected"));
+                assert!(out.contains("Birdsong is connected"));
             });
             Ok(())
         });
@@ -411,6 +462,7 @@ mod tests {
         assert_eq!(tokens.email.as_deref(), Some("new@example.test"));
         let request = server.await.unwrap();
         assert!(request.contains("code=the-code"));
+        assert!(!request.contains("forged"));
         assert!(request.contains("client_secret=sec%20ret"));
         assert!(request.contains("grant_type=authorization_code"));
     }

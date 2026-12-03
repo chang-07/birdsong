@@ -129,12 +129,21 @@ pub fn imap_auth(cfg: &AccountConfig) -> Res<Auth> {
                 .as_deref()
                 .ok_or_else(|| CliError(format!("account \"{}\" has no OAuth client id", cfg.label)))?;
             let refresh_key = secrets::key(&cfg.id, Purpose::OauthRefresh);
+            // Same lock the app takes: Microsoft and Fastmail rotate refresh tokens, so two
+            // processes refreshing with the same one would make the second fail. Read the
+            // token only once the lock is held.
+            let _lock = birdsong_mail::refresh_lock::acquire_blocking(&birdsong_core::paths::support_dir()).ok();
             let rt = secret(&refresh_key)
                 .ok_or_else(|| CliError(format!("\"{}\" is not signed in — open Accounts and reconnect", cfg.label)))?;
             let cs = secret(&secrets::key(&cfg.id, Purpose::OauthClientSecret));
             let tokens = refresh(named(cfg.oauth_provider.as_deref()), client_id, cs.as_deref(), &rt)?;
-            if let Some(rotated) = tokens.refresh_token.as_ref().filter(|r| **r != rt) {
-                let _ = secrets::set(&refresh_key, rotated);
+            if let Some(rotated) = tokens.refresh_token.as_ref().filter(|r| **r != rt)
+                && let Err(e) = secrets::set(&refresh_key, rotated)
+            {
+                return Err(CliError(format!(
+                    "could not save the renewed sign-in for \"{}\" ({e}) — open Accounts and reconnect",
+                    cfg.label
+                )));
             }
             Ok(Auth { username: imap.user.clone(), secret: Secret::AccessToken(tokens.access_token) })
         }
