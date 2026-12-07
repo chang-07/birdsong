@@ -69,6 +69,11 @@ impl Cache {
         self.media.insert(ix);
     }
 
+    /// Older messages were put in front of the thread: every index moves down.
+    pub fn shift(&mut self, by: usize) {
+        self.media = self.media.iter().map(|ix| ix + by).collect();
+    }
+
     pub fn forget_from(&mut self, ix: usize) {
         self.media.split_off(&ix);
     }
