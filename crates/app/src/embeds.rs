@@ -373,6 +373,12 @@ async fn fetch_image(c: &reqwest::Client, u: &str, dir: &std::path::Path) -> Opt
         return None;
     }
     let format = crate::avatar::format_of(&bytes)?;
+    // Previews are drawn at most 320 pt wide; keep a 640 px copy, not the original.
+    let (bytes, format) = if format == ImageFormat::Gif {
+        (bytes, format)
+    } else {
+        tokio::task::spawn_blocking(move || shrink_preview(bytes, format)).await.ok()?
+    };
     let ext = match format {
         ImageFormat::Jpeg => "jpg",
         ImageFormat::Gif => "gif",
@@ -384,6 +390,28 @@ async fn fetch_image(c: &reqwest::Client, u: &str, dir: &std::path::Path) -> Opt
     let path = dir.join(format!("{}.{ext}", key(u)));
     birdsong_core::storage::write_private(&path, &bytes).ok()?;
     Some(path)
+}
+
+pub const PREVIEW_PX: u32 = 640;
+
+/// Re-encodes `bytes` at most `PREVIEW_PX` on its longer side (PNG if it has alpha,
+/// JPEG otherwise). Returns the input unchanged if it is small or won't decode.
+fn shrink_preview(bytes: Vec<u8>, format: ImageFormat) -> (Vec<u8>, ImageFormat) {
+    let Ok(img) = image::load_from_memory(&bytes) else { return (bytes, format) };
+    if img.width() <= PREVIEW_PX && img.height() <= PREVIEW_PX {
+        return (bytes, format);
+    }
+    let small = img.resize(PREVIEW_PX, PREVIEW_PX, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(Vec::new());
+    let encoded = if small.color().has_alpha() {
+        small.write_to(&mut out, image::ImageFormat::Png).map(|()| ImageFormat::Png)
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88).encode_image(&small.to_rgb8()).map(|()| ImageFormat::Jpeg)
+    };
+    match encoded {
+        Ok(f) => (out.into_inner(), f),
+        Err(_) => (bytes, format),
+    }
 }
 
 fn cached_image(dir: &std::path::Path, u: &str) -> Option<PathBuf> {
