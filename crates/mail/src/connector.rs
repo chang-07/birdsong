@@ -257,7 +257,7 @@ impl ImapConnector {
         while start <= total {
             let end = start.saturating_add(FETCH_CHUNK - 1);
             let range = if end >= total { format!("{start}:*") } else { format!("{start}:{end}") };
-            let fetched = client.fetch(&range, false).await?;
+            let fetched = client.fetch_lean(&range, false).await?;
             self.deliver(ctx, fetched).await?;
             if end >= total {
                 break;
@@ -273,7 +273,7 @@ impl ImapConnector {
         uids.sort_unstable();
         uids.dedup();
         for chunk in uids.chunks(FETCH_CHUNK as usize) {
-            let fetched = client.fetch(&uid_set(chunk), true).await?;
+            let fetched = client.fetch_lean(&uid_set(chunk), true).await?;
             self.deliver(ctx, fetched).await?;
         }
         Ok(())
@@ -427,7 +427,7 @@ impl ImapConnector {
 }
 
 pub fn convert(item: &FetchedMessage, account: &Account, uid_validity: &str) -> IncomingMessage {
-    let email = mime::parse(&item.source);
+    let email = if item.lean { mime::parse_lean(&item.source) } else { mime::parse(&item.source) };
     let message_id = email.message_id().unwrap_or_else(|| synthetic_id(uid_validity, item.uid));
     let sender = email.from();
     let sender_handle = sender.as_ref().map(|s| s.address.to_lowercase()).unwrap_or_else(|| "unknown".into());
@@ -654,6 +654,7 @@ mod tests {
             uid: 42,
             flags: vec![],
             source: b"From: A <a@example.test>\r\nSubject: hi\r\n\r\nbody\r\n".to_vec(),
+            lean: false,
         };
         let m = convert(&item, &account, "7");
         assert_eq!(m.external_id, "imap:7:42");

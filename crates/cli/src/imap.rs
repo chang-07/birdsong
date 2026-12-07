@@ -179,6 +179,7 @@ mod tests {
         let line = ImapLine {
             text: "* 3 FETCH (UID 12 FLAGS (\\Seen $Junk) RFC822.SIZE 9000 BODY[HEADER.FIELDS (FROM SUBJECT)]  BODY[TEXT]<0> )".into(),
             literals: vec![b"Subject: hi\r\n\r\n".to_vec(), b"body".to_vec()],
+            ..Default::default()
         };
         let p = parse_peek(line).unwrap();
         assert_eq!((p.uid, p.size, p.flags.clone()), (12, Some(9000), vec!["\\Seen".to_string(), "$Junk".to_string()]));
@@ -189,16 +190,17 @@ mod tests {
         let line = ImapLine {
             text: "* 1 FETCH (UID 5 FLAGS () BODY[TEXT]<0> \"\" BODY[HEADER.FIELDS (FROM)] )".into(),
             literals: vec![b"From: a@b.c\r\n\r\n".to_vec()],
+            ..Default::default()
         };
         let p = parse_peek(line).unwrap();
         assert!(p.flags.is_empty() && p.text.is_empty());
         assert_eq!(p.header, b"From: a@b.c\r\n\r\n");
 
-        let line = ImapLine { text: "* 1 FETCH (UID 6 BODY[HEADER.FIELDS (FROM)] NIL BODY[TEXT]<0> )".into(), literals: vec![b"x".to_vec()] };
+        let line = ImapLine { text: "* 1 FETCH (UID 6 BODY[HEADER.FIELDS (FROM)] NIL BODY[TEXT]<0> )".into(), literals: vec![b"x".to_vec()], ..Default::default() };
         let p = parse_peek(line).unwrap();
         assert!(p.header.is_empty());
         assert_eq!(p.text, b"x");
-        assert!(parse_peek(ImapLine { text: "* 2 EXISTS".into(), literals: vec![] }).is_none());
+        assert!(parse_peek(ImapLine { text: "* 2 EXISTS".into(), ..Default::default() }).is_none());
     }
 
     #[test]
