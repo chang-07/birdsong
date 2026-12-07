@@ -13,6 +13,7 @@ mod embeds;
 #[cfg(feature = "snapshot")]
 mod fixtures;
 mod format;
+mod image_lru;
 mod keymap;
 mod keys;
 mod media;

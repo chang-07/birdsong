@@ -53,12 +53,14 @@ impl Log {
         let wall = self.last_at.elapsed().as_secs_f64();
         let cpu_ms = now.cpu_us.saturating_sub(self.last.cpu_us) as f64 / 1e3;
         let line = format!(
-            "{{\"phase\":\"{name}\",\"t\":{:.2},\"footprint_mb\":{:.1},\"peak_mb\":{:.1},\"cpu_ms\":{cpu_ms:.1},\"cpu_pct\":{:.2},\"wakeups_per_s\":{:.1}{extra}}}\n",
+            "{{\"phase\":\"{name}\",\"t\":{:.2},\"footprint_mb\":{:.1},\"peak_mb\":{:.1},\"cpu_ms\":{cpu_ms:.1},\"cpu_pct\":{:.2},\"wakeups_per_s\":{:.1},\"images_mb\":{:.1},\"images\":{}{extra}}}\n",
             self.start.elapsed().as_secs_f64(),
             now.footprint as f64 / 1048576.0,
             now.peak as f64 / 1048576.0,
             cpu_ms / 10.0 / wall.max(1e-3),
             now.wakeups.saturating_sub(self.last.wakeups) as f64 / wall.max(1e-3),
+            crate::image_lru::HELD.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
+            crate::image_lru::COUNT.load(std::sync::atomic::Ordering::Relaxed),
         );
         eprint!("bench {line}");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.out) {

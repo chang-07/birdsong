@@ -94,6 +94,8 @@ pub struct Workspace {
     list_width: f32,
     drag_origin: Option<(f32, f32)>,
     assistant_view: Entity<crate::assistant::AssistantView>,
+    /// Every image in the window loads through this, so decoded images are bounded.
+    images: Entity<crate::image_lru::ImageLru>,
     _subs: Vec<Subscription>,
 }
 
@@ -193,7 +195,9 @@ impl Workspace {
             let m = model.read(cx);
             !m.is_loaded() && m.selected.is_none()
         };
+        let images = crate::image_lru::ImageLru::new(crate::image_lru::BUDGET, cx);
         Self {
+            images,
             model,
             search,
             composer,
@@ -710,6 +714,7 @@ impl Render for Workspace {
             Mode::Assistant => self.assistant_view.clone().into_any_element(),
         };
         div()
+            .image_cache(self.images.clone())
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus)
