@@ -48,6 +48,7 @@ workspace = true
 
 [features]
 snapshot = ["dep:gpui-pre", "dep:gpui-pre-macos"]
+bench = []
 
 [dependencies.image]
 version = "0.25"

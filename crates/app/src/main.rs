@@ -4,6 +4,8 @@ mod agent;
 mod avatar;
 mod bubble;
 mod background;
+#[cfg(feature = "bench")]
+mod bench;
 mod calendar;
 mod companion;
 mod components;
@@ -269,6 +271,10 @@ fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
         #[cfg(feature = "snapshot")]
         if first && let Ok(dir) = std::env::var("BIRDSONG_SNAPSHOT_DIR") {
             snapshot::run(dir.into(), window.window_handle(), view.clone(), model.clone(), cx);
+        }
+        #[cfg(feature = "bench")]
+        if first && let Ok(out) = std::env::var("BIRDSONG_BENCH_OUT") {
+            bench::run(out.into(), window.window_handle(), model.clone(), cx);
         }
         let _ = first;
         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
