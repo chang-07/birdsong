@@ -124,6 +124,30 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             refresh(cx);
             wait(200).await;
             shot("2-mention-picked", cx);
+            let keys = |list: &'static [&'static str], cx: &mut AsyncApp| {
+                for key in list {
+                    let _ = window.update(cx, |_, w, cx| {
+                        if let Ok(k) = Keystroke::parse(key) {
+                            w.dispatch_keystroke(k, cx);
+                        }
+                    });
+                }
+            };
+            let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.type_for_snapshot("so sad ", w, cx)));
+            keys(&["shift-;->:", "s->s", "o->o"], cx);
+            wait(200).await;
+            refresh(cx);
+            wait(200).await;
+            shot("2-emoji", cx);
+            keys(&["b->b", "shift-;->:", "space-> ", "shift-;->:", "f->f", "i->i"], cx);
+            wait(150).await;
+            keys(&["enter"], cx);
+            wait(150).await;
+            let typed = ws.read_with(cx, |ws, cx| ws.composer_text(cx));
+            eprintln!("EMOJI composer after typing: {typed:?}");
+            refresh(cx);
+            wait(200).await;
+            shot("2-emoji-picked", cx);
             let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.type_for_snapshot("", w, cx)));
             if let Some(id) = first_chat.clone() {
                 model.update(cx, |m, cx| m.select(&id, cx));
