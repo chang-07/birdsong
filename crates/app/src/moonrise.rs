@@ -56,7 +56,18 @@ pub struct Sky {
     energy: f64,
     rng: u64,
     bayer: Vec<f32>,
-    image: Option<Arc<RenderImage>>,
+    line: Vec<u8>,
+    grid_line: Vec<u8>,
+    painted: Option<Painted>,
+}
+
+type PaintKey = (u32, u32, u32, u64, u64, bool);
+
+pub struct Painted {
+    key: PaintKey,
+    pub image: Arc<RenderImage>,
+    pub width: usize,
+    pub height: usize,
 }
 
 pub struct Frame {
@@ -85,7 +96,9 @@ impl Sky {
             energy: 0.,
             rng: 0x9E37_79B9_7F4A_7C15,
             bayer: bayer(),
-            image: None,
+            line: vec![],
+            grid_line: vec![],
+            painted: None,
         }
     }
 
@@ -271,48 +284,70 @@ impl Sky {
         }
     }
 
-    fn shade(&self, dark: bool, k: usize) -> Frame {
+    fn shade(&mut self, dark: bool, k: usize) -> Frame {
         let bg: [f32; 3] = if dark { [6., 6., 8.] } else { [250., 250., 250.] };
         let ink: [f32; 3] = if dark { [228., 228., 228.] } else { [72., 72., 78.] };
         let grid_rgb: f32 = if dark { 0. } else { 255. };
         let levels = 4f32;
         let grid = k >= 4;
+        let blend = |v: f32| (v * 0.4 + grid_rgb * 0.6) as u8;
+        let palette: [([u8; 4], [u8; 4]); 5] = std::array::from_fn(|level| {
+            let shade = level as f32 / levels * 0.85;
+            let r = bg[0] + (ink[0] - bg[0]) * shade;
+            let g = bg[1] + (ink[1] - bg[1]) * shade;
+            let b = bg[2] + (ink[2] - bg[2]) * shade;
+            ([b as u8, g as u8, r as u8, 255], [blend(b), blend(g), blend(r), 255])
+        });
         let (cols, rows) = (self.cols, self.rows);
         let width = cols * k;
         let stride = width * 4;
-        let mut pixels = vec![255u8; stride * rows * k];
-        let mut line = vec![255u8; stride];
-        let mut grid_line = vec![255u8; stride];
-        let mut out_rows = pixels.chunks_exact_mut(stride);
-        let blend = |v: f32| (v * 0.4 + grid_rgb * 0.6) as u8;
-        for (y, row) in self.buf.chunks_exact(cols).enumerate() {
+        let Self { buf, bayer, line, grid_line, .. } = self;
+        line.resize(stride, 255);
+        grid_line.resize(stride, 255);
+        let mut pixels = Vec::with_capacity(stride * rows * k);
+        for (y, row) in buf.chunks_exact(cols).enumerate() {
+            let dither = bayer.get((y & 7) * 8..(y & 7) * 8 + 8).unwrap_or_default();
             for (x, (v, (px, gpx))) in row.iter().zip(line.chunks_exact_mut(k * 4).zip(grid_line.chunks_exact_mut(k * 4))).enumerate() {
-                let mut shade = 0f32;
-                if *v > 0. {
-                    let b = self.bayer.get((y & 7) * 8 + (x & 7)).copied().unwrap_or(0.5);
-                    shade = (v * levels + b).floor().min(levels) / levels * 0.85;
+                let level = if *v > 0. { (v * levels + dither.get(x & 7).copied().unwrap_or(0.5)).floor().min(levels) as usize } else { 0 };
+                let (fill, edge) = palette.get(level).copied().unwrap_or_default();
+                let cell = px.as_chunks_mut::<4>().0;
+                cell.fill(fill);
+                if grid && x + 1 < cols
+                    && let Some(last) = cell.last_mut()
+                {
+                    *last = edge;
                 }
-                let rgb = [0, 1, 2].map(|i| bg.get(i).copied().unwrap_or(0.) + (ink.get(i).copied().unwrap_or(0.) - bg.get(i).copied().unwrap_or(0.)) * shade);
-                let [r, g, b] = rgb;
-                let last_col = grid && x + 1 < cols;
-                for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let edge = last_col && i + 1 == k;
-                    let (pr, pg, pb) = if edge { (blend(r), blend(g), blend(b)) } else { (r as u8, g as u8, b as u8) };
-                    *p = [pb, pg, pr, 255];
-                }
-                for p in gpx.as_chunks_mut::<4>().0 {
-                    *p = [blend(b), blend(g), blend(r), 255];
-                }
+                gpx.as_chunks_mut::<4>().0.fill(edge);
             }
             let last_row = grid && y + 1 < rows;
             for py in 0..k {
-                if let Some(dst) = out_rows.next() {
-                    dst.copy_from_slice(if last_row && py + 1 == k { &grid_line } else { &line });
-                }
+                pixels.extend_from_slice(if last_row && py + 1 == k { grid_line } else { line });
             }
         }
         Frame { pixels, width, height: rows * k }
     }
+
+    pub fn paint(&mut self, width_px: f32, height_px: f32, scale: f32, t: f64, target: f64, dark: bool) -> Option<(&Painted, Option<Arc<RenderImage>>)> {
+        let key = (width_px.to_bits(), height_px.to_bits(), scale.to_bits(), t.to_bits(), target.to_bits(), dark);
+        let mut stale = None;
+        if self.painted.as_ref().is_none_or(|p| p.key != key) {
+            let frame = self.render(width_px, height_px, scale, t, target, dark)?;
+            let buffer = image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, frame.pixels)?;
+            let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+            stale = self.painted.replace(Painted { key, image, width: frame.width, height: frame.height }).map(|p| p.image);
+        }
+        self.painted.as_ref().map(|p| (p, stale))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn reduce_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn reduce_motion() -> bool {
+    false
 }
 
 pub fn background(sky: Rc<RefCell<Sky>>, time: f64, energy: f64, dark: bool) -> impl IntoElement {
@@ -323,13 +358,10 @@ pub fn background(sky: Rc<RefCell<Sky>>, time: f64, energy: f64, dark: bool) -> 
             let w = bounds.size.width.to_f64() as f32 * scale;
             let h = bounds.size.height.to_f64() as f32 * scale;
             let mut sky = sky.borrow_mut();
-            let Some(frame) = sky.render(w, h, scale, time, energy, dark) else { return };
-            let (fw, fh) = (frame.width, frame.height);
-            let Some(buffer) = image::RgbaImage::from_raw(fw as u32, fh as u32, frame.pixels) else { return };
-            let render = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
-            let image_bounds = Bounds::new(bounds.origin, size(px(fw as f32 / scale), px(fh as f32 / scale)));
-            let _ = window.paint_image(bounds, image_bounds, Corners::default(), render.clone(), 0, false);
-            if let Some(old) = sky.image.replace(render) {
+            let Some((painted, stale)) = sky.paint(w, h, scale, time, energy, dark) else { return };
+            let image_bounds = Bounds::new(bounds.origin, size(px(painted.width as f32 / scale), px(painted.height as f32 / scale)));
+            let _ = window.paint_image(bounds, image_bounds, Corners::default(), painted.image.clone(), 0, false);
+            if let Some(old) = stale {
                 let _ = window.drop_image(old);
             }
         },
@@ -355,6 +387,38 @@ mod tests {
             assert!(f.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 100));
         }
         assert!(sky.render(5., 5., 2., 14., 0., true).is_none());
+    }
+
+    #[test]
+    fn a_still_sky_reuses_its_image() {
+        let mut sky = Sky::new();
+        let first = sky.paint(800., 600., 2., 14., 0., true).map(|(p, stale)| (p.image.clone(), stale.is_none()));
+        let again = sky.paint(800., 600., 2., 14., 0., true).map(|(p, stale)| (p.image.clone(), stale.is_none()));
+        let moved = sky.paint(800., 600., 2., 14.1, 0., true).map(|(p, stale)| (p.image.clone(), stale.is_some()));
+        assert!(matches!((&first, &again, &moved), (Some((_, true)), Some((_, true)), Some((_, true)))));
+        if let (Some((a, _)), Some((b, _)), Some((c, _))) = (first, again, moved) {
+            assert!(Arc::ptr_eq(&a, &b));
+            assert!(!Arc::ptr_eq(&a, &c));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sky_frame() {
+        let mut sky = Sky::new();
+        let n = 120;
+        let t = std::time::Instant::now();
+        let mut bytes = 0;
+        for i in 0..n {
+            bytes += sky.paint(2880., 1800., 2., 14. + i as f64 / 15., 0., true).map_or(0, |(p, _)| p.width * p.height * 4);
+        }
+        let animated = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            bytes += sky.paint(2880., 1800., 2., 99., 0., true).map_or(0, |(p, _)| p.width);
+        }
+        let still = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+        eprintln!("sky 2880x1800: animated {animated:.2} ms/frame, still {still:.4} ms/frame ({bytes})");
     }
 
     #[test]

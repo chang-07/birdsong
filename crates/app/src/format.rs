@@ -38,9 +38,6 @@ pub fn day_heading(ms: i64) -> String {
     }
 }
 
-pub fn same_day(a: i64, b: i64) -> bool {
-    match (local(a), local(b)) {
-        (Some(x), Some(y)) => x.date_naive() == y.date_naive(),
-        _ => false,
-    }
+pub fn day(ms: i64) -> Option<i32> {
+    local(ms).map(|t| t.date_naive().num_days_from_ce())
 }

@@ -2,6 +2,7 @@ mod accounts;
 mod assistant;
 mod agent;
 mod avatar;
+mod bubble;
 mod background;
 mod calendar;
 mod companion;
