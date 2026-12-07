@@ -26,7 +26,7 @@ fi
 rsync -a --delete --exclude /target --exclude /bench-results --exclude /.build --exclude '*.app' \
     --exclude /video --exclude /.git "$ROOT/" "$HOST:$BASE/src/$NAME/"
 ARGS=$(printf '%q ' "$@")
-ssh "$HOST" "cd \"\$HOME/$BASE/src/$NAME\" && CARGO_TARGET_DIR=\"\$HOME/$BASE/target-$NAME\" \$HOME/.cargo/bin/cargo $ARGS"
+ssh "$HOST" "cd \"\$HOME/$BASE/src/$NAME\" && CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_TARGET_DIR=\"\$HOME/$BASE/target-$NAME\" \$HOME/.cargo/bin/cargo $ARGS"
 for p in ${=M2_PULL:-}; do
     mkdir -p "$ROOT/target/m2/${p:h}"
     rsync -a "$HOST:$BASE/target/$p" "$ROOT/target/m2/$p"
