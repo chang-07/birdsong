@@ -38,6 +38,98 @@ struct Mailbox {
     appended: Vec<(String, String, Vec<u8>)>,
     refuse_append: bool,
     sent_bytes: usize,
+    /// Answer BODYSTRUCTURE with BAD, like a server that lacks it.
+    no_bodystructure: bool,
+}
+
+/// One MIME part of a test message, split the way an IMAP server would.
+struct Node {
+    header: Vec<u8>,
+    body: Vec<u8>,
+    ctype: String,
+    params: Vec<(String, String)>,
+    disposition: Option<(String, Vec<(String, String)>)>,
+    encoding: String,
+    children: Vec<Node>,
+}
+
+fn header_params(value: &str) -> (String, Vec<(String, String)>) {
+    let mut parts = value.split(';');
+    let head = parts.next().unwrap_or_default().trim().to_lowercase();
+    let params = parts
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().trim_matches('"').to_string()))
+        .collect();
+    (head, params)
+}
+
+fn node(raw: &[u8], default_type: &str) -> Node {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |i| i + 4);
+    let (header, body) = (raw[..split].to_vec(), raw[split.min(raw.len())..].to_vec());
+    let headers = crate::mime::parse_headers(&header);
+    let get = |n: &str| headers.get(n).and_then(|v| v.last()).cloned();
+    let (ctype, params) = get("content-type").map_or((default_type.to_string(), vec![]), |v| header_params(&v));
+    let disposition = get("content-disposition").map(|v| header_params(&v));
+    let encoding = get("content-transfer-encoding").unwrap_or_else(|| "7bit".into()).to_lowercase();
+    let mut children = vec![];
+    if ctype.starts_with("multipart/") {
+        let boundary = params.iter().find(|(k, _)| k == "boundary").map(|(_, v)| v.clone()).unwrap();
+        let delim = format!("--{boundary}");
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let segments: Vec<&str> = text.split(&delim).collect();
+        for seg in &segments[1..] {
+            if seg.starts_with("--") {
+                break;
+            }
+            let seg = seg.strip_prefix("\r\n").unwrap_or(seg);
+            let seg = seg.strip_suffix("\r\n").unwrap_or(seg);
+            children.push(node(seg.as_bytes(), "text/plain"));
+        }
+    }
+    Node { header, body, ctype, params, disposition, encoding, children }
+}
+
+fn quoted_params(p: &[(String, String)]) -> String {
+    if p.is_empty() {
+        return "NIL".into();
+    }
+    format!("({})", p.iter().map(|(k, v)| format!("\"{}\" \"{v}\"", k.to_uppercase())).collect::<Vec<_>>().join(" "))
+}
+
+fn bodystructure(n: &Node) -> String {
+    let (ty, sub) = n.ctype.split_once('/').unwrap();
+    if !n.children.is_empty() {
+        let kids: String = n.children.iter().map(bodystructure).collect();
+        return format!("({kids} \"{}\" {} NIL NIL NIL)", sub.to_uppercase(), quoted_params(&n.params));
+    }
+    let lines = if ty == "text" { format!(" {}", n.body.split(|b| *b == b'\n').count()) } else { String::new() };
+    let dsp = n.disposition.as_ref().map_or("NIL".into(), |(d, p)| format!("(\"{}\" {})", d.to_uppercase(), quoted_params(p)));
+    format!(
+        "(\"{}\" \"{}\" {} NIL NIL \"{}\" {}{lines} NIL {dsp} NIL NIL)",
+        ty.to_uppercase(),
+        sub.to_uppercase(),
+        quoted_params(&n.params),
+        n.encoding.to_uppercase(),
+        n.body.len()
+    )
+}
+
+fn sections(n: &Node, prefix: &str, out: &mut std::collections::HashMap<String, Vec<u8>>) {
+    for (i, c) in n.children.iter().enumerate() {
+        let s = if prefix.is_empty() { (i + 1).to_string() } else { format!("{prefix}.{}", i + 1) };
+        out.insert(format!("{s}.MIME"), c.header.clone());
+        out.insert(s.clone(), c.body.clone());
+        sections(c, &s, out);
+    }
+}
+
+/// BODYSTRUCTURE and the fetchable sections of a raw test message.
+fn structure(raw: &[u8]) -> (String, std::collections::HashMap<String, Vec<u8>>) {
+    let root = node(raw, "text/plain");
+    let mut out = std::collections::HashMap::new();
+    out.insert("HEADER".to_string(), root.header.clone());
+    sections(&root, "", &mut out);
+    (bodystructure(&root), out)
 }
 
 impl Mailbox {
@@ -119,7 +211,25 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                             } else {
                                 s.msgs.get((n as usize).wrapping_sub(1)).map(|m| (n as usize - 1, m))
                             };
-                            if let (Some((i, m)), true) = (found, upper.contains("HEADER.FIELDS")) {
+                            if let (Some((i, m)), true) = (found, upper.contains("BODYSTRUCTURE")) {
+                                if s.no_bodystructure {
+                                    continue;
+                                }
+                                let (bs, _) = structure(&m.raw);
+                                out.extend(
+                                    format!("* {} FETCH (UID {} FLAGS ({}) BODYSTRUCTURE {bs})\r\n", i + 1, m.uid, m.flags.join(" "))
+                                        .bytes(),
+                                );
+                            } else if let (Some((i, m)), true) = (found, upper.contains("BODY.PEEK[") && !upper.contains("BODY.PEEK[]") && !upper.contains("HEADER.FIELDS")) {
+                                let (_, sections) = structure(&m.raw);
+                                out.extend(format!("* {} FETCH (UID {}", i + 1, m.uid).bytes());
+                                for name in rest.split("BODY.PEEK[").skip(1).filter_map(|x| x.split(']').next()) {
+                                    let data = sections.get(name).cloned().unwrap_or_default();
+                                    out.extend(format!(" BODY[{name}] {{{}}}\r\n", data.len()).bytes());
+                                    out.extend(data);
+                                }
+                                out.extend(b")\r\n");
+                            } else if let (Some((i, m)), true) = (found, upper.contains("HEADER.FIELDS")) {
                                 let text = String::from_utf8_lossy(&m.raw).into_owned();
                                 let mut header: String = text
                                     .split("\r\n")
@@ -152,7 +262,12 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                                 out.extend(b")\r\n");
                             }
                         }
-                        out.extend(format!("{tag} OK fetched\r\n").bytes());
+                        if upper.contains("BODYSTRUCTURE") && s.no_bodystructure {
+                            out.clear();
+                            out.extend(format!("{tag} BAD BODYSTRUCTURE not supported\r\n").bytes());
+                        } else {
+                            out.extend(format!("{tag} OK fetched\r\n").bytes());
+                        }
                     } else if upper == "UID SEARCH ALL" {
                         let s = state.lock();
                         let all: Vec<String> = s.msgs.iter().map(|m| m.uid.to_string()).collect();
@@ -866,4 +981,156 @@ async fn uidvalidity_change_resyncs_flags_and_drops_vanished_mail() {
     eventually("vanished mail dropped", || unread(&store, "<b@x.test>").is_none()).await;
     assert_eq!(store.sync_state("test-acct", CURSOR_UIDVALIDITY).unwrap().as_deref(), Some("2"));
     h2.task.abort();
+}
+
+fn base64_lines(data: &[u8]) -> String {
+    let b = base64::engine::general_purpose::STANDARD.encode(data);
+    b.as_bytes().chunks(76).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join("\r\n")
+}
+
+fn with_parts(id: &str, subject: &str, ctype: &str, body: &str) -> Vec<u8> {
+    format!(
+        "From: Ada <ada@example.test>\r\nTo: me@example.test\r\nSubject: {subject}\r\nDate: Tue, 3 Nov 2026 10:00:00 +0000\r\nMessage-ID: {id}\r\nMIME-Version: 1.0\r\nContent-Type: {ctype}\r\n\r\n{body}"
+    )
+    .into_bytes()
+}
+
+/// Mail with attachments of every common shape, plus plain mail that must be fetched whole.
+fn attachment_mailbox() -> Arc<Mutex<Mailbox>> {
+    let blob = |n: usize| (0..n).map(|i| (i * 7 % 251) as u8).collect::<Vec<u8>>();
+    let pdf = base64_lines(&blob(200_001));
+    let png = base64_lines(&blob(60_000));
+    let tiny = base64_lines(&blob(300));
+    let zip = base64_lines(&blob(120_000));
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 9, ..Default::default() }));
+    let mut m = mailbox.lock();
+    m.add(
+        with_parts(
+            "<pdf@x.test>",
+            "Contract",
+            "multipart/mixed; boundary=\"outer\"",
+            &format!(
+                "This is a multi-part message in MIME format.\r\n--outer\r\nContent-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n--inner\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nSigned copy attached =E2=9C=93\r\n--inner\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Signed copy <b>attached</b></p>\r\n--inner--\r\n--outer\r\nContent-Type: application/pdf; name=\"=?utf-8?q?R=C3=A9sum=C3=A9.pdf?=\"\r\nContent-Disposition: attachment; filename=\"=?utf-8?q?R=C3=A9sum=C3=A9.pdf?=\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{pdf}\r\n--outer--\r\n"
+            ),
+        ),
+        false,
+    );
+    m.add(
+        with_parts(
+            "<png@x.test>",
+            "Photo",
+            "multipart/related; boundary=rel",
+            &format!(
+                "--rel\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<div>Caf\u{e9} <img src=\"cid:p\"></div>\r\n--rel\r\nContent-Type: image/png; name=\"p.png\"\r\nContent-ID: <p>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\n{png}\r\n--rel--\r\n"
+            ),
+        ),
+        true,
+    );
+    m.add(
+        with_parts(
+            "<tiny@x.test>",
+            "Small",
+            "multipart/mixed; boundary=b",
+            &format!(
+                "--b\r\nContent-Type: text/plain\r\n\r\nsmall one\r\n--b\r\nContent-Type: image/gif; name=\"dot.gif\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{tiny}\r\n--b--\r\n"
+            ),
+        ),
+        false,
+    );
+    m.add(email("<plain@x.test>", &[], "Bob <bob@example.test>", "Plain", "just text"), false);
+    m.add(
+        with_parts(
+            "<zip@x.test>",
+            "Invite and files",
+            "multipart/mixed; boundary=z",
+            &format!(
+                "--z\r\nContent-Type: text/html\r\n\r\n<p>See the invite</p>\r\n--z\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST; name=invite.ics\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\nBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n--z\r\nContent-Type: application/zip; name=files.zip\r\nContent-Transfer-Encoding: base64\r\n\r\n{zip}\r\n--z\r\nContent-Type: text/plain\r\n\r\nfooter text\r\n--z--\r\n"
+            ),
+        ),
+        false,
+    );
+    drop(m);
+    mailbox
+}
+
+async fn fetch_all(mailbox: &Arc<Mutex<Mailbox>>, lean: bool) -> (Vec<birdsong_core::IncomingMessage>, usize, Vec<String>) {
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let mut c = ImapClient::connect("127.0.0.1", port, Security::Plain).await.unwrap();
+    c.login("me@example.test", "pw").await.unwrap();
+    c.select("INBOX").await.unwrap();
+    let (bytes, log) = { let m = mailbox.lock(); (m.sent_bytes, m.log.len()) };
+    let fetched = if lean { c.fetch_lean("1:*", false).await.unwrap() } else { c.fetch("1:*", false).await.unwrap() };
+    let (bytes, log) = { let m = mailbox.lock(); (m.sent_bytes - bytes, m.log[log..].to_vec()) };
+    c.logout().await;
+    let account = config(port, 1, 10).account();
+    (fetched.iter().map(|f| crate::connector::convert(f, &account, "9")).collect(), bytes, log)
+}
+
+#[tokio::test]
+async fn lean_fetch_matches_whole_messages_without_the_attachment_bytes() {
+    let mailbox = attachment_mailbox();
+    let (whole, whole_bytes, whole_log) = fetch_all(&mailbox, false).await;
+    let (lean, lean_bytes, lean_log) = fetch_all(&mailbox, true).await;
+    eprintln!(
+        "5 messages: whole {whole_bytes} bytes in {} commands, lean {lean_bytes} bytes in {} commands",
+        whole_log.len(),
+        lean_log.len()
+    );
+    assert_eq!(whole.len(), 5);
+    assert_eq!(lean.len(), 5);
+    for (w, l) in whole.iter().zip(&lean) {
+        assert_eq!(w.external_id, l.external_id);
+        assert_eq!(w.body, l.body, "{}", w.external_id);
+        assert_eq!(w.html, l.html, "{}", w.external_id);
+        assert_eq!((w.subject.as_deref(), w.read, w.sent_at), (l.subject.as_deref(), l.read, l.sent_at));
+        assert_eq!(w.attachments.len(), l.attachments.len(), "{}", w.external_id);
+        for (a, b) in w.attachments.iter().zip(&l.attachments) {
+            assert_eq!((&a.filename, &a.mime_type), (&b.filename, &b.mime_type));
+            assert!(a.size.abs_diff(b.size) <= 2, "{} {} vs {}", a.filename, a.size, b.size);
+        }
+    }
+    let pdf = &lean[0];
+    assert_eq!(pdf.body, "Signed copy attached ✓");
+    assert_eq!(pdf.attachments[0].filename, "Résumé.pdf");
+    assert_eq!(pdf.attachments[0].size, 200_001);
+    assert_eq!(lean[4].attachments.iter().map(|a| a.filename.as_str()).collect::<Vec<_>>(), ["invite.ics", "files.zip"]);
+    // The three big messages leave their attachments behind; the tiny and plain ones are fetched whole.
+    assert!(lean_bytes * 5 < whole_bytes, "{lean_bytes} vs {whole_bytes}");
+    assert!(lean_log.iter().any(|l| l.contains("BODY.PEEK[]") && l.starts_with("UID FETCH 3:4 ")), "{lean_log:?}");
+    assert_eq!(lean_log.len(), 5, "{lean_log:?}");
+
+    // Plain mail pays one small BODYSTRUCTURE round trip per chunk and nothing else.
+    let plain = long_thread(50);
+    let (whole, whole_bytes, _) = fetch_all(&plain, false).await;
+    let (lean, lean_bytes, lean_log) = fetch_all(&plain, true).await;
+    eprintln!("50 plain messages: whole {whole_bytes} bytes, lean {lean_bytes} bytes in {} commands", lean_log.len());
+    assert_eq!(whole.iter().map(|m| &m.body).collect::<Vec<_>>(), lean.iter().map(|m| &m.body).collect::<Vec<_>>());
+    assert_eq!(lean_log.len(), 2);
+}
+
+#[tokio::test]
+async fn lean_fetch_falls_back_when_bodystructure_is_refused() {
+    let mailbox = attachment_mailbox();
+    mailbox.lock().no_bodystructure = true;
+    let (lean, _, log) = fetch_all(&mailbox, true).await;
+    assert_eq!(lean.len(), 5);
+    assert_eq!(lean[0].attachments[0].size, 200_001);
+    assert!(log.iter().any(|l| l == "FETCH 1:* (UID FLAGS BODY.PEEK[])"), "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connector_syncs_attachment_mail_lean() {
+    let mailbox = attachment_mailbox();
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 100);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 5).await;
+    let conv = store.conversation_by_external("test-acct", "<pdf@x.test>").unwrap().unwrap();
+    let (_, msgs) = store.conversation(&conv.id).unwrap().unwrap();
+    assert_eq!(msgs[0].body, "Signed copy attached ✓");
+    assert_eq!(msgs[0].html.as_deref(), Some("<p>Signed copy <b>attached</b></p>"));
+    assert_eq!(msgs[0].attachments[0].filename, "Résumé.pdf");
+    assert!(mailbox.lock().log.iter().any(|l| l.contains("BODYSTRUCTURE")));
+    h.task.abort();
 }

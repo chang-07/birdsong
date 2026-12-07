@@ -1,9 +1,11 @@
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use regex::Regex;
 use tokio::time::Instant;
 
+use crate::lean;
 use crate::net::{LineConn, NetError, Security};
 use crate::oauth::xoauth2_initial_response;
 
@@ -25,6 +27,8 @@ fn err<T>(msg: impl Into<String>) -> ImapResult<T> {
 pub struct ImapLine {
     pub text: String,
     pub literals: Vec<Vec<u8>>,
+    /// Where in `text` each literal stood (its `{n}` marker is removed from `text`).
+    pub literal_at: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -45,7 +49,14 @@ pub struct FetchedMessage {
     pub uid: u32,
     pub flags: Vec<String>,
     pub source: Vec<u8>,
+    /// `source` was rebuilt from BODYSTRUCTURE without attachment bodies; read it with
+    /// [`crate::mime::parse_lean`].
+    pub lean: bool,
 }
+
+/// A message is fetched lean only when that leaves at least this much on the server;
+/// below it, one whole-message FETCH is cheaper than the extra round trip.
+pub const LEAN_MIN_SKIP: u64 = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleEnd {
@@ -158,6 +169,72 @@ impl ImapClient {
             return err(format!("fetch failed: {}", r.text));
         }
         Ok(parse_fetch(r.untagged))
+    }
+
+    /// Like [`Self::fetch`], but leaves attachment bodies on the server: reads BODYSTRUCTURE
+    /// first, then downloads only the header and text parts of messages carrying at least
+    /// [`LEAN_MIN_SKIP`] bytes of attachments. Smaller messages, single-part ones and any
+    /// the server describes oddly are fetched whole, as is everything if the server
+    /// refuses BODYSTRUCTURE.
+    pub async fn fetch_lean(&mut self, range: &str, by_uid: bool) -> ImapResult<Vec<FetchedMessage>> {
+        let cmd = format!("{}FETCH {range} (UID FLAGS BODYSTRUCTURE)", if by_uid { "UID " } else { "" });
+        let r = self.execute(&cmd).await?;
+        if !r.is_ok() {
+            return self.fetch(range, by_uid).await;
+        }
+        let mut described: BTreeMap<u32, (Vec<String>, Option<lean::Part>)> = BTreeMap::new();
+        for line in r.untagged {
+            if !line.text.contains("FETCH") {
+                continue;
+            }
+            let Some(f) = lean::parse_fetch_line(line) else {
+                // Can't tell which messages this covered, so don't risk skipping one.
+                return self.fetch(range, by_uid).await;
+            };
+            let Some(uid) = f.uid else { continue };
+            let entry = described.entry(uid).or_default();
+            if let Some(flags) = f.flags {
+                entry.0 = flags;
+            }
+            if let Some(s) = f.items.get("BODYSTRUCTURE") {
+                entry.1 = lean::parse_structure(s);
+            }
+        }
+        let mut whole: Vec<u32> = Vec::new();
+        let mut groups: BTreeMap<String, Vec<(u32, Vec<String>, lean::Part)>> = BTreeMap::new();
+        for (uid, (flags, part)) in described {
+            match part.and_then(|p| lean::plan(&p).filter(|plan| plan.skipped >= LEAN_MIN_SKIP).map(|plan| (p, plan))) {
+                Some((part, plan)) => groups.entry(plan.items.join(" ")).or_default().push((uid, flags, part)),
+                None => whole.push(uid),
+            }
+        }
+        let mut out = Vec::new();
+        for (items, members) in groups {
+            let uids: Vec<u32> = members.iter().map(|m| m.0).collect();
+            let r = self.execute(&format!("UID FETCH {} (UID {items})", uid_set(&uids))).await?;
+            if !r.is_ok() {
+                whole.extend(uids);
+                continue;
+            }
+            let mut got: HashMap<u32, HashMap<String, lean::Value>> = HashMap::new();
+            for f in r.untagged.into_iter().filter(|l| l.text.contains("FETCH")).filter_map(lean::parse_fetch_line) {
+                if let Some(uid) = f.uid {
+                    got.entry(uid).or_default().extend(f.items);
+                }
+            }
+            for (uid, flags, part) in members {
+                match got.get_mut(&uid).and_then(|sections| lean::rebuild(&part, sections)) {
+                    Some(source) => out.push(FetchedMessage { uid, flags, source, lean: true }),
+                    None => whole.push(uid),
+                }
+            }
+        }
+        if !whole.is_empty() {
+            whole.sort_unstable();
+            out.extend(self.fetch(&uid_set(&whole), true).await?);
+        }
+        out.sort_by_key(|m| m.uid);
+        Ok(out)
     }
 
     /// UID, flags and Message-ID header only, for flag/deletion reconciliation.
@@ -360,6 +437,7 @@ impl ImapClient {
     async fn read_logical_line(&mut self) -> ImapResult<ImapLine> {
         let mut text = self.conn.read_line().await?;
         let mut literals = Vec::new();
+        let mut literal_at = Vec::new();
         let mut total = 0usize;
         while let Some(size) = trailing_literal_size(&text)? {
             total = total.saturating_add(size);
@@ -370,13 +448,14 @@ impl ImapClient {
             if let Some(brace) = text.rfind('{') {
                 text.truncate(brace);
             }
+            literal_at.push(text.len());
             let next = self.conn.read_line().await?;
             if text.len().saturating_add(next.len()) > crate::net::MAX_LINE {
                 return err("server sent an overlong response line");
             }
             text.push_str(&next);
         }
-        Ok(ImapLine { text, literals })
+        Ok(ImapLine { text, literals, literal_at })
     }
 }
 
@@ -440,7 +519,7 @@ pub fn parse_fetch(untagged: Vec<ImapLine>) -> Vec<FetchedMessage> {
         let flags = capture(&FLAGS, &line.text)
             .map(|f| f.split(' ').filter(|s| !s.is_empty()).map(String::from).collect())
             .unwrap_or_default();
-        out.push(FetchedMessage { uid, flags, source });
+        out.push(FetchedMessage { uid, flags, source, lean: false });
     }
     out
 }
@@ -535,10 +614,10 @@ mod tests {
     #[test]
     fn fetch_parsing_skips_malformed() {
         let lines = vec![
-            ImapLine { text: "* 1 FETCH (UID 5 FLAGS (\\Seen \\Answered) BODY[] )".into(), literals: vec![b"x".to_vec()] },
-            ImapLine { text: "* 2 FETCH (FLAGS ())".into(), literals: vec![b"y".to_vec()] },
-            ImapLine { text: "* 3 FETCH (UID 99999999999 BODY[] )".into(), literals: vec![b"z".to_vec()] },
-            ImapLine { text: "* 4 FETCH (UID 6)".into(), literals: vec![] },
+            ImapLine { text: "* 1 FETCH (UID 5 FLAGS (\\Seen \\Answered) BODY[] )".into(), literals: vec![b"x".to_vec()], literal_at: vec![] },
+            ImapLine { text: "* 2 FETCH (FLAGS ())".into(), literals: vec![b"y".to_vec()], literal_at: vec![] },
+            ImapLine { text: "* 3 FETCH (UID 99999999999 BODY[] )".into(), literals: vec![b"z".to_vec()], literal_at: vec![] },
+            ImapLine { text: "* 4 FETCH (UID 6)".into(), literals: vec![], literal_at: vec![] },
         ];
         let out = parse_fetch(lines);
         assert_eq!(out.len(), 1);

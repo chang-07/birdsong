@@ -10,6 +10,15 @@ use crate::model::*;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// Every `messages` column `message_row` reads, for a table aliased `m`. HTML lives in
+/// `message_html` and is loaded only where it is shown.
+macro_rules! message_columns {
+    () => {
+        "m.id, m.conversation_id, m.account_id, m.external_id, m.sender_name, m.sender_handle, m.sent_at,
+         m.subject, m.body, m.outbound, m.read, m.attachments, m.reactions, m.delivered_at, m.read_at"
+    };
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -74,6 +83,7 @@ impl Store {
         for (table, column, def) in [
             ("outbox", "envelope", "TEXT"),
             ("outbox", "edited_at", "INTEGER"),
+            // Legacy: HTML now lives in message_html; see move_html_out.
             ("messages", "html", "TEXT"),
             ("messages", "reactions", "TEXT"),
             ("messages", "delivered_at", "INTEGER NOT NULL DEFAULT 0"),
@@ -97,7 +107,70 @@ impl Store {
                  PRAGMA user_version = 1;",
             )?;
         }
+        Self::move_html_out(c)?;
         Ok(())
+    }
+
+    /// Moves email HTML out of the legacy `messages.html` column into `message_html`.
+    /// The column stays (always NULL) so an older build sharing the database keeps
+    /// working; HTML such a build writes there is picked up at the next open, found
+    /// through a partial index that is empty in normal use. The first move, from a
+    /// database that kept all its HTML inline, also compacts the file once.
+    fn move_html_out(c: &Connection) -> Result<()> {
+        c.execute_batch("CREATE INDEX IF NOT EXISTS idx_msg_legacy_html ON messages(id) WHERE html IS NOT NULL;")?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !Self::has_legacy_html(c)? {
+            if version < 2 {
+                c.execute_batch("PRAGMA user_version = 2;")?;
+            }
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+        let mut moved = 0usize;
+        {
+            let mut read =
+                tx.prepare("SELECT id, html FROM messages INDEXED BY idx_msg_legacy_html WHERE html IS NOT NULL")?;
+            let mut write = tx.prepare("INSERT OR IGNORE INTO message_html (message_id, html) VALUES (?1, ?2)")?;
+            let mut rows = read.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let html: String = row.get(1)?;
+                write.execute(params![id, pack_html(&html)])?;
+                moved += 1;
+            }
+        }
+        tx.execute_batch("UPDATE messages SET html = NULL WHERE html IS NOT NULL; PRAGMA user_version = 2;")?;
+        tx.commit()?;
+        if version < 2 {
+            Self::compact(c);
+        }
+        tracing::info!("moved HTML of {moved} emails to its own table in {:?}", started.elapsed());
+        Ok(())
+    }
+
+    fn has_legacy_html(c: &Connection) -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_legacy_html WHERE html IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// One-time VACUUM after the first HTML move, which frees most of the file. VACUUM
+    /// may renumber the rowids the search index points at, so the index is rebuilt
+    /// afterwards. Best effort: if another connection keeps the database busy it stays
+    /// uncompacted and works the same.
+    fn compact(c: &Connection) {
+        let result = c.execute_batch(
+            "VACUUM;
+             INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        if let Err(e) = result {
+            // A failed VACUUM changes nothing, so search still matches the rows.
+            tracing::warn!("could not compact the database after moving email HTML: {e}");
+        }
     }
 
     fn configure(c: &Connection) -> Result<()> {
@@ -185,9 +258,10 @@ impl Store {
     fn ingest_one(c: &Connection, account_id: &str, kind: AccountKind, m: &IncomingMessage) -> Result<Option<String>> {
         let conversation_id = Self::identifier(&[account_id, &m.thread_key]);
         let message_id = Self::identifier(&[account_id, &m.external_id]);
-        let exists = c
-            .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND external_id = ?2")?
-            .exists(params![account_id, m.external_id])?;
+        let existing: Option<String> = c
+            .prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND external_id = ?2")?
+            .query_row(params![account_id, m.external_id], |r| r.get(0))
+            .optional()?;
 
         let current_title: Option<String> = c
             .prepare_cached("SELECT title FROM conversations WHERE account_id = ?1 AND external_id = ?2")?
@@ -213,20 +287,21 @@ impl Store {
             refresh_title
         ])?;
 
-        if exists {
-            if let Some(html) = &m.html {
-                c.prepare_cached(
-                    "UPDATE messages SET html = ?1, body = ?2 WHERE account_id = ?3 AND external_id = ?4 AND html IS NULL",
-                )?
-                .execute(params![html, m.body, account_id, m.external_id])?;
+        if let Some(id) = existing {
+            // A re-delivery that now carries HTML (the HTML backfill) fills it in once.
+            if let Some(html) = &m.html
+                && !c.prepare_cached("SELECT 1 FROM message_html WHERE message_id = ?1")?.exists([&id])?
+            {
+                c.prepare_cached("INSERT INTO message_html (message_id, html) VALUES (?1, ?2)")?.execute(params![id, pack_html(html)])?;
+                c.prepare_cached("UPDATE messages SET body = ?1 WHERE id = ?2")?.execute(params![m.body, id])?;
             }
             return Ok(None);
         }
 
         c.prepare_cached(
             "INSERT INTO messages (id, conversation_id, account_id, external_id, sender_name,
-               sender_handle, sent_at, subject, body, outbound, read, attachments, html)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+               sender_handle, sent_at, subject, body, outbound, read, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?
         .execute(params![
             message_id,
@@ -241,8 +316,11 @@ impl Store {
             m.outbound,
             m.read || m.outbound,
             serde_json::to_string(&m.attachments)?,
-            m.html
         ])?;
+        if let Some(html) = &m.html {
+            c.prepare_cached("INSERT INTO message_html (message_id, html) VALUES (?1, ?2)")?
+                .execute(params![message_id, pack_html(html)])?;
+        }
 
         if m.outbound {
             c.prepare_cached("UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0 AND outbound = 0 AND sent_at <= ?2")?
@@ -354,8 +432,13 @@ impl Store {
                 .query_row([id], conversation_row)
                 .optional()?;
             let Some(conv) = conv else { return Ok(None) };
-            let mut s = c.prepare_cached("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY sent_at ASC")?;
-            let msgs = s.query_map([id], message_row)?.collect::<rusqlite::Result<_>>()?;
+            let mut s = c.prepare_cached(concat!(
+                "SELECT ",
+                message_columns!(),
+                " FROM messages m WHERE conversation_id = ?1 ORDER BY sent_at ASC"
+            ))?;
+            let mut msgs: Vec<Message> = s.query_map([id], message_row)?.collect::<rusqlite::Result<_>>()?;
+            attach_newest_html(c, &mut msgs)?;
             Ok(Some((conv, msgs)))
         })
     }
@@ -370,12 +453,16 @@ impl Store {
                 .query_row([id], conversation_row)
                 .optional()?;
             let Some(conv) = conv else { return Ok(None) };
-            let mut s = c.prepare_cached(
-                "SELECT * FROM (SELECT rowid AS rid, * FROM messages WHERE conversation_id = ?1
-                                ORDER BY sent_at DESC, rowid DESC LIMIT ?2)
-                 ORDER BY sent_at ASC, rid ASC",
-            )?;
-            let msgs = s.query_map(params![id, limit.max(1)], message_row)?.collect::<rusqlite::Result<_>>()?;
+            let mut s = c.prepare_cached(concat!(
+                "SELECT * FROM (SELECT m.rowid AS rid, ",
+                message_columns!(),
+                " FROM messages m WHERE conversation_id = ?1
+                                ORDER BY sent_at DESC, m.rowid DESC LIMIT ?2)
+                 ORDER BY sent_at ASC, rid ASC"
+            ))?;
+            let mut msgs: Vec<Message> =
+                s.query_map(params![id, limit.max(1)], message_row)?.collect::<rusqlite::Result<_>>()?;
+            attach_newest_html(c, &mut msgs)?;
             Ok(Some((conv, msgs)))
         })
     }
@@ -397,8 +484,10 @@ impl Store {
             return Ok(vec![]);
         }
         self.read(|c| {
-            let mut s = c.prepare_cached(
-                "SELECT m.*, c.title AS conversation_title, a.label AS account_label, a.color AS account_color,
+            let mut s = c.prepare_cached(concat!(
+                "SELECT ",
+                message_columns!(),
+                ", c.title AS conversation_title, a.label AS account_label, a.color AS account_color,
                    c.external_id AS conversation_external_id, c.kind AS conversation_kind
                  FROM (SELECT f.rowid AS rid, bm25(messages_fts, 4.0, 1.0, 2.0, 2.0) AS rank, s.sent_at AS at
                        FROM messages_fts f JOIN messages s ON s.rowid = f.rowid
@@ -408,8 +497,8 @@ impl Store {
                  JOIN messages m ON m.rowid = hit.rid
                  JOIN conversations c ON c.id = m.conversation_id
                  JOIN accounts a ON a.id = m.account_id
-                 ORDER BY hit.rank, hit.at DESC",
-            )?;
+                 ORDER BY hit.rank, hit.at DESC"
+            ))?;
             let rows = s.query_map(params![m, limit.max(1)], |r| {
                 Ok(SearchHit {
                     message: message_row(r)?,
@@ -576,8 +665,18 @@ impl Store {
         })
     }
 
+    /// One message, without its HTML (see [`Store::message_html`]).
     pub fn message(&self, id: &str) -> Result<Option<Message>> {
-        self.read(|c| Ok(c.prepare_cached("SELECT * FROM messages WHERE id = ?1")?.query_row([id], message_row).optional()?))
+        self.read(|c| {
+            Ok(c.prepare_cached(concat!("SELECT ", message_columns!(), " FROM messages m WHERE id = ?1"))?
+                .query_row([id], message_row)
+                .optional()?)
+        })
+    }
+
+    /// The HTML body of an email, if it has one.
+    pub fn message_html(&self, id: &str) -> Result<Option<String>> {
+        self.read(|c| html_of(c, id))
     }
 
     /// External ids and read flags of the newest inbound messages of an account, for
@@ -778,6 +877,54 @@ fn conversation_row(r: &Row) -> rusqlite::Result<Conversation> {
     })
 }
 
+
+fn html_of(c: &Connection, id: &str) -> Result<Option<String>> {
+    let stored: Option<Value> =
+        c.prepare_cached("SELECT html FROM message_html WHERE message_id = ?1")?.query_row([id], |r| r.get(0)).optional()?;
+    Ok(stored.and_then(unpack_html))
+}
+
+/// Email HTML is stored deflated (it shrinks several times over); short HTML stays text.
+const PACK_HTML_OVER: usize = 512;
+
+fn pack_html(html: &str) -> Value {
+    use std::io::Write as _;
+    if html.len() <= PACK_HTML_OVER {
+        return Value::Text(html.to_string());
+    }
+    let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(html.len() / 4), flate2::Compression::fast());
+    match z.write_all(html.as_bytes()).and_then(|()| z.finish()) {
+        Ok(packed) => Value::Blob(packed),
+        Err(_) => Value::Text(html.to_string()),
+    }
+}
+
+fn unpack_html(stored: Value) -> Option<String> {
+    use std::io::Read as _;
+    match stored {
+        Value::Text(s) => Some(s),
+        Value::Blob(b) => {
+            let mut out = Vec::with_capacity(b.len().saturating_mul(4));
+            flate2::read::DeflateDecoder::new(b.as_slice()).read_to_end(&mut out).ok()?;
+            Some(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Thread loads carry HTML only on the newest message: it is the only one the thread
+/// view renders as HTML, and HTML is most of an email's size.
+fn attach_newest_html(c: &Connection, msgs: &mut [Message]) -> Result<()> {
+    if let Some(last) = msgs.last_mut() {
+        last.html = html_of(c, &last.id)?;
+    }
+    Ok(())
+}
+
+fn decode_attachments(json: &str) -> Vec<Attachment> {
+    if json == "[]" { Vec::new() } else { serde_json::from_str(json).unwrap_or_default() }
+}
+
 fn message_row(r: &Row) -> rusqlite::Result<Message> {
     let attachments: String = r.get("attachments")?;
     let reactions: Option<String> = r.get("reactions")?;
@@ -793,8 +940,8 @@ fn message_row(r: &Row) -> rusqlite::Result<Message> {
         body: r.get("body")?,
         outbound: r.get::<_, i64>("outbound")? != 0,
         read: r.get::<_, i64>("read")? != 0,
-        attachments: serde_json::from_str(&attachments).unwrap_or_default(),
-        html: r.get("html")?,
+        attachments: decode_attachments(&attachments),
+        html: None,
         reactions: reactions.map(|s| decode_list(&s)).unwrap_or_default(),
         receipt: Receipt::from_times(r.get("delivered_at")?, r.get("read_at")?),
     })

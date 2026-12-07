@@ -39,7 +39,12 @@ fn time<T>(label: &str, runs: usize, mut f: impl FnMut() -> T) {
     samples.sort();
     let med = samples[samples.len() / 2];
     let p90 = samples[(samples.len() * 9 / 10).min(samples.len() - 1)];
-    println!("{label:<34} median {:>9.3} ms   p90 {:>9.3} ms", med.as_secs_f64() * 1e3, p90.as_secs_f64() * 1e3);
+    println!(
+        "{label:<38} min {:>9.3} ms   median {:>9.3} ms   p90 {:>9.3} ms",
+        samples[0].as_secs_f64() * 1e3,
+        med.as_secs_f64() * 1e3,
+        p90.as_secs_f64() * 1e3
+    );
 }
 
 fn seed(store: &Store, convs: usize, msgs: usize, rng: &mut Rng) -> Duration {
@@ -77,6 +82,7 @@ fn seed(store: &Store, convs: usize, msgs: usize, rng: &mut Rng) -> Duration {
         }
         i += 1;
     }
+    let html_scale = env("PERF_HTML_SCALE", 1);
     let t = Instant::now();
     let mut n = 0usize;
     for (c, count) in per_conv.iter().enumerate() {
@@ -88,7 +94,7 @@ fn seed(store: &Store, convs: usize, msgs: usize, rng: &mut Rng) -> Duration {
             let outbound = rng.below(10) < 4;
             let sender = &members[rng.below(members.len() as u64) as usize];
             let words = if kind == AccountKind::Email { 40 + rng.below(200) } else { 3 + rng.below(25) } as usize;
-            let html_words = 300 + rng.below(700) as usize;
+            let html_words = (300 + rng.below(700) as usize) * html_scale;
             let html = (kind == AccountKind::Email).then(|| format!("<html><body>{}</body></html>", rng.text(html_words)));
             batch.push(IncomingMessage {
                 external_id: format!("m{n}"),
@@ -114,6 +120,14 @@ fn seed(store: &Store, convs: usize, msgs: usize, rng: &mut Rng) -> Duration {
     t.elapsed()
 }
 
+/// Database file plus its WAL, in MB.
+fn db_mb(path: &std::path::Path) -> f64 {
+    let size = |p: std::path::PathBuf| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    (size(path.to_path_buf()) + size(wal.into())) as f64 / 1e6
+}
+
 fn main() {
     let convs = env("PERF_CONVS", 2_000);
     let msgs = env("PERF_MSGS", 50_000);
@@ -126,6 +140,10 @@ fn main() {
         let took = seed(&store, convs, msgs, &mut rng);
         println!("seed {convs} conversations / {msgs} messages: {:.0} ms", took.as_secs_f64() * 1e3);
     }
+    println!("db size before open: {:.1} MB", db_mb(&path));
+    let t = Instant::now();
+    drop(Store::open(&path).unwrap());
+    println!("first open (runs migrations): {:.0} ms, db size after: {:.1} MB", t.elapsed().as_secs_f64() * 1e3, db_mb(&path));
 
     time("open (existing db)", 10.min(runs), || Store::open(&path).unwrap());
     let store = Store::open(&path).unwrap();
@@ -147,6 +165,26 @@ fn main() {
         (store.conversation(&id).unwrap().map(|c| c.1.len()).unwrap_or(0), id)
     };
     time(&format!("conversation open ({} msgs)", largest.0), runs, || store.conversation(&largest.1).unwrap());
+    let mail_thread = Store::identifier(&["demo-mail", "t0"]);
+    let mail_len = store.conversation(&mail_thread).unwrap().map(|c| c.1.len()).unwrap_or(0);
+    time(&format!("email thread open ({mail_len} msgs)"), runs, || store.conversation(&mail_thread).unwrap());
+    let typical = feed
+        .iter()
+        .filter(|f| f.conversation.kind == AccountKind::Email)
+        .map(|f| f.conversation.id.clone())
+        .find(|id| store.conversation_tail(id, 40).unwrap().is_some_and(|c| (10..40).contains(&c.1.len())));
+    if let Some(id) = typical {
+        let n = store.conversation(&id).unwrap().map(|c| c.1.len()).unwrap_or(0);
+        time(&format!("email thread open ({n} msgs)"), runs, || store.conversation(&id).unwrap());
+    }
+    time("feed 600 on a fresh store", 10.min(runs), || {
+        let s = Store::open(&path).unwrap();
+        s.feed(&FeedQuery { limit: 600, ..Default::default() }).unwrap()
+    });
+    time("unread scan on a fresh store", 10.min(runs), || {
+        let s = Store::open(&path).unwrap();
+        (s.counts().unwrap(), s.unread_conversations(None, None).unwrap())
+    });
     if let Some(id) = &feed.first().map(|f| f.conversation.id.clone()) {
         time("conversation_meta", runs, || store.conversation_meta(id).unwrap());
     }
