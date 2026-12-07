@@ -272,6 +272,9 @@ fn mark_unread_flags_only_the_latest_inbound_message() {
 fn punctuation_only_terms_are_ignored_in_search() {
     assert_eq!(crate::store::match_query("q3 - budget"), "\"q3\" AND \"budget\"*");
     assert_eq!(crate::store::match_query("--"), "");
+    assert_eq!(crate::store::match_query("a"), "\"a\"");
+    assert_eq!(crate::store::match_query("lunch j"), "\"lunch\" AND \"j\"");
+    assert_eq!(crate::store::match_query("jo"), "\"jo\"*");
 }
 
 #[test]
@@ -337,4 +340,54 @@ fn outbox_reads_do_not_need_the_writer_lock() {
     assert!(s.outbox(None).unwrap().is_empty());
     assert_eq!(s.pending_outbox_count().unwrap(), 0);
     assert!(s.outbox_item("nope").unwrap().is_none());
+}
+
+#[test]
+fn conversation_tail_returns_newest_in_order() {
+    let s = store();
+    for (i, at) in [(1, 10), (2, 30), (3, 20), (4, 30), (5, 40)] {
+        s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), "t1", at, &format!("b{i}"))).unwrap();
+    }
+    let id = Store::identifier(&["a", "t1"]);
+    let (_, full) = s.conversation(&id).unwrap().unwrap();
+    let (conv, tail) = s.conversation_tail(&id, 3).unwrap().unwrap();
+    assert_eq!(conv.id, id);
+    assert_eq!(tail, full[full.len() - 3..].to_vec());
+    let (_, last) = s.conversation_tail(&id, 1).unwrap().unwrap();
+    assert_eq!(last.last().map(|m| m.body.as_str()), Some("b5"));
+    assert!(s.conversation_tail("missing", 1).unwrap().is_none());
+}
+
+#[test]
+fn concurrent_reads_on_a_file_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(Store::open(dir.path().join("db.sqlite")).unwrap());
+    s.upsert_account(&Account {
+        id: "a".into(),
+        kind: AccountKind::Email,
+        label: "A".into(),
+        self_handle: "me@x.test".into(),
+        color_hex: "#2383E2".into(),
+    })
+    .unwrap();
+    for i in 0..50 {
+        s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), &format!("t{}", i % 5), i, "hello")).unwrap();
+    }
+    let threads: Vec<_> = (0..6)
+        .map(|n| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    assert_eq!(s.feed(&FeedQuery::default()).unwrap().len(), 5);
+                    if n == 0 {
+                        s.ingest("a", AccountKind::Email, &msg(&format!("x{i}"), "t0", 1_000 + i, "more")).unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(s.conversation(&Store::identifier(&["a", "t0"])).unwrap().unwrap().1.len(), 210);
 }

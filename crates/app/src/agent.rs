@@ -139,7 +139,7 @@ pub fn delivered(store: &Arc<Store>, ids: Vec<String>, cx: &mut App) {
         ids.into_iter()
             .filter(|id| seen.insert(id.clone()))
             .filter_map(|id| {
-                let (conv, msgs) = store.conversation(&id).ok().flatten()?;
+                let (conv, msgs) = store.conversation_tail(&id, 1).ok().flatten()?;
                 let last = msgs.last()?;
                 if conv.kind == AccountKind::Email || crate::companion::is_companion(&conv.account_id) || looks_like_code(&last.body) {
                     return None;
@@ -223,7 +223,7 @@ fn next(cx: &mut App) {
 }
 
 fn run(store: &Store, id: &str, title: Option<String>, network: String) -> Option<(String, String)> {
-    let (conv, msgs) = store.conversation(id).ok().flatten()?;
+    let (conv, msgs) = store.conversation_tail(id, 25).ok().flatten()?;
     let last = msgs.last()?;
     if last.outbound || last.read {
         return None;
@@ -245,7 +245,7 @@ fn run(store: &Store, id: &str, title: Option<String>, network: String) -> Optio
         }
     };
     let body = parse_reply(&out)?;
-    let fresh = store.conversation(id).ok().flatten().and_then(|(_, m)| m.last().map(|l| (l.outbound, l.read)));
+    let fresh = store.conversation_tail(id, 1).ok().flatten().and_then(|(_, m)| m.last().map(|l| (l.outbound, l.read)));
     if fresh.is_some_and(|(outbound, read)| outbound || read) {
         return None;
     }

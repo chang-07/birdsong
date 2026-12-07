@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value};
 use sha1::{Digest, Sha1};
@@ -20,8 +22,11 @@ pub enum StoreError {
 
 pub struct Store {
     pub(crate) writer: Mutex<Connection>,
-    reader: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
 }
+
+const READERS: usize = 3;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -31,12 +36,17 @@ impl Store {
         let writer = Connection::open(path)?;
         Self::configure(&writer)?;
         Self::migrate(&writer)?;
-        let reader = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        Self::configure(&reader)?;
-        Ok(Self { writer: Mutex::new(writer), reader: Mutex::new(reader) })
+        let readers = (0..READERS)
+            .map(|_| {
+                let r = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+                )?;
+                Self::configure(&r)?;
+                Ok(Mutex::new(r))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { writer: Mutex::new(writer), readers, next_reader: AtomicUsize::new(0) })
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -48,9 +58,14 @@ impl Store {
         let writer = Connection::open_with_flags(&name, flags)?;
         Self::configure(&writer)?;
         Self::migrate(&writer)?;
-        let reader = Connection::open_with_flags(&name, flags)?;
-        Self::configure(&reader)?;
-        Ok(Self { writer: Mutex::new(writer), reader: Mutex::new(reader) })
+        let readers = (0..READERS)
+            .map(|_| {
+                let r = Connection::open_with_flags(&name, flags)?;
+                Self::configure(&r)?;
+                Ok(Mutex::new(r))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { writer: Mutex::new(writer), readers, next_reader: AtomicUsize::new(0) })
     }
 
     fn migrate(c: &Connection) -> Result<()> {
@@ -95,7 +110,16 @@ impl Store {
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        f(&self.reader.lock())
+        for r in &self.readers {
+            if let Some(c) = r.try_lock() {
+                return f(&c);
+            }
+        }
+        let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        match self.readers.get(i) {
+            Some(r) => f(&r.lock()),
+            None => f(&self.writer.lock()),
+        }
     }
 
     pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -328,6 +352,26 @@ impl Store {
         })
     }
 
+    pub fn conversation_tail(&self, id: &str, limit: i64) -> Result<Option<(Conversation, Vec<Message>)>> {
+        self.read(|c| {
+            let conv = c
+                .prepare_cached(
+                    "SELECT c.*, (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0)
+                       AS unread_count FROM conversations c WHERE c.id = ?1",
+                )?
+                .query_row([id], conversation_row)
+                .optional()?;
+            let Some(conv) = conv else { return Ok(None) };
+            let mut s = c.prepare_cached(
+                "SELECT * FROM (SELECT rowid AS rid, * FROM messages WHERE conversation_id = ?1
+                                ORDER BY sent_at DESC, rowid DESC LIMIT ?2)
+                 ORDER BY sent_at ASC, rid ASC",
+            )?;
+            let msgs = s.query_map(params![id, limit.max(1)], message_row)?.collect::<rusqlite::Result<_>>()?;
+            Ok(Some((conv, msgs)))
+        })
+    }
+
     pub fn conversation_by_external(&self, account_id: &str, external_id: &str) -> Result<Option<Conversation>> {
         self.read(|c| {
             Ok(c.prepare_cached(
@@ -348,13 +392,15 @@ impl Store {
             let mut s = c.prepare_cached(
                 "SELECT m.*, c.title AS conversation_title, a.label AS account_label, a.color AS account_color,
                    c.external_id AS conversation_external_id, c.kind AS conversation_kind
-                 FROM messages_fts f
-                 JOIN messages m ON m.rowid = f.rowid
+                 FROM (SELECT f.rowid AS rid, bm25(messages_fts, 4.0, 1.0, 2.0, 2.0) AS rank, s.sent_at AS at
+                       FROM messages_fts f JOIN messages s ON s.rowid = f.rowid
+                       WHERE messages_fts MATCH ?1
+                       ORDER BY rank, at DESC
+                       LIMIT ?2) hit
+                 JOIN messages m ON m.rowid = hit.rid
                  JOIN conversations c ON c.id = m.conversation_id
                  JOIN accounts a ON a.id = m.account_id
-                 WHERE messages_fts MATCH ?1
-                 ORDER BY bm25(messages_fts, 4.0, 1.0, 2.0, 2.0), m.sent_at DESC
-                 LIMIT ?2",
+                 ORDER BY hit.rank, hit.at DESC",
             )?;
             let rows = s.query_map(params![m, limit.max(1)], |r| {
                 Ok(SearchHit {
@@ -754,13 +800,13 @@ pub fn one_line(text: &str) -> String {
 
 pub fn match_query(raw: &str) -> String {
     let lower = raw.to_lowercase();
-    let terms: Vec<String> = lower
+    let terms: Vec<&str> = lower
         .split(|ch: char| !(ch.is_alphanumeric() || "@._-".contains(ch)))
         .filter(|t| t.chars().any(char::is_alphanumeric))
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
+    let quote = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     let Some((last, rest)) = terms.split_last() else { return String::new() };
-    let mut out: Vec<String> = rest.to_vec();
-    out.push(format!("{last}*"));
+    let mut out: Vec<String> = rest.iter().map(|t| quote(t)).collect();
+    out.push(if last.chars().count() >= 2 { format!("{}*", quote(last)) } else { quote(last) });
     out.join(" AND ")
 }

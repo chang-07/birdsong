@@ -75,7 +75,7 @@ pub fn delivered(store: &Arc<Store>, ids: Vec<String>, cx: &mut App) {
         ids.into_iter()
             .filter(|id| seen.insert(id.clone()))
             .filter_map(|id| {
-                let (conv, msgs) = store.conversation(&id).ok().flatten()?;
+                let (conv, msgs) = store.conversation_tail(&id, 1).ok().flatten()?;
                 banner_for(&conv, msgs.last()?, now)
             })
             .collect::<Vec<_>>()

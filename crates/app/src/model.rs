@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,6 +101,7 @@ pub struct Model {
     pub swipe: Option<Swipe>,
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
+    engine_reload: EngineReload,
     selection_gen: u64,
     search_gen: u64,
     loaded: bool,
@@ -179,6 +181,7 @@ impl Model {
             pending_seq: 0,
             swipe: None,
             reload_gen: 0,
+            engine_reload: EngineReload::Idle,
             selection_gen: 0,
             search_gen: 0,
             loaded: false,
@@ -193,6 +196,23 @@ impl Model {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.engine_reload = EngineReload::Idle;
+        self.start_reload(true, false, cx);
+    }
+
+    fn reload_for_engine(&mut self, thread: bool, cx: &mut Context<Self>) {
+        match self.engine_reload {
+            EngineReload::Idle => self.start_reload(thread, true, cx),
+            EngineReload::Running { queued } => {
+                self.engine_reload = EngineReload::Running { queued: Some(queued.unwrap_or(false) || thread) };
+            }
+        }
+    }
+
+    fn start_reload(&mut self, thread: bool, from_engine: bool, cx: &mut Context<Self>) {
+        if from_engine {
+            self.engine_reload = EngineReload::Running { queued: None };
+        }
         self.reload_gen += 1;
         let generation = self.reload_gen;
         let store = self.store.clone();
@@ -205,16 +225,22 @@ impl Model {
                     return;
                 }
                 match snap {
-                    Ok(s) => m.apply(s, cx),
+                    Ok(s) => m.apply(s, thread, cx),
                     Err(e) => m.error = Some(e.to_string()),
                 }
                 cx.notify();
+                if from_engine
+                    && let EngineReload::Running { queued } = std::mem::replace(&mut m.engine_reload, EngineReload::Idle)
+                    && let Some(thread) = queued
+                {
+                    m.start_reload(thread, true, cx);
+                }
             });
         })
         .detach();
     }
 
-    fn apply(&mut self, s: Snapshot, cx: &mut Context<Self>) {
+    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) {
         let first_load = !self.loaded;
         self.loaded = true;
         if self.items != s.items {
@@ -229,7 +255,7 @@ impl Model {
             && let Some(id) = self.items.first().map(|i| i.conversation.id.clone())
         {
             self.select_with(&id, true, cx);
-        } else if self.selected.is_some() {
+        } else if self.selected.is_some() && (thread || self.thread.is_none()) {
             self.load_selection(cx);
         }
     }
@@ -628,7 +654,7 @@ impl Model {
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
             let _ = store.delete_stale_auto_drafts();
-            store.outbox(None)
+            store.outbox(Some(OutboxStatus::Pending))
         });
         cx.spawn(async move |this, cx| {
             let items = task.await.unwrap_or_default();
@@ -737,14 +763,15 @@ impl Model {
         (live, failing)
     }
 
-    fn on_engine(&mut self, changed: bool, cx: &mut Context<Self>) {
+    fn on_engine(&mut self, changed: Option<ChangedSet>, cx: &mut Context<Self>) {
         let statuses = crate::companion::statuses(&self.engine);
         if statuses != self.statuses {
             self.statuses = statuses;
             cx.notify();
         }
-        if changed {
-            self.reload(cx);
+        if let Some(set) = changed {
+            let thread = set.unscoped || self.selected.as_ref().is_some_and(|id| set.ids.contains(id));
+            self.reload_for_engine(thread, cx);
             self.load_outbox(cx);
             if self.is_searching() {
                 let q = std::mem::take(&mut self.search);
@@ -754,15 +781,30 @@ impl Model {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineReload {
+    Idle,
+    Running { queued: Option<bool> },
+}
+
+struct ChangedSet {
+    ids: HashSet<String>,
+    unscoped: bool,
+}
+
 async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent>, cx: &mut AsyncApp) {
     while let Some(first) = events.recv().await {
         let mut changed = false;
+        let mut unscoped = false;
         let mut statuses = Vec::new();
         let mut delivered = Vec::new();
         let mut take = |ev: EngineEvent, changed: &mut bool| match ev {
             EngineEvent::Changed(id) => {
                 *changed = true;
-                delivered.extend(id);
+                match id {
+                    Some(id) => delivered.push(id),
+                    None => unscoped = true,
+                }
             }
             EngineEvent::Status { account_id, state, detail } => statuses.push((account_id, state, detail)),
         };
@@ -775,8 +817,9 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
             for (id, state, detail) in statuses.drain(..) {
                 m.engine.apply_status(&id, state, detail);
             }
-            m.on_engine(changed, cx);
             let ids = std::mem::take(&mut delivered);
+            let set = changed.then(|| ChangedSet { ids: ids.iter().cloned().collect(), unscoped });
+            m.on_engine(set, cx);
             crate::agent::delivered(&m.store, ids.clone(), cx);
             crate::notify::delivered(&m.store, ids, cx);
         });
