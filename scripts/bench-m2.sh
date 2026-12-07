@@ -3,74 +3,82 @@
 #
 #   scripts/bench-m2.sh <label> [runs]       (default 3 runs)
 #
-# Builds this checkout with `--features bench` (crates/app/src/bench.rs) into
-# target/bench, copies the app and a generated data dir to chang-m2, and runs it
-# <runs> times, each on a fresh copy of the data dir. Each run appends JSON lines
-# (one per phase: launch, settle, idle_before, browse, idle_after, closed) to
-# bench-results/<label>.jsonl here. Everything on m2 lives under
-# ~/m2-e2e/birdsong-bench-<label> and is removed at the end. Runs from different
-# checkouts take turns through a lock dir on m2, so timings don't overlap.
+# Run it from the checkout to measure. The checkout is rsynced to chang-m2 and built
+# there with `--features bench` (crates/app/src/bench.rs), using the target dir that
+# scripts/m2-cargo.sh shares. The app then runs <runs> times, each on a fresh copy of a
+# generated data dir, and each run appends one JSON line per phase (launch, settle,
+# idle_before, browse, idle_after, closed) to bench-results/<label>.jsonl here.
+# Runs from different checkouts take turns through a lock dir on m2.
 #
-# The data dir (target/bench-fixture/home) is made once: a 2,800-conversation /
-# 35,000-message store from crates/core/examples/perf.rs plus 900 avatars from
-# scripts/bench/make-fixture.py. Delete that folder to regenerate it.
+# The data dir is made once and kept on m2 at ~/m2-e2e/birdsong-bench-fixture: a
+# 2,800-conversation / 35,000-message store seeded by crates/core/examples/perf.rs
+# plus 900 avatars from scripts/bench/make-fixture.py (made here; m2 has no PIL).
+# Remove that folder on m2 to regenerate it.
 set -euo pipefail
 
 LABEL="${1:?usage: bench-m2.sh <label> [runs]}"
 RUNS="${2:-3}"
-ROOT="${0:A:h:h}"
+ROOT="$(git rev-parse --show-toplevel)"
+NAME="${ROOT:t}"
 HOST=chang-m2
+CARGO_BASE=m2-e2e/birdsong-cargo
+FIXTURE=m2-e2e/birdsong-bench-fixture
 REMOTE="m2-e2e/birdsong-bench-$LABEL"
-FIXTURE="${BENCH_FIXTURE:-$ROOT/target/bench-fixture}"
 OUT="$ROOT/bench-results"
 mkdir -p "$OUT"
 
-if [ ! -f "$FIXTURE/home/birdsong.sqlite" ]; then
-    echo "Generating the benchmark data dir in $FIXTURE…"
-    rm -rf "$FIXTURE" && mkdir -p "$FIXTURE/home"
-    python3 "$ROOT/scripts/bench/make-fixture.py" "$FIXTURE/home"
-    (cd "$ROOT" && PERF_DB="$FIXTURE/home/birdsong.sqlite" PERF_CONVS=2800 PERF_MSGS=35000 PERF_RUNS=1 \
-        cargo run -q --release -p birdsong-core --example perf >/dev/null)
-    sqlite3 "$FIXTURE/home/birdsong.sqlite" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null
-    echo 1 > "$FIXTURE/home/onboarded"
+cleanup() {
+    ssh "$HOST" "pkill -f '$REMOTE/out/[B]irdsong.app/' 2>/dev/null; rm -rf \"\$HOME/$REMOTE\"; rmdir \"\$HOME/m2-e2e/birdsong-bench.lock\" 2>/dev/null; true" || true
+}
+
+FREE_GB=$(ssh "$HOST" "df -g / | awk 'NR==2{print \$4}'")
+if [ "$FREE_GB" -lt 20 ]; then
+    echo "error: chang-m2 has only ${FREE_GB} GB free" >&2
+    exit 1
 fi
 
-STAGE="$(mktemp -d)"
-cleanup() {
+rsync -a --delete --exclude /target --exclude /bench-results --exclude /.build --exclude '*.app' \
+    --exclude /video --exclude /.git "$ROOT/" "$HOST:$CARGO_BASE/src/$NAME/"
+
+if ! ssh "$HOST" "test -f \"\$HOME/$FIXTURE/home/birdsong.sqlite\""; then
+    echo "Generating the benchmark data dir on $HOST…"
+    STAGE="$(mktemp -d)"
+    python3 "$ROOT/scripts/bench/make-fixture.py" "$STAGE/home" >/dev/null
+    echo 1 > "$STAGE/home/onboarded"
+    ssh "$HOST" "rm -rf \"\$HOME/$FIXTURE\" && mkdir -p \"\$HOME/$FIXTURE\""
+    rsync -a "$STAGE/home/" "$HOST:$FIXTURE/home/"
     rm -rf "$STAGE"
-    ssh "$HOST" "pkill -f '$REMOTE/[B]irdsong.app/' 2>/dev/null; rm -rf \"\$HOME/$REMOTE\"; rmdir \"\$HOME/m2-e2e/birdsong-bench.lock\" 2>/dev/null; true" || true
-}
-trap cleanup EXIT
+    ssh "$HOST" "cd \"\$HOME/$CARGO_BASE/src/$NAME\" && PERF_DB=\"\$HOME/$FIXTURE/home/birdsong.sqlite\" PERF_CONVS=2800 PERF_MSGS=35000 PERF_RUNS=1 \
+        CARGO_TARGET_DIR=\"\$HOME/$CARGO_BASE/target\" \$HOME/.cargo/bin/cargo run -q --release -p birdsong-core --example perf >/dev/null \
+        && sqlite3 \"\$HOME/$FIXTURE/home/birdsong.sqlite\" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null"
+fi
 
-echo "Building $LABEL with the bench feature…"
-BIRDSONG_INSTALL=0 BIRDSONG_APP_FEATURES=bench CARGO_TARGET_DIR="$ROOT/target/bench" \
-    "$ROOT/scripts/bundle-rs.sh" "$STAGE/out" >/dev/null
-
-ssh "$HOST" "mkdir -p \"\$HOME/$REMOTE\""
-rsync -a --delete "$STAGE/out/Birdsong.app/" "$HOST:$REMOTE/Birdsong.app/"
-rsync -a --delete "$FIXTURE/home/" "$HOST:$REMOTE/fixture/"
+echo "Building $LABEL on $HOST with the bench feature…"
+ssh "$HOST" "cd \"\$HOME/$CARGO_BASE/src/$NAME\" && rm -rf \"\$HOME/$REMOTE\" && mkdir -p \"\$HOME/$REMOTE\" && \
+    PATH=\"\$HOME/.cargo/bin:\$PATH\" BIRDSONG_INSTALL=0 BIRDSONG_APP_FEATURES=bench BIRDSONG_SIGN_IDENTITY=- \
+    CARGO_TARGET_DIR=\"\$HOME/$CARGO_BASE/target\" scripts/bundle-rs.sh \"\$HOME/$REMOTE/out\" >/dev/null 2>&1" \
+    || { echo "error: build failed on $HOST" >&2; exit 1; }
 
 echo "Waiting for the m2 bench lock…"
-until ssh "$HOST" 'mkdir -p "$HOME/m2-e2e" && mkdir "$HOME/m2-e2e/birdsong-bench.lock" 2>/dev/null'; do sleep 10; done
+until ssh "$HOST" 'mkdir "$HOME/m2-e2e/birdsong-bench.lock" 2>/dev/null'; do sleep 10; done
+trap cleanup EXIT
 
 for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
-    ssh "$HOST" "REMOTE='$REMOTE' RUN='$i' LABEL='$LABEL' zsh -s" <<'REMOTE_SCRIPT'
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
-codesign --force --sign - --timestamp=none "$D/Birdsong.app/Contents/MacOS/birdsong-cli" >/dev/null 2>&1 || true
-codesign --force --sign - --timestamp=none "$D/Birdsong.app" >/dev/null 2>&1 || true
-rm -rf "$D/home" && cp -R "$D/fixture" "$D/home"
+rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
 rm -f "$D/run.jsonl"
 (caffeinate -u -t 400 >/dev/null 2>&1 &)
-open -n "$D/Birdsong.app" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
-    --env BIRDSONG_BENCH_VISITS="${BIRDSONG_BENCH_VISITS:-300}"
+open -n "$D/out/Birdsong.app" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
+    --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
-for s in $(seq 1 360); do
-    pgrep -f "$REMOTE/[B]irdsong.app/" >/dev/null || break
+for s in $(seq 1 400); do
+    pgrep -f "$REMOTE/out/[B]irdsong.app/" >/dev/null || break
     sleep 1
 done
-pkill -f "$REMOTE/[B]irdsong.app/" 2>/dev/null || true
+pkill -f "$REMOTE/out/[B]irdsong.app/" 2>/dev/null || true
 REMOTE_SCRIPT
     ssh "$HOST" "cat \"\$HOME/$REMOTE/run.jsonl\" 2>/dev/null" | sed "s/^{/{\"label\":\"$LABEL\",\"run\":$i,/" | tee -a "$OUT/$LABEL.jsonl"
 done
