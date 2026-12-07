@@ -170,12 +170,13 @@ pub enum FeedFilter {
 pub struct FeedQuery {
     pub filter: FeedFilter,
     pub account_id: Option<String>,
+    pub account_ids: Option<Vec<String>>,
     pub limit: i64,
 }
 
 impl Default for FeedQuery {
     fn default() -> Self {
-        Self { filter: FeedFilter::All, account_id: None, limit: 200 }
+        Self { filter: FeedFilter::All, account_id: None, account_ids: None, limit: 200 }
     }
 }
 

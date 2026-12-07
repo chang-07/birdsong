@@ -284,6 +284,14 @@ impl Store {
             clauses.push("c.account_id = ?");
             values.push(Value::Text(id.clone()));
         }
+        let account_set = q.account_ids.as_ref().map(|ids| match ids.len() {
+            0 => "0".to_string(),
+            n => format!("c.account_id IN ({})", vec!["?"; n].join(", ")),
+        });
+        if let (Some(clause), Some(ids)) = (&account_set, &q.account_ids) {
+            clauses.push(clause);
+            values.extend(ids.iter().map(|id| Value::Text(id.clone())));
+        }
         values.push(Value::Integer(q.limit.max(1)));
         let sql = format!(
             "SELECT c.*, a.label AS account_label, a.color AS account_color,

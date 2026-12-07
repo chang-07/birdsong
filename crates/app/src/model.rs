@@ -10,19 +10,13 @@ use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::sources::SourceInfo;
+use crate::spaces::{Members, Spaces};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Inbox,
     Assistant,
     Calendar,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab {
-    Inbox,
-    Chats,
-    Mail,
 }
 
 #[derive(Clone, Debug)]
@@ -65,9 +59,7 @@ pub struct Swipe {
 struct Snapshot {
     items: Vec<FeedItem>,
     companion: Option<(String, i64)>,
-    inbox_count: usize,
-    chats_unread: usize,
-    mail_unread: usize,
+    badges: Vec<(String, usize)>,
     unread_total: i64,
 }
 
@@ -75,13 +67,11 @@ pub struct Model {
     pub engine: Arc<Engine>,
     pub store: Arc<Store>,
     pub mode: Mode,
-    pub tab: Tab,
+    pub spaces: Spaces,
     pub filter: FeedFilter,
     pub account_filter: Option<String>,
     pub items: Vec<FeedItem>,
-    pub inbox_count: usize,
-    pub chats_unread: usize,
-    pub mail_unread: usize,
+    pub badges: Vec<(String, usize)>,
     pub unread_total: i64,
     pub selected: Option<String>,
     pub thread: Option<(Conversation, Vec<Message>)>,
@@ -105,6 +95,8 @@ pub struct Model {
     selection_gen: u64,
     search_gen: u64,
     loaded: bool,
+    space_selection: std::collections::HashMap<String, String>,
+    reselect: bool,
 }
 
 impl EventEmitter<ModelEvent> for Model {}
@@ -156,13 +148,11 @@ impl Model {
             engine,
             store,
             mode: Mode::Inbox,
-            tab: Tab::Inbox,
+            spaces: crate::spaces::load(),
             filter: FeedFilter::All,
             account_filter: None,
             items: vec![],
-            inbox_count: 0,
-            chats_unread: 0,
-            mail_unread: 0,
+            badges: vec![],
             unread_total: 0,
             selected: None,
             thread: None,
@@ -185,6 +175,8 @@ impl Model {
             selection_gen: 0,
             search_gen: 0,
             loaded: false,
+            space_selection: std::collections::HashMap::new(),
+            reselect: false,
         };
         m.reload(cx);
         m.load_outbox(cx);
@@ -216,8 +208,8 @@ impl Model {
         self.reload_gen += 1;
         let generation = self.reload_gen;
         let store = self.store.clone();
-        let (filter, account, tab, selected) = (self.filter, self.account_filter.clone(), self.tab, self.selected.clone());
-        let task = cx.background_executor().spawn(async move { compute(&store, filter, account, tab, selected) });
+        let (filter, account, spaces, selected) = (self.filter, self.account_filter.clone(), self.spaces.clone(), self.selected.clone());
+        let task = cx.background_executor().spawn(async move { compute(&store, filter, account, &spaces, selected) });
         cx.spawn(async move |this, cx| {
             let snap = task.await;
             let _ = this.update(cx, |m, cx| {
@@ -246,12 +238,20 @@ impl Model {
         if self.items != s.items {
             self.items = s.items;
         }
-        self.inbox_count = s.inbox_count;
-        self.chats_unread = s.chats_unread;
-        self.mail_unread = s.mail_unread;
+        self.badges = s.badges;
         self.unread_total = s.unread_total;
         self.companion = s.companion;
-        if first_load && self.selected.is_none()
+        if std::mem::take(&mut self.reselect) {
+            let keep = self.selected.take().filter(|id| self.items.iter().any(|i| &i.conversation.id == id));
+            match keep.or_else(|| self.items.first().map(|i| i.conversation.id.clone())) {
+                Some(id) => self.select_with(&id, true, cx),
+                None => {
+                    self.selected = None;
+                    self.thread = None;
+                    cx.emit(ModelEvent::SelectionChanged { auto: true });
+                }
+            }
+        } else if first_load && self.selected.is_none()
             && let Some(id) = self.items.first().map(|i| i.conversation.id.clone())
         {
             self.select_with(&id, true, cx);
@@ -361,12 +361,91 @@ impl Model {
         .detach();
     }
 
-    pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub fn badge(&self, space_id: &str) -> usize {
+        self.badges.iter().find(|(id, _)| id == space_id).map_or(0, |(_, n)| *n)
+    }
+
+    pub fn show_space(&mut self, id: &str, cx: &mut Context<Self>) {
+        let switching = self.spaces.active_id() != id && self.spaces.get(id).is_some();
+        let reset = self.mode != Mode::Inbox || self.filter != FeedFilter::All || self.account_filter.is_some();
+        if !switching && !reset {
+            return;
+        }
         self.mode = Mode::Inbox;
-        self.tab = tab;
+        self.filter = FeedFilter::All;
         self.account_filter = None;
+        if switching {
+            let previous = self.spaces.active_id().to_string();
+            match self.selected.take() {
+                Some(sel) => self.space_selection.insert(previous, sel),
+                None => self.space_selection.remove(&previous),
+            };
+            self.spaces.activate(id);
+            crate::spaces::save(&self.spaces);
+            self.selected = self.space_selection.get(id).cloned();
+            self.reselect = true;
+        }
         self.reload(cx);
         cx.notify();
+    }
+
+    pub fn show_feed(&mut self, cx: &mut Context<Self>) {
+        let id = self.spaces.active_id().to_string();
+        self.show_space(&id, cx);
+    }
+
+    pub fn show_space_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(id) = self.spaces.nth(index).map(str::to_string) {
+            self.show_space(&id, cx);
+        }
+    }
+
+    pub fn step_space(&mut self, offset: isize, cx: &mut Context<Self>) {
+        if let Some(id) = self.spaces.step(offset).map(str::to_string) {
+            self.show_space(&id, cx);
+        }
+    }
+
+    pub fn edit_spaces(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Spaces) -> bool) {
+        let shape = |s: &Spaces| s.list().iter().map(|x| (x.id.clone(), x.members.clone(), x.needs_you)).collect::<Vec<_>>();
+        let (before, old_shape) = (self.spaces.active_id().to_string(), shape(&self.spaces));
+        if !f(&mut self.spaces) {
+            return;
+        }
+        crate::spaces::save(&self.spaces);
+        self.badges.retain(|(id, _)| self.spaces.get(id).is_some());
+        if self.spaces.active_id() != before {
+            self.space_selection.remove(&before);
+            self.selected = self.space_selection.get(self.spaces.active_id()).cloned();
+            self.reselect = true;
+        }
+        if self.reselect || shape(&self.spaces) != old_shape {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn account_kinds(&self) -> Vec<(String, AccountKind)> {
+        self.statuses.iter().map(|s| (s.account.id.clone(), s.account.kind)).collect()
+    }
+
+    pub fn open_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        let listed = self.items.iter().any(|i| i.conversation.id == id);
+        if !listed && let Ok(Some(c)) = self.store.conversation_meta(id) {
+            match self.spaces.find_containing(&c.account_id, c.kind).map(str::to_string) {
+                Some(target) => self.show_space(&target, cx),
+                None => {
+                    self.filter = FeedFilter::All;
+                    self.account_filter = None;
+                }
+            }
+            self.reselect = false;
+        }
+        self.mode = Mode::Inbox;
+        self.select(id, cx);
+        if !listed {
+            self.reload(cx);
+        }
     }
 
     pub fn set_filter(&mut self, filter: FeedFilter, cx: &mut Context<Self>) {
@@ -749,12 +828,7 @@ impl Model {
             FeedFilter::Unread => return "Unread".into(),
             FeedFilter::All => {}
         }
-        match self.tab {
-            Tab::Inbox => "Inbox",
-            Tab::Chats => "Chats",
-            Tab::Mail => "Mail",
-        }
-        .into()
+        self.spaces.current().map_or_else(|| "Inbox".into(), |s| s.name.clone())
     }
 
     pub fn live_summary(&self) -> (usize, usize) {
@@ -833,19 +907,24 @@ fn compute(
     store: &Store,
     filter: FeedFilter,
     account: Option<String>,
-    tab: Tab,
+    spaces: &Spaces,
     selected: Option<String>,
 ) -> Result<Snapshot, birdsong_core::StoreError> {
     let now = now_millis();
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, limit: 600 })?;
-    let feed = if filter == FeedFilter::All && account.is_none() {
+    let (members, needs) = spaces.current().map_or((Members::All, false), |s| (s.members.clone(), s.needs_you));
+    let scope = match (&account, &members) {
+        (Some(_), _) | (None, Members::All) => None,
+        (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
+    };
+    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: 600 })?;
+    let plain = filter == FeedFilter::All && account.is_none();
+    let feed = if plain && scope.is_none() {
         everything.clone()
     } else {
-        store.feed(&FeedQuery { filter, account_id: account.clone(), limit: 600 })?
+        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: 600 })?
     };
-    let plain = filter == FeedFilter::All && account.is_none();
-    let mut shown: Vec<FeedItem> = match (tab, plain) {
-        (Tab::Inbox, true) => {
+    let mut shown: Vec<FeedItem> = match (needs, plain) {
+        (true, true) => {
             let mut v: Vec<FeedItem> = feed.iter().filter(|i| needs_you(i, now)).cloned().collect();
             if let Some(sel) = &selected
                 && !v.iter().any(|i| &i.conversation.id == sel)
@@ -856,9 +935,7 @@ fn compute(
             }
             v
         }
-        (Tab::Chats, _) => feed.iter().filter(|i| i.conversation.kind != AccountKind::Email).cloned().collect(),
-        (Tab::Mail, _) => feed.iter().filter(|i| i.conversation.kind == AccountKind::Email).cloned().collect(),
-        (Tab::Inbox, false) => feed,
+        _ => feed,
     };
     shown.truncate(400);
     let companion = store
@@ -866,18 +943,25 @@ fn compute(
         .map(|c| (c.id, c.unread_count));
     Ok(Snapshot {
         companion,
-        inbox_count: everything.iter().filter(|i| needs_you(i, now)).count(),
-        chats_unread: everything
-            .iter()
-            .filter(|i| i.conversation.kind != AccountKind::Email && i.conversation.unread_count > 0)
-            .count(),
-        mail_unread: everything
-            .iter()
-            .filter(|i| i.conversation.kind == AccountKind::Email && i.conversation.unread_count > 0)
-            .count(),
+        badges: badges(spaces, &everything, now),
         unread_total: store.counts()?.unread,
         items: shown,
     })
+}
+
+fn badges(spaces: &Spaces, items: &[FeedItem], now: i64) -> Vec<(String, usize)> {
+    spaces
+        .list()
+        .iter()
+        .map(|s| {
+            let n = items
+                .iter()
+                .filter(|i| s.members.contains(&i.conversation.account_id, i.conversation.kind))
+                .filter(|i| if s.needs_you { needs_you(i, now) } else { i.conversation.unread_count > 0 })
+                .count();
+            (s.id.clone(), n)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -925,6 +1009,54 @@ mod tests {
         );
         let later = [pending(2, "c", 10_100, PendingState::Sending)];
         assert!(echoed(&later, "c", &[message("m1", 10_050, true)], &["m1".into()]).is_empty());
+    }
+
+    fn seeded_store() -> Store {
+        let s = Store::in_memory().unwrap_or_else(|e| unreachable!("{e}"));
+        for (id, kind) in [("mail", AccountKind::Email), ("chat", AccountKind::Matrix), ("work", AccountKind::Matrix)] {
+            let a = birdsong_core::Account { id: id.into(), kind, label: id.into(), self_handle: "me".into(), color_hex: "#000000".into() };
+            assert!(s.upsert_account(&a).is_ok());
+        }
+        let now = now_millis();
+        let incoming = |n: i64, thread: &str, read: bool| birdsong_core::IncomingMessage {
+            external_id: format!("{thread}-{n}"),
+            thread_key: thread.into(),
+            thread_title: thread.into(),
+            sender_handle: "them".into(),
+            sent_at: now - 30 * 86_400_000 + n,
+            body: "hi".into(),
+            read,
+            ..Default::default()
+        };
+        let chats: Vec<_> = (0..650).map(|n| incoming(1_000 + n, &format!("chat{n}"), true)).collect();
+        assert!(s.ingest_batch("chat", AccountKind::Matrix, &chats).is_ok());
+        assert!(s.ingest_batch("mail", AccountKind::Email, &[incoming(1, "old-mail", false)]).is_ok());
+        assert!(s.ingest_batch("work", AccountKind::Matrix, &[incoming(2, "work-chat", false)]).is_ok());
+        s
+    }
+
+    fn shown(s: &Store, spaces: &Spaces) -> Vec<String> {
+        let snap = compute(s, FeedFilter::All, None, spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
+        snap.items.iter().map(|i| i.conversation.account_id.clone()).collect()
+    }
+
+    #[test]
+    fn workspaces_filter_by_account_set_before_the_cap() {
+        let s = seeded_store();
+        let mut spaces = Spaces::seeded();
+        assert!(spaces.activate("mail"));
+        assert_eq!(shown(&s, &spaces), ["mail"]);
+        assert!(spaces.activate("chats"));
+        let chats = shown(&s, &spaces);
+        assert_eq!(chats.len(), 400);
+        assert!(chats.iter().all(|a| a == "chat"));
+        let work = spaces.add("Work", Members::Accounts { ids: vec!["work".into(), "mail".into()] });
+        assert!(spaces.activate(&work));
+        assert_eq!(shown(&s, &spaces), ["work", "mail"]);
+        let snap = compute(&s, FeedFilter::All, None, &spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids: Vec<&str> = snap.badges.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids, ["inbox", "chats", "mail", work.as_str()]);
+        assert_eq!(snap.badges.iter().find(|(i, _)| i == "chats").map(|(_, n)| *n), Some(0));
     }
 
     #[test]

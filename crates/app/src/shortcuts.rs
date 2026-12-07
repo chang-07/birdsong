@@ -233,7 +233,7 @@ impl Render for ShortcutsSheet {
         let mut columns: [Vec<AnyElement>; 2] = [vec![], vec![]];
         for (i, g) in GROUPS.iter().enumerate() {
             let rows = ALL.into_iter().filter(|a| a.group() == *g).map(|a| self.row(&t, &keys, a, cx).into_any_element()).collect();
-            if let Some(col) = columns.get_mut(i / 2) {
+            if let Some(col) = columns.get_mut(usize::from(i >= 3)) {
                 col.push(section(&t, g, rows).into_any_element());
             }
         }
