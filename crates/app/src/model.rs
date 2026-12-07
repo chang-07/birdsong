@@ -230,11 +230,18 @@ impl Model {
                 if m.reload_gen != generation {
                     return;
                 }
-                match snap {
+                let changed = match snap {
                     Ok(s) => m.apply(s, thread, cx),
-                    Err(e) => m.error = Some(e.to_string()),
+                    Err(e) => {
+                        m.error = Some(e.to_string());
+                        true
+                    }
+                };
+                // Most engine events touch nothing on screen; redraw only when
+                // the snapshot differs (thread loads notify for themselves).
+                if changed {
+                    cx.notify();
                 }
-                cx.notify();
                 if from_engine
                     && let EngineReload::Running { queued } = std::mem::replace(&mut m.engine_reload, EngineReload::Idle)
                     && let Some(thread) = queued
@@ -246,10 +253,17 @@ impl Model {
         .detach();
     }
 
-    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) {
+    /// Take a fresh feed snapshot; whether anything it shows changed.
+    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) -> bool {
         let first_load = !self.loaded;
         self.loaded = true;
-        if self.items != s.items {
+        let fresh_items = self.items != s.items;
+        let changed = first_load
+            || fresh_items
+            || self.badges != s.badges
+            || self.unread_total != s.unread_total
+            || self.companion != s.companion;
+        if fresh_items {
             self.items = s.items;
         }
         self.badges = s.badges;
@@ -263,6 +277,7 @@ impl Model {
                     self.selected = None;
                     self.thread = None;
                     cx.emit(ModelEvent::SelectionChanged { auto: true });
+                    return true;
                 }
             }
         } else if first_load && self.selected.is_none()
@@ -272,6 +287,7 @@ impl Model {
         } else if self.selected.is_some() && (thread || self.thread.is_none()) {
             self.load_selection(cx);
         }
+        changed
     }
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -996,6 +1012,10 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     }
 }
 
+/// Conversations read for badges and the needs-you view, and the most a list shows.
+const FEED_SCAN: usize = 600;
+const FEED_SHOWN: usize = 400;
+
 fn compute(
     store: &Store,
     filter: FeedFilter,
@@ -1009,37 +1029,31 @@ fn compute(
         (Some(_), _) | (None, Members::All) => None,
         (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
     };
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: 600 })?;
+    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?;
+    let badges = badges(spaces, &everything, now);
     let plain = filter == FeedFilter::All && account.is_none();
+    // Only the needs-you view filters after the query and so needs the longer
+    // scan; every other view shows the first FEED_SHOWN rows as they come.
+    let limit = if needs && plain { FEED_SCAN } else { FEED_SHOWN };
     let feed = if plain && scope.is_none() {
-        everything.clone()
+        everything
     } else {
-        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: 600 })?
+        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: limit as i64 })?
     };
-    let mut shown: Vec<FeedItem> = match (needs, plain) {
-        (true, true) => {
-            let mut v: Vec<FeedItem> = feed.iter().filter(|i| needs_you(i, now)).cloned().collect();
-            if let Some(sel) = &selected
-                && !v.iter().any(|i| &i.conversation.id == sel)
-                && let Some(kept) = feed.iter().find(|i| &i.conversation.id == sel)
-            {
-                v.push(kept.clone());
-                v.sort_by_key(|i| std::cmp::Reverse(i.conversation.last_activity));
-            }
-            v
-        }
-        _ => feed,
+    let mut shown: Vec<FeedItem> = if needs && plain {
+        // The selected conversation stays listed after it stops needing you, in
+        // its place by activity (the feed is already in that order).
+        feed.into_iter().filter(|i| needs_you(i, now) || selected.as_ref() == Some(&i.conversation.id)).collect()
+    } else {
+        feed
     };
-    shown.truncate(400);
+    shown.truncate(FEED_SHOWN);
+    // Filtering in place keeps the buffer the whole scan was read into.
+    shown.shrink_to_fit();
     let companion = store
         .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
         .map(|c| (c.id, c.unread_count));
-    Ok(Snapshot {
-        companion,
-        badges: badges(spaces, &everything, now),
-        unread_total: store.counts()?.unread,
-        items: shown,
-    })
+    Ok(Snapshot { companion, badges, unread_total: store.counts()?.unread, items: shown })
 }
 
 fn badges(spaces: &Spaces, items: &[FeedItem], now: i64) -> Vec<(String, usize)> {

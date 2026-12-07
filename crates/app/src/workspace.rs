@@ -271,7 +271,7 @@ impl Workspace {
             return Rc::default();
         }
         self.mention_roster.borrow_mut().get(&conv.id, msgs.len(), || {
-            crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+            crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), usize::MAX)
         })
     }
 
@@ -1136,9 +1136,8 @@ impl Workspace {
                 (info.title.clone(), sub)
             };
             let faces: Vec<(String, String)> = match m.thread.as_ref().filter(|(t, _)| t.id == c.id) {
-                Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+                Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), 3)
                     .into_iter()
-                    .take(3)
                     .map(|p| (p.handle, p.name))
                     .collect(),
                 None => m.items.iter().find(|i| i.conversation.id == c.id).map(|i| i.faces.clone()).unwrap_or_default(),
