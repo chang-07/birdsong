@@ -16,6 +16,8 @@ use sha1::{Digest, Sha1};
 pub const MEDIA_CAP: u64 = 500 * 1024 * 1024;
 pub const AVATAR_CAP: u64 = 100 * 1024 * 1024;
 pub const PREVIEW_CAP: u64 = 50 * 1024 * 1024;
+pub const THUMB_CAP: u64 = 256 * 1024 * 1024;
+pub const AVATAR_THUMB_CAP: u64 = 32 * 1024 * 1024;
 
 /// Directories Birdsong owns inside the support dir, created 0700 on startup.
 const CACHE_DIRS: [&str; 4] = ["media", "avatars", "requests", "link-previews"];
@@ -195,6 +197,9 @@ pub fn maintain(support: &Path) -> Evicted {
         ("media", MEDIA_CAP, &[][..]),
         ("avatars", AVATAR_CAP, &[AVATAR_INDEX][..]),
         ("link-previews", PREVIEW_CAP, &[][..]),
+        // Thumbnails are made from the files above and remade on demand.
+        ("media/thumbs", THUMB_CAP, &[][..]),
+        ("avatars/thumbs", AVATAR_THUMB_CAP, &[][..]),
     ] {
         let e = evict_lru(&support.join(dir), cap, keep);
         all.files += e.files;
