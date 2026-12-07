@@ -6,9 +6,10 @@
 #   M2_PULL=target/release/examples/perf scripts/m2-cargo.sh build --release --example perf -p birdsong-core
 #
 # The checkout (without target/ and other build output) is rsynced to
-# chang-m2:~/m2-e2e/birdsong-cargo/src/<checkout-name>, and cargo runs there with one
-# target dir shared by every checkout (~/m2-e2e/birdsong-cargo/target), so
-# dependencies build once. Cargo's own lock serialises concurrent runs. Paths in
+# chang-m2:~/m2-e2e/birdsong-cargo/src/<checkout-name>, and cargo runs there with that
+# checkout's own target dir (~/m2-e2e/birdsong-cargo/target-<checkout-name>). Sharing
+# one is unsafe: cargo keys workspace crates by their path inside the workspace, so
+# checkouts would reuse each other's artifacts. Remove the target dir when done. Paths in
 # M2_PULL (space-separated, relative to the target dir) are copied back into this
 # checkout's target/m2/. Refuses to start when m2 has under 20 GB free.
 set -euo pipefail
@@ -25,7 +26,7 @@ fi
 rsync -a --delete --exclude /target --exclude /bench-results --exclude /.build --exclude '*.app' \
     --exclude /video --exclude /.git "$ROOT/" "$HOST:$BASE/src/$NAME/"
 ARGS=$(printf '%q ' "$@")
-ssh "$HOST" "cd \"\$HOME/$BASE/src/$NAME\" && CARGO_TARGET_DIR=\"\$HOME/$BASE/target\" \$HOME/.cargo/bin/cargo $ARGS"
+ssh "$HOST" "cd \"\$HOME/$BASE/src/$NAME\" && CARGO_TARGET_DIR=\"\$HOME/$BASE/target-$NAME\" \$HOME/.cargo/bin/cargo $ARGS"
 for p in ${=M2_PULL:-}; do
     mkdir -p "$ROOT/target/m2/${p:h}"
     rsync -a "$HOST:$BASE/target/$p" "$ROOT/target/m2/$p"

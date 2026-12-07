@@ -49,14 +49,14 @@ if ! ssh "$HOST" "test -f \"\$HOME/$FIXTURE/home/birdsong.sqlite\""; then
     rsync -a "$STAGE/home/" "$HOST:$FIXTURE/home/"
     rm -rf "$STAGE"
     ssh "$HOST" "cd \"\$HOME/$CARGO_BASE/src/$NAME\" && PERF_DB=\"\$HOME/$FIXTURE/home/birdsong.sqlite\" PERF_CONVS=2800 PERF_MSGS=35000 PERF_RUNS=1 \
-        CARGO_TARGET_DIR=\"\$HOME/$CARGO_BASE/target\" \$HOME/.cargo/bin/cargo run -q --release -p birdsong-core --example perf >/dev/null \
+        CARGO_TARGET_DIR=\"\$HOME/$CARGO_BASE/target-$NAME\" \$HOME/.cargo/bin/cargo run -q --release -p birdsong-core --example perf >/dev/null \
         && sqlite3 \"\$HOME/$FIXTURE/home/birdsong.sqlite\" 'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null"
 fi
 
 echo "Building $LABEL on $HOST with the bench feature…"
 ssh "$HOST" "cd \"\$HOME/$CARGO_BASE/src/$NAME\" && rm -rf \"\$HOME/$REMOTE\" && mkdir -p \"\$HOME/$REMOTE\" && \
     PATH=\"\$HOME/.cargo/bin:\$PATH\" BIRDSONG_INSTALL=0 BIRDSONG_APP_FEATURES=bench BIRDSONG_SIGN_IDENTITY=- \
-    CARGO_TARGET_DIR=\"\$HOME/$CARGO_BASE/target\" scripts/bundle-rs.sh \"\$HOME/$REMOTE/out\" >/dev/null 2>&1" \
+    CARGO_TARGET_DIR=\"\$HOME/$CARGO_BASE/target-$NAME\" scripts/bundle-rs.sh \"\$HOME/$REMOTE/out\" >/dev/null 2>&1" \
     || { echo "error: build failed on $HOST" >&2; exit 1; }
 
 echo "Waiting for the m2 bench lock…"
