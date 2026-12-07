@@ -38,6 +38,11 @@ enum State {
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static STATES: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Signalled whenever an attachment, link preview or avatar finishes loading, so the
+/// redraw loop below sleeps until there is something new to show.
+static REDRAW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Loads that finish within this window share one redraw.
+const REDRAW_COALESCE: Duration = Duration::from_millis(100);
 static FAILED_AT: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -51,6 +56,13 @@ pub fn runtime() -> Option<&'static tokio::runtime::Handle> {
 
 fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    request_redraw();
+}
+
+/// Ask for the windows to be redrawn because cached media (attachments, link
+/// previews, avatars) changed. Cheap and callable from any thread.
+pub fn request_redraw() {
+    REDRAW.notify_one();
 }
 
 pub fn install(rt: tokio::runtime::Handle, cx: &mut App) {
@@ -62,15 +74,15 @@ pub fn install(rt: tokio::runtime::Handle, cx: &mut App) {
         KeyBinding::new("-", ViewerZoomOut, Some("ImageViewer")),
         KeyBinding::new("0", ViewerActualSize, Some("ImageViewer")),
     ]);
+    birdsong_local::AvatarDirectory::shared().set_listener(request_redraw);
+    // Event-driven: this used to wake every 250 ms for the life of the app, window or
+    // not. Now it sleeps until a load finishes, then waits briefly so a burst of loads
+    // costs one redraw.
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut last = (0, 0);
-        let mut ticks: u64 = 0;
         loop {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            ticks += 1;
-            if ticks.is_multiple_of(20) {
-                crate::avatar::expire_misses();
-            }
+            REDRAW.notified().await;
+            cx.background_executor().timer(REDRAW_COALESCE).await;
             let now = (GENERATION.load(Ordering::Relaxed) ^ crate::embeds::generation().rotate_left(32), crate::avatar::generation());
             if now != last {
                 last = now;

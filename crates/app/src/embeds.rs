@@ -67,6 +67,7 @@ pub fn set_enabled(on: bool) {
         STATES.lock().clear();
     }
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    crate::media::request_redraw();
 }
 
 pub fn install(model: &Entity<crate::model::Model>, cx: &mut App) {
@@ -473,6 +474,7 @@ pub fn lookup(u: &str) -> Option<Preview> {
         let result = load(owned.clone()).await;
         STATES.lock().insert(owned, result.map_or(State::Failed, |p| State::Ready(Box::new(p))));
         GENERATION.fetch_add(1, Ordering::Relaxed);
+        crate::media::request_redraw();
     });
     None
 }

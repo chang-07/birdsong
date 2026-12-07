@@ -20,10 +20,13 @@ struct State {
     in_flight: HashSet<String>,
 }
 
+type Listener = Arc<dyn Fn() + Send + Sync>;
+
 pub struct AvatarDirectory {
     cache_dir: PathBuf,
     state: Mutex<State>,
     generation: AtomicU64,
+    listener: Mutex<Option<Listener>>,
 }
 
 static SHARED: LazyLock<Arc<AvatarDirectory>> = LazyLock::new(|| Arc::new(AvatarDirectory::new(birdsong_core::paths::avatars())));
@@ -52,15 +55,25 @@ impl AvatarDirectory {
 
     pub fn new(cache_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
-        Self { cache_dir, state: Mutex::new(State::default()), generation: AtomicU64::new(0) }
+        Self { cache_dir, state: Mutex::new(State::default()), generation: AtomicU64::new(0), listener: Mutex::new(None) }
     }
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// Called (from any thread) after the generation changes, so a UI can redraw on
+    /// demand instead of polling `generation`.
+    pub fn set_listener(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.listener.lock() = Some(Arc::new(f));
+    }
+
     fn bump(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        let listener = self.listener.lock().clone();
+        if let Some(f) = listener {
+            f();
+        }
     }
 
     pub fn register_image(&self, handle: &str, data: Vec<u8>) {
