@@ -109,21 +109,79 @@ fn select(db: &Connection, tail: &str, params: &[&dyn rusqlite::ToSql]) -> anyho
     Ok(rows.filter_map(Result::ok).collect())
 }
 
+pub fn mailbox_dir(root: &Path, url: &str) -> Option<PathBuf> {
+    let parsed = url::Url::parse(url).ok()?;
+    let mut dir = root.join(parsed.host_str().filter(|h| !h.is_empty())?);
+    let mut any = false;
+    for seg in parsed.path_segments()?.filter(|s| !s.is_empty()) {
+        let name = percent_encoding::percent_decode_str(seg).decode_utf8().ok()?;
+        if name.contains('/') || name == ".." || name == "." {
+            return None;
+        }
+        dir.push(format!("{name}.mbox"));
+        any = true;
+    }
+    any.then_some(dir)
+}
+
+fn scan(start: &Path, nested: bool, files: &mut HashMap<i64, PathBuf>) -> usize {
+    let mut found = 0;
+    let mut stack = vec![start.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "MailData" && (nested || !name.ends_with(".mbox")) {
+                    stack.push(path);
+                }
+            } else if let Some(stem) = name.strip_suffix(".emlx") {
+                found += 1;
+                let partial = stem.ends_with(".partial");
+                if let Ok(id) = stem.trim_end_matches(".partial").parse::<i64>()
+                    && (!partial || !files.get(&id).is_some_and(|p| !p.to_string_lossy().ends_with(".partial.emlx")))
+                {
+                    files.insert(id, path);
+                }
+            }
+        }
+    }
+    found
+}
+
+const RESCAN_MAILBOX_EVERY: Duration = Duration::from_secs(10);
+
 pub struct Reader {
     root: PathBuf,
     files: Mutex<HashMap<i64, PathBuf>>,
     last_reindex: Mutex<Option<Instant>>,
+    dirs: Mutex<HashMap<i64, PathBuf>>,
+    scanned: Mutex<HashMap<PathBuf, (Instant, usize)>>,
 }
 
 #[derive(Debug, Default)]
 pub struct SyncState {
     pub unread_seen: HashMap<i64, i64>,
     pub missing_since: HashMap<i64, Instant>,
+    db: Option<(Connection, Option<(u64, u64)>)>,
+    version: Option<i64>,
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 impl Reader {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, files: Mutex::new(HashMap::new()), last_reindex: Mutex::new(None) }
+        Self {
+            root,
+            files: Mutex::new(HashMap::new()),
+            last_reindex: Mutex::new(None),
+            dirs: Mutex::new(HashMap::new()),
+            scanned: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn index_path(&self) -> PathBuf {
@@ -144,8 +202,9 @@ impl Reader {
 
     pub fn folders(&self, db: &Connection) -> anyhow::Result<HashMap<i64, Folder>> {
         let mut stmt = db.prepare("SELECT ROWID, url FROM mailboxes")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        Ok(rows.filter_map(Result::ok).filter_map(|(id, url)| folder_for(&url).map(|f| (id, f))).collect())
+        let rows: Vec<(i64, String)> = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.filter_map(Result::ok).collect();
+        *self.dirs.lock() = rows.iter().filter_map(|(id, url)| mailbox_dir(&self.root, url).map(|d| (*id, d))).collect();
+        Ok(rows.into_iter().filter_map(|(id, url)| folder_for(&url).map(|f| (id, f))).collect())
     }
 
     pub fn rows(&self, db: &Connection, folders: &HashMap<i64, Folder>, after: Option<i64>, since: i64) -> anyhow::Result<Vec<Row>> {
@@ -180,7 +239,7 @@ impl Reader {
         let hits = select(&db, "g.message_id_header IN (?1, ?2) ORDER BY m.ROWID DESC LIMIT 5", &[&wanted, &format!("<{wanted}>")])?;
         let Some(row) = hits.into_iter().next() else { return Ok(None) };
         let folder = folders.get(&row.mailbox).copied().unwrap_or(Folder::Inbox);
-        let source = self.source(row.rowid);
+        let source = self.source_in(row.rowid, row.mailbox);
         Ok(Some((row, folder, source)))
     }
 
@@ -225,37 +284,50 @@ impl Reader {
             *last = Some(Instant::now());
         }
         let mut files = HashMap::new();
-        let mut stack = vec![self.root.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-            for e in entries.flatten() {
-                let path = e.path();
-                let name = e.file_name().to_string_lossy().into_owned();
-                if path.is_dir() {
-                    if name != "MailData" {
-                        stack.push(path);
-                    }
-                } else if let Some(stem) = name.strip_suffix(".emlx") {
-                    let partial = stem.ends_with(".partial");
-                    if let Ok(id) = stem.trim_end_matches(".partial").parse::<i64>()
-                        && (!partial || !files.contains_key(&id))
-                    {
-                        files.insert(id, path);
-                    }
-                }
-            }
-        }
+        scan(&self.root, true, &mut files);
         *self.files.lock() = files;
     }
 
-    pub fn source(&self, rowid: i64) -> Option<Vec<u8>> {
-        let mut path = self.files.lock().get(&rowid).cloned();
-        if path.is_none() {
-            self.reindex();
-            path = self.files.lock().get(&rowid).cloned();
+    fn rescan_mailbox(&self, mailbox: i64) -> bool {
+        let Some(dir) = self.dirs.lock().get(&mailbox).cloned() else { return false };
+        if !dir.is_dir() {
+            return false;
         }
-        let data = std::fs::read(path?).ok()?;
-        emlx_payload(&data).map(<[u8]>::to_vec)
+        if let Some((at, found)) = self.scanned.lock().get(&dir)
+            && at.elapsed() < RESCAN_MAILBOX_EVERY
+        {
+            return *found > 0;
+        }
+        let found = scan(&dir, false, &mut self.files.lock());
+        self.scanned.lock().insert(dir, (Instant::now(), found));
+        found > 0
+    }
+
+    fn read(&self, rowid: i64) -> Option<Vec<u8>> {
+        let path = self.files.lock().get(&rowid).cloned()?;
+        match std::fs::read(&path) {
+            Ok(data) => emlx_payload(&data).map(<[u8]>::to_vec),
+            Err(_) => {
+                self.files.lock().remove(&rowid);
+                None
+            }
+        }
+    }
+
+    pub fn source(&self, rowid: i64) -> Option<Vec<u8>> {
+        self.read(rowid).or_else(|| {
+            self.reindex();
+            self.read(rowid)
+        })
+    }
+
+    pub fn source_in(&self, rowid: i64, mailbox: i64) -> Option<Vec<u8>> {
+        self.read(rowid).or_else(|| {
+            if !self.rescan_mailbox(mailbox) {
+                self.reindex();
+            }
+            self.read(rowid)
+        })
     }
 }
 
@@ -302,18 +374,47 @@ impl AppleMailConnector {
     }
 
     pub fn sync_once(reader: &Reader, ctx: &Context, state: &mut SyncState) -> anyhow::Result<usize> {
-        let db = reader.open()?;
-        let folders = reader.folders(&db)?;
+        let identity = file_identity(&reader.index_path());
+        let (db, held) = match state.db.take() {
+            Some((db, held)) if held == identity => (db, held),
+            _ => {
+                state.version = None;
+                (reader.open()?, identity)
+            }
+        };
+        let result = Self::sync_with(reader, &db, ctx, state);
+        if result.is_ok() {
+            state.db = Some((db, held));
+        } else {
+            state.version = None;
+        }
+        result
+    }
+
+    fn sync_with(reader: &Reader, db: &Connection, ctx: &Context, state: &mut SyncState) -> anyhow::Result<usize> {
+        let version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if state.version == Some(version) && state.missing_since.is_empty() {
+            return Ok(0);
+        }
+        let delivered = Self::sync_changes(reader, db, ctx, state)?;
+        state.version = Some(version);
+        Ok(delivered)
+    }
+
+    fn sync_changes(reader: &Reader, db: &Connection, ctx: &Context, state: &mut SyncState) -> anyhow::Result<usize> {
+        #[cfg(test)]
+        tests::PASSES.with(|n| n.set(n.get() + 1));
+        let folders = reader.folders(db)?;
         let since = chrono::Utc::now().timestamp() - INITIAL_DAYS * 86_400;
         let after = ctx.cursor(CURSOR).and_then(|c| c.parse::<i64>().ok());
-        let rows = reader.rows(&db, &folders, after, since)?;
+        let rows = reader.rows(db, &folders, after, since)?;
         let rowids: Vec<i64> = rows.iter().map(|r| r.rowid).collect();
-        let recipients = reader.recipients(&db, &rowids)?;
+        let recipients = reader.recipients(db, &rowids)?;
         let mut batch: Vec<IncomingMessage> = Vec::with_capacity(rows.len());
         let mut cursor = after;
         for r in &rows {
             let Some(folder) = folders.get(&r.mailbox).copied() else { continue };
-            let source = reader.source(r.rowid);
+            let source = reader.source_in(r.rowid, r.mailbox);
             if source.is_none() && after.is_some() {
                 let first = *state.missing_since.entry(r.rowid).or_insert_with(Instant::now);
                 if first.elapsed() < HOLD_MISSING {
@@ -330,7 +431,7 @@ impl AppleMailConnector {
             state.missing_since.retain(|id, _| *id > max);
         }
         let mut changed = false;
-        for (conv, unread) in reader.unread_by_conversation(&db, &folders, since)? {
+        for (conv, unread) in reader.unread_by_conversation(db, &folders, since)? {
             if state.unread_seen.insert(conv, unread) != Some(unread) && unread == 0 {
                 let id = Store::identifier(&[&ctx.account_id, &thread_key(conv, None, 0)]);
                 if ctx.store.mark_read(&id, true).is_ok() {
@@ -716,8 +817,8 @@ mod tests {
         let msgs = dir.path().join("A/INBOX.mbox/U/Data/Messages");
         let mime = "Message-ID: <m4@example.com>\r\nFrom: sam@example.com\r\nSubject: Full\r\n\r\nthe full body\r\n";
         std::fs::write(msgs.join("13.emlx"), format!("{}\n{mime}", mime.len())).unwrap();
-        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0, "reindex is rate limited");
-        *reader.last_reindex.lock() = None;
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0, "mailbox rescans are rate limited");
+        reader.scanned.lock().clear();
         assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
         assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("13"));
         let conv = store.conversation_by_external("applemail", "applemail:79").unwrap().unwrap();
@@ -728,6 +829,195 @@ mod tests {
         assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
         assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("14"));
         assert!(state.missing_since.is_empty());
+    }
+
+    thread_local! {
+        pub(super) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn passes() -> usize {
+        PASSES.with(std::cell::Cell::get)
+    }
+
+    fn add_inbox(dir: &Path, rowid: i64, with_file: bool) {
+        let index = Connection::open(dir.join("MailData/Envelope Index")).unwrap();
+        index
+            .execute_batch(&format!(
+                "INSERT INTO message_global_data VALUES ({rowid}, '<n{rowid}@example.com>');
+                 INSERT INTO messages VALUES ({rowid}, {rowid}, 1, 1, '', 1, 1, strftime('%s','now'), 0, 0, 0, {rowid});"
+            ))
+            .unwrap();
+        if with_file {
+            let mime = format!("Message-ID: <n{rowid}@example.com>\r\nFrom: sam@example.com\r\nSubject: New\r\n\r\nbody {rowid}\r\n");
+            let msgs = dir.join("A/INBOX.mbox/U/Data/Messages");
+            std::fs::write(msgs.join(format!("{rowid}.emlx")), format!("{}\n{mime}", mime.len())).unwrap();
+        }
+    }
+
+    #[test]
+    fn mailbox_urls_map_to_their_folders_on_disk() {
+        let root = Path::new("/r");
+        assert_eq!(mailbox_dir(root, "imap://A/INBOX"), Some(PathBuf::from("/r/A/INBOX.mbox")));
+        assert_eq!(mailbox_dir(root, "ews://U-1/Archives/2026"), Some(PathBuf::from("/r/U-1/Archives.mbox/2026.mbox")));
+        assert_eq!(mailbox_dir(root, "imap://A/Sent%20Messages"), Some(PathBuf::from("/r/A/Sent Messages.mbox")));
+        assert_eq!(mailbox_dir(root, "imap://A/a%2Fb"), None);
+        assert_eq!(mailbox_dir(root, "imap://A/"), None);
+        assert_eq!(mailbox_dir(root, "not a url"), None);
+    }
+
+    #[test]
+    fn quiet_passes_skip_the_index_and_changes_are_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let (_store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let mut state = SyncState::default();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 2);
+        let before = passes();
+        for _ in 0..3 {
+            assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0);
+        }
+        assert_eq!(passes(), before, "nothing changed, nothing read");
+        add_inbox(dir.path(), 20, true);
+        reader.scanned.lock().clear();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
+        assert_eq!(passes(), before + 1);
+
+        let index = Connection::open(dir.path().join("MailData/Envelope Index")).unwrap();
+        index.execute_batch("UPDATE messages SET read = 1 WHERE ROWID = 10;").unwrap();
+        AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap();
+        assert_eq!(passes(), before + 2, "a read-state change still gets a pass");
+    }
+
+    #[test]
+    fn new_mail_is_found_by_rescanning_only_its_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let (_store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let mut state = SyncState::default();
+        AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap();
+        let elsewhere = dir.path().join("A/Archive.mbox/U/Data/Messages");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("99.emlx"), "3\nabc").unwrap();
+        *reader.last_reindex.lock() = Some(Instant::now());
+        reader.scanned.lock().clear();
+        add_inbox(dir.path(), 20, true);
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("20"));
+        assert!(state.missing_since.is_empty());
+        assert!(!reader.files.lock().contains_key(&99), "other mailboxes are not walked");
+    }
+
+    #[test]
+    fn an_unmapped_mailbox_falls_back_to_the_full_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let db = reader.open().unwrap();
+        reader.folders(&db).unwrap();
+        let odd = dir.path().join("Elsewhere/U/Data/Messages");
+        std::fs::create_dir_all(&odd).unwrap();
+        let mime = "Subject: x\r\n\r\nfound\r\n";
+        std::fs::write(odd.join("12.emlx"), format!("{}\n{mime}", mime.len())).unwrap();
+        assert!(reader.source_in(12, 3).is_some(), "Junk.mbox does not exist on disk");
+        std::fs::create_dir_all(dir.path().join("A/Junk.mbox")).unwrap();
+        reader.files.lock().clear();
+        *reader.last_reindex.lock() = None;
+        assert!(reader.source_in(12, 3).is_some(), "an empty mailbox folder means the mapping is wrong");
+    }
+
+    #[test]
+    fn a_replaced_index_is_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let (_store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let mut state = SyncState::default();
+        AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap();
+        let path = reader.index_path();
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&path, &copy).unwrap();
+        let index = Connection::open(&copy).unwrap();
+        index
+            .execute_batch(
+                "INSERT INTO message_global_data VALUES (30, '<n30@example.com>');
+                 INSERT INTO messages VALUES (30, 30, 1, 1, '', 1, 1, strftime('%s','now'), 0, 0, 0, 30);",
+            )
+            .unwrap();
+        drop(index);
+        std::fs::rename(&copy, &path).unwrap();
+        let mime = "Message-ID: <n30@example.com>\r\nSubject: x\r\n\r\nbody\r\n";
+        std::fs::write(dir.path().join("A/INBOX.mbox/U/Data/Messages/30.emlx"), format!("{}\n{mime}", mime.len())).unwrap();
+        reader.scanned.lock().clear();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
+    }
+
+    fn big_fixture(dir: &Path, boxes: usize, per_box: i64, inbox_rows: i64) {
+        fixture(dir);
+        let index = Connection::open(dir.join("MailData/Envelope Index")).unwrap();
+        index.execute_batch("BEGIN;").unwrap();
+        for b in 0..boxes {
+            index.execute("INSERT INTO mailboxes VALUES (?1, ?2)", rusqlite::params![100 + b as i64, format!("imap://A/Box{b}")]).unwrap();
+            let msgs = dir.join(format!("A/Box{b}.mbox/U/Data/{}/Messages", b % 10));
+            std::fs::create_dir_all(&msgs).unwrap();
+            for i in 0..per_box {
+                std::fs::write(msgs.join(format!("{}.emlx", 1_000_000 + b as i64 * per_box + i)), "3\nabc").unwrap();
+            }
+        }
+        let msgs = dir.join("A/INBOX.mbox/U/Data/Messages");
+        let mime = "Subject: x\r\n\r\nbody\r\n";
+        for r in 1000..1000 + inbox_rows {
+            index
+                .execute_batch(&format!(
+                    "INSERT INTO message_global_data VALUES ({r}, '<b{r}@example.com>');
+                     INSERT INTO messages VALUES ({r}, {r}, 1, 1, '', 1, 1, strftime('%s','now') - 3600, 0, 0, 0, {r});"
+                ))
+                .unwrap();
+            std::fs::write(msgs.join(format!("{r}.emlx")), format!("{}\n{mime}", mime.len())).unwrap();
+        }
+        index.execute_batch("COMMIT;").unwrap();
+    }
+
+    fn expire_scans(reader: &Reader) {
+        *reader.last_reindex.lock() = None;
+        reader.scanned.lock().clear();
+    }
+
+    fn median(mut v: Vec<Duration>) -> Duration {
+        v.sort();
+        v[v.len() / 2]
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_apple_mail_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        big_fixture(dir.path(), 20, 2500, 2000);
+        let (_store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let mut state = SyncState::default();
+        let t = Instant::now();
+        AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap();
+        eprintln!("first pass (2000 inbox rows, 50k emlx on disk): {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let idle: Vec<Duration> = (0..7)
+            .map(|_| {
+                let t = Instant::now();
+                AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap();
+                t.elapsed()
+            })
+            .collect();
+        eprintln!("idle pass: {:.2} ms", median(idle).as_secs_f64() * 1000.0);
+        let fresh: Vec<Duration> = (0..7)
+            .map(|i| {
+                add_inbox(dir.path(), 5000 + i, true);
+                expire_scans(&reader);
+                let t = Instant::now();
+                assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
+                t.elapsed()
+            })
+            .collect();
+        eprintln!("new message, file not indexed yet: {:.1} ms", median(fresh).as_secs_f64() * 1000.0);
     }
 
     #[test]

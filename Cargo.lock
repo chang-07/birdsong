@@ -780,6 +780,7 @@ dependencies = [
  "encoding_rs",
  "mail-parser",
  "parking_lot",
+ "percent-encoding",
  "rand 0.9.5",
  "regex",
  "reqwest 0.13.5",

@@ -157,6 +157,12 @@ impl SyncSlice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoomKey {
+    pub room_id: String,
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ImportResult {
     pub imported: usize,
@@ -257,31 +263,39 @@ impl Crypto {
         self.machine.device_id().to_string()
     }
 
-    pub async fn receive(&self, slice: SyncSlice) {
+    pub async fn receive(&self, slice: SyncSlice) -> HashSet<RoomKey> {
         let count = slice.to_device_events.len();
         cryptolog::write(&format!(
             "sync: toDevice={count} changed={} otk={:?}",
             slice.changed_devices.len(),
             slice.one_time_key_counts
         ));
-        if let Err(e) = self.receive_events(&slice, slice.to_device_events.clone(), true).await {
-            cryptolog::write(&format!("receiveSyncChanges failed: {e:#}"));
-            let mut salvaged = 0;
-            for (i, event) in slice.to_device_events.iter().enumerate() {
-                match self.receive_events(&slice, vec![event.clone()], i == 0).await {
-                    Ok(()) => salvaged += 1,
-                    Err(e) => {
-                        let kind = event.get("type").and_then(Value::as_str).unwrap_or("?");
-                        cryptolog::write(&format!("POISON event type={kind}: {e:#}"));
+        let mut keys = HashSet::new();
+        match self.receive_events(&slice, slice.to_device_events.clone(), true).await {
+            Ok(k) => keys.extend(k),
+            Err(e) => {
+                cryptolog::write(&format!("receiveSyncChanges failed: {e:#}"));
+                let mut salvaged = 0;
+                for (i, event) in slice.to_device_events.iter().enumerate() {
+                    match self.receive_events(&slice, vec![event.clone()], i == 0).await {
+                        Ok(k) => {
+                            salvaged += 1;
+                            keys.extend(k);
+                        }
+                        Err(e) => {
+                            let kind = event.get("type").and_then(Value::as_str).unwrap_or("?");
+                            cryptolog::write(&format!("POISON event type={kind}: {e:#}"));
+                        }
                     }
                 }
+                cryptolog::write(&format!("salvaged {salvaged} of {count} to-device events"));
             }
-            cryptolog::write(&format!("salvaged {salvaged} of {count} to-device events"));
         }
         self.drain_outgoing().await;
+        keys
     }
 
-    async fn receive_events(&self, slice: &SyncSlice, events: Vec<Value>, with_state: bool) -> anyhow::Result<()> {
+    async fn receive_events(&self, slice: &SyncSlice, events: Vec<Value>, with_state: bool) -> anyhow::Result<Vec<RoomKey>> {
         let mut raw = Vec::with_capacity(events.len());
         for e in events {
             raw.push(Raw::from_json(serde_json::value::to_raw_value(&e)?));
@@ -312,10 +326,18 @@ impl Crypto {
             unused_fallback_keys: fallback.as_deref(),
             next_batch_token: Some(slice.next_batch.clone()),
         };
-        guarded("receive", async { Ok(self.machine.receive_sync_changes(changes, &settings()).await.map(|_| ())?) }).await
+        guarded("receive", async {
+            let (_, keys) = self.machine.receive_sync_changes(changes, &settings()).await?;
+            Ok(keys.into_iter().map(|k| RoomKey { room_id: k.room_id.to_string(), session_id: k.session_id }).collect())
+        })
+        .await
     }
 
     pub async fn decrypt(&self, event: &Value, room_id: &str) -> Option<Value> {
+        self.decrypt_logged(event, room_id, true).await
+    }
+
+    pub async fn decrypt_logged(&self, event: &Value, room_id: &str, log: bool) -> Option<Value> {
         let attempt = guarded("decrypt", async {
             let raw: Raw<EncryptedEvent> = Raw::from_json(serde_json::value::to_raw_value(event)?);
             let room = RoomId::parse(room_id)?;
@@ -332,7 +354,9 @@ impl Crypto {
         match attempt {
             Ok(v) => Some(v),
             Err(e) => {
-                cryptolog::write(&format!("decrypt failed in {room_id}: {e:#}"));
+                if log {
+                    cryptolog::write(&format!("decrypt failed in {room_id}: {e:#}"));
+                }
                 let session = event
                     .get("content")
                     .and_then(|c| c.get("session_id"))

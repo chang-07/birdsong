@@ -130,6 +130,12 @@ pub struct Reader {
     contacts_ttl: Duration,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Page {
     pub items: Vec<Item>,
     pub top: Option<i64>,
@@ -209,9 +215,12 @@ impl Reader {
             return Err(anyhow!(msg));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(test)]
+        OPENS.with(|n| n.set(n.get() + 1));
         let db = Connection::open_with_flags(&self.path, flags)
             .map_err(|e| anyhow!("cannot read Messages database ({e}); grant Full Disk Access"))?;
         db.busy_timeout(Duration::from_secs(3))?;
+        db.set_prepared_statement_cache_capacity(32);
         Ok(db)
     }
 
@@ -221,7 +230,9 @@ impl Reader {
         params: &[&dyn ToSql],
         mut each: impl FnMut(&rusqlite::Row<'_>) -> Option<T>,
     ) -> anyhow::Result<Vec<T>> {
-        let mut stmt = db.prepare(sql).map_err(|e| anyhow!("messages query failed: {e}"))?;
+        #[cfg(test)]
+        QUERIES.with(|n| n.set(n.get() + 1));
+        let mut stmt = db.prepare_cached(sql).map_err(|e| anyhow!("messages query failed: {e}"))?;
         let mut rows = stmt.query(params).map_err(|e| anyhow!("messages query failed: {e}"))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().context("messages query failed")? {
@@ -246,23 +257,66 @@ impl Reader {
     }
 
     fn chats_in(db: &Connection, names: &ContactBook, limit: i64) -> anyhow::Result<Vec<Chat>> {
-        let sql = "SELECT c.ROWID, c.guid, c.chat_identifier, IFNULL(c.display_name,''), IFNULL(c.service_name,''),
-                   MAX(m.date), SUM(CASE WHEN m.is_read = 0 AND m.is_from_me = 0 THEN 1 ELSE 0 END)
-            FROM chat c
-            JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
-            JOIN message m ON m.ROWID = cmj.message_id
-            GROUP BY c.ROWID ORDER BY MAX(m.date) DESC LIMIT ?";
-        let raw = Self::rows(db, sql, &[&limit], |r| {
+        Ok(Self::recent_chats(db, names, None, limit)?.into_iter().map(|(c, _)| c).collect())
+    }
+
+    pub(crate) fn recent_chats(
+        db: &Connection,
+        names: &ContactBook,
+        guid: Option<&str>,
+        limit: i64,
+    ) -> anyhow::Result<Vec<(Chat, i64)>> {
+        let has_date = Self::rows(
+            db,
+            "SELECT COUNT(*) FROM pragma_table_info('chat_message_join') WHERE name = 'message_date'",
+            &[],
+            |r| Some(int(r, 0)),
+        )?;
+        let latest = if has_date.first().copied().unwrap_or(0) > 0 {
+            "COALESCE(NULLIF((SELECT MAX(j.message_date) FROM chat_message_join j WHERE j.chat_id = c.ROWID), 0),
+                      (SELECT MAX(m.date) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id
+                       WHERE j.chat_id = c.ROWID))"
+        } else {
+            "(SELECT MAX(m.date) FROM chat_message_join j JOIN message m ON m.ROWID = j.message_id WHERE j.chat_id = c.ROWID)"
+        };
+        let sql = format!(
+            "SELECT c.ROWID, c.guid, c.chat_identifier, IFNULL(c.display_name,''), IFNULL(c.service_name,''),
+                    {latest} AS latest,
+                    (SELECT MAX(j.message_id) FROM chat_message_join j WHERE j.chat_id = c.ROWID)
+             FROM chat c
+             WHERE (?1 IS NULL OR c.guid = ?1) AND EXISTS (SELECT 1 FROM chat_message_join j WHERE j.chat_id = c.ROWID)
+             ORDER BY latest DESC LIMIT ?2"
+        );
+        let raw = Self::rows(db, &sql, &[&guid, &limit], |r| {
             Some((int(r, 0), text(r, 1), text(r, 2), text(r, 3), text(r, 4), int(r, 5), int(r, 6)))
         })?;
+        let ids = serde_json::to_string(&raw.iter().map(|r| r.0).collect::<Vec<_>>())?;
+        let mut unread: HashMap<i64, i64> = HashMap::new();
+        Self::rows(
+            db,
+            "SELECT j.chat_id, COUNT(*) FROM message m CROSS JOIN chat_message_join j ON j.message_id = m.ROWID
+             WHERE m.is_read = 0 AND m.is_from_me = 0 AND j.chat_id IN (SELECT value FROM json_each(?))
+             GROUP BY j.chat_id",
+            &[&ids],
+            |r| {
+                unread.insert(int(r, 0), int(r, 1));
+                None::<()>
+            },
+        )?;
+        let mut handles: HashMap<i64, Vec<String>> = HashMap::new();
+        Self::rows(
+            db,
+            "SELECT chj.chat_id, h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id
+             WHERE chj.chat_id IN (SELECT value FROM json_each(?)) ORDER BY chj.chat_id, chj.handle_id",
+            &[&ids],
+            |r| {
+                handles.entry(int(r, 0)).or_default().push(text(r, 1));
+                None::<()>
+            },
+        )?;
         let mut out = Vec::with_capacity(raw.len());
-        for (rowid, guid, identifier, display, service, date, unread) in raw {
-            let handles = Self::rows(
-                db,
-                "SELECT h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id WHERE chj.chat_id = ?",
-                &[&rowid],
-                |r| Some(text(r, 0)),
-            )?;
+        for (rowid, guid, identifier, display, service, date, top) in raw {
+            let handles = handles.remove(&rowid).unwrap_or_default();
             let title = if !display.is_empty() {
                 display
             } else if handles.is_empty() {
@@ -270,45 +324,62 @@ impl Reader {
             } else {
                 handles.iter().map(|h| names.name(h)).collect::<Vec<_>>().join(", ")
             };
-            out.push(Chat {
+            let chat = Chat {
                 guid,
                 identifier,
                 title,
                 service,
                 participants: handles,
                 last_activity: apple_date_millis(date),
-                unread,
-            });
+                unread: unread.get(&rowid).copied().unwrap_or(0),
+            };
+            out.push((chat, top));
         }
         Ok(out)
     }
 
     pub fn chat(&self, guid: &str) -> anyhow::Result<Option<Chat>> {
-        Ok(self.chats(2000)?.into_iter().find(|c| c.guid == guid))
+        let names = self.contacts();
+        let db = self.open()?;
+        Ok(Self::recent_chats(&db, &names, Some(guid), 1)?.into_iter().next().map(|(c, _)| c))
     }
 
     pub fn tapbacks(&self, chat_guid: &str, after_row_id: i64) -> anyhow::Result<Vec<Tapback>> {
-        Self::tapbacks_in(&self.open()?, chat_guid, after_row_id)
+        Self::tapbacks_in(&self.open()?, chat_guid, after_row_id, i64::MAX)
     }
 
-    fn tapbacks_in(db: &Connection, chat_guid: &str, after_row_id: i64) -> anyhow::Result<Vec<Tapback>> {
+    fn tapback(r: &rusqlite::Row<'_>) -> Tapback {
+        Tapback {
+            row_id: int(r, 0),
+            target: tapback_target(&text(r, 1)),
+            kind: int(r, 2),
+            emoji: text(r, 3),
+            actor: if int(r, 4) != 0 { "me".into() } else { text(r, 5) },
+        }
+    }
+
+    fn tapbacks_in(db: &Connection, chat_guid: &str, after_row_id: i64, upto: i64) -> anyhow::Result<Vec<Tapback>> {
         let sql = "SELECT m.ROWID, IFNULL(m.associated_message_guid,''), m.associated_message_type,
                    IFNULL(m.associated_message_emoji,''), m.is_from_me, IFNULL(h.id,'')
             FROM chat c
             JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
             JOIN message m ON m.ROWID = cmj.message_id
             LEFT JOIN handle h ON h.ROWID = m.handle_id
-            WHERE c.guid = ? AND m.ROWID > ? AND m.associated_message_type BETWEEN 2000 AND 3999
+            WHERE c.guid = ? AND m.ROWID > ? AND m.ROWID <= ? AND m.associated_message_type BETWEEN 2000 AND 3999
             ORDER BY m.ROWID ASC";
-        Self::rows(db, sql, &[&chat_guid, &after_row_id], |r| {
-            Some(Tapback {
-                row_id: int(r, 0),
-                target: tapback_target(&text(r, 1)),
-                kind: int(r, 2),
-                emoji: text(r, 3),
-                actor: if int(r, 4) != 0 { "me".into() } else { text(r, 5) },
-            })
-        })
+        Self::rows(db, sql, &[&chat_guid, &after_row_id, &upto], |r| Some(Self::tapback(r)))
+    }
+
+    pub(crate) fn tapbacks_between(db: &Connection, after_row_id: i64, upto: i64) -> anyhow::Result<Vec<(String, Tapback)>> {
+        let sql = "SELECT m.ROWID, IFNULL(m.associated_message_guid,''), m.associated_message_type,
+                   IFNULL(m.associated_message_emoji,''), m.is_from_me, IFNULL(h.id,''), c.guid
+            FROM message m
+            CROSS JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+            JOIN chat c ON c.ROWID = cmj.chat_id
+            LEFT JOIN handle h ON h.ROWID = m.handle_id
+            WHERE m.ROWID > ? AND m.ROWID <= ? AND m.associated_message_type BETWEEN 2000 AND 3999
+            ORDER BY m.ROWID ASC";
+        Self::rows(db, sql, &[&after_row_id, &upto], |r| Some((text(r, 6), Self::tapback(r))))
     }
 
     pub fn messages(&self, chat_guid: &str, limit: i64, after_row_id: i64) -> anyhow::Result<Vec<Item>> {

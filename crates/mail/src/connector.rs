@@ -65,8 +65,37 @@ pub struct ImapConnector {
     credentials: CredentialResolver,
     ctx: Mutex<Option<Context>>,
     seen_queue: Mutex<Vec<String>>,
+    uids: Mutex<UidIndex>,
     wake: Notify,
     security: Option<Security>,
+}
+
+const MAX_INDEXED_UIDS: usize = 20_000;
+
+#[derive(Default)]
+struct UidIndex {
+    validity: String,
+    by_id: HashMap<String, u32>,
+}
+
+impl UidIndex {
+    fn note(&mut self, validity: &str, id: String, uid: u32) {
+        if self.validity != validity {
+            self.validity = validity.to_string();
+            self.by_id.clear();
+        }
+        if self.by_id.len() >= MAX_INDEXED_UIDS && !self.by_id.contains_key(&id) {
+            self.by_id.clear();
+        }
+        self.by_id.insert(id, uid);
+    }
+
+    fn get(&self, validity: &str, id: &str) -> Option<u32> {
+        if self.validity != validity {
+            return None;
+        }
+        self.by_id.get(id).copied()
+    }
 }
 
 impl ImapConnector {
@@ -85,6 +114,7 @@ impl ImapConnector {
             credentials: CredentialResolver::new(config.clone(), secrets),
             ctx: Mutex::new(None),
             seen_queue: Mutex::new(Vec::new()),
+            uids: Mutex::new(UidIndex::default()),
             wake: Notify::new(),
             security: None,
         })
@@ -177,6 +207,7 @@ impl ImapConnector {
         for chunk in window.chunks(FETCH_CHUNK as usize * 4) {
             for f in client.fetch_headers(&uid_set(chunk)).await? {
                 let id = mime::parse(&f.source).message_id().unwrap_or_else(|| synthetic_id(&validity, f.uid));
+                self.uids.lock().note(&validity, id.clone(), f.uid);
                 server.insert(id, f.flags.iter().any(|x| x == "\\Seen"));
             }
         }
@@ -261,12 +292,20 @@ impl ImapConnector {
         let worker = ctx.clone();
         let validity = ctx.cursor(CURSOR_UIDVALIDITY).unwrap_or_default();
         let base = ctx.cursor(CURSOR_LASTUID).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let highest = tokio::task::spawn_blocking(move || {
-            let batch: Vec<IncomingMessage> = fetched.iter().map(|f| convert(f, &account, &validity)).collect();
+        let v = validity.clone();
+        let (highest, seen) = tokio::task::spawn_blocking(move || {
+            let batch: Vec<IncomingMessage> = fetched.iter().map(|f| convert(f, &account, &v)).collect();
             worker.try_deliver_batch(&batch)?;
-            anyhow::Ok(fetched.iter().map(|f| f.uid).fold(base, u32::max))
+            let seen: Vec<(String, u32)> = batch.into_iter().zip(&fetched).map(|(m, f)| (m.external_id, f.uid)).collect();
+            anyhow::Ok((fetched.iter().map(|f| f.uid).fold(base, u32::max), seen))
         })
         .await??;
+        {
+            let mut index = self.uids.lock();
+            for (id, uid) in seen {
+                index.note(&validity, id, uid);
+            }
+        }
         if highest > 0 {
             ctx.set_cursor(CURSOR_LASTUID, &highest.to_string());
         }
@@ -275,27 +314,44 @@ impl ImapConnector {
 
     async fn flush_seen(&self, client: &mut ImapClient) -> anyhow::Result<()> {
         let ids = std::mem::take(&mut *self.seen_queue.lock());
+        if ids.is_empty() {
+            return Ok(());
+        }
         let validity = client.uid_validity.clone();
-        for (i, id) in ids.iter().enumerate() {
-            let result = async {
-                let uids = match synthetic_uid(id, &validity) {
-                    Some(uid) => vec![uid],
-                    None if id.starts_with("imap:") => vec![],
-                    None => client.search_message_id(id).await?,
-                };
-                for uid in uids {
-                    client.add_seen_flag(uid).await?;
+        let mut uids: Vec<u32> = Vec::new();
+        let mut unknown: Vec<&str> = Vec::new();
+        {
+            let index = self.uids.lock();
+            for id in &ids {
+                match synthetic_uid(id, &validity) {
+                    Some(uid) => uids.push(uid),
+                    None if id.starts_with("imap:") => {}
+                    None => match index.get(&validity, id) {
+                        Some(uid) => uids.push(uid),
+                        None => unknown.push(id),
+                    },
                 }
-                anyhow::Ok(())
             }
-            .await;
-            if let Err(e) = result {
-                let mut q = self.seen_queue.lock();
-                let rest = ids.get(i..).unwrap_or_default();
-                let room = MAX_SEEN_QUEUE.saturating_sub(q.len());
-                q.extend(rest.iter().take(room).cloned());
-                return Err(e);
+        }
+        let result = async {
+            for id in unknown {
+                let found = client.search_message_id(id).await?;
+                if let Some(uid) = found.first() {
+                    self.uids.lock().note(&validity, id.to_string(), *uid);
+                }
+                uids.extend(found);
             }
+            if !uids.is_empty() {
+                client.add_seen_flags(&uids).await?;
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let mut q = self.seen_queue.lock();
+            let room = MAX_SEEN_QUEUE.saturating_sub(q.len());
+            q.extend(ids.into_iter().take(room));
+            return Err(e);
         }
         Ok(())
     }
