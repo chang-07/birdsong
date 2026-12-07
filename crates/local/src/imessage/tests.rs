@@ -336,7 +336,7 @@ async fn live_updates_arrive_via_watcher_or_poll() {
     let task = tokio::spawn(async move { runner.run(ctx).await });
     let conv_id = Store::identifier(&["imessage-local", "iMessage;-;+15550100001"]);
     for _ in 0..100 {
-        if store.conversation(&conv_id).unwrap().is_some() {
+        if store.conversation(&conv_id).ok().flatten().is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -344,7 +344,7 @@ async fn live_updates_arrive_via_watcher_or_poll() {
     w.fx.message(1, Msg { guid: "G-LIVE", text: Some("live message"), handle: 1, date: 700_002_000 * NS, ..Default::default() });
     let mut seen = false;
     for _ in 0..250 {
-        let (_, msgs) = store.conversation(&conv_id).unwrap().unwrap();
+        let msgs = store.conversation(&conv_id).ok().flatten().map(|c| c.1).unwrap_or_default();
         if msgs.iter().any(|m| m.external_id == "G-LIVE") {
             seen = true;
             break;
@@ -596,4 +596,195 @@ fn prune_staged_removes_only_old_files() {
     assert!(!old.exists());
     assert!(new.exists());
     assert_eq!(super::send::prune_staged(&dir.path().join("missing"), day, std::time::SystemTime::now()), 0);
+}
+
+#[test]
+fn quiet_passes_reuse_one_connection_and_run_no_queries() {
+    let w = world();
+    let c = connector(&w);
+    let (_store, ctx, _rx) = harness();
+    let (_, _, opens, _) = counted(|| c.sync_blocking(&ctx, 40).unwrap());
+    assert_eq!(opens, 1);
+    for _ in 0..3 {
+        let (n, q, o, _) = counted(|| c.sync_blocking(&ctx, 20).unwrap());
+        assert_eq!((n, q, o), (0, 0, 0));
+    }
+    w.fx.message(1, Msg { guid: "G-Q", text: Some("quiet no more"), handle: 1, date: 700_009_000 * NS, ..Default::default() });
+    let (n, _, o, _) = counted(|| c.sync_blocking(&ctx, 20).unwrap());
+    assert_eq!((n, o), (1, 0));
+}
+
+#[test]
+fn a_change_costs_the_same_few_queries_however_many_chats_there_are() {
+    let w = scaled_world(300, 3000);
+    let c = connector(&w);
+    let (_store, ctx, _rx) = harness();
+    c.sync_blocking(&ctx, 40).unwrap();
+    let top = Reader::with_contacts(&w.path, names()).chats(1).unwrap().remove(0).guid;
+    let chat: i64 = w.fx.db.query_row("SELECT ROWID FROM chat WHERE guid = ?1", [&top], |r| r.get(0)).unwrap();
+    w.fx.message(chat, Msg { guid: "NEW-A", text: Some("new"), handle: 1, date: 800_000_000 * NS, ..Default::default() });
+    let (n, q, _, _) = counted(|| c.sync_blocking(&ctx, 20).unwrap());
+    assert_eq!(n, 1);
+    assert!(q <= 12, "{q} queries for one new message");
+    w.fx.message(chat, Msg { guid: "NEW-T", handle: 1, date: 800_000_001 * NS, assoc: Some(("p:0/NEW-A", 2000, None)), ..Default::default() });
+    let (_, q, _, _) = counted(|| c.sync_blocking(&ctx, 20).unwrap());
+    assert!(q <= 12, "{q} queries for one new tapback");
+}
+
+#[test]
+fn tapbacks_reach_chats_that_join_the_list_later_and_ones_that_leave_it() {
+    let w = world();
+    let c = connector(&w).with_backfill(1);
+    let (store, ctx, _rx) = harness();
+    c.sync_blocking(&ctx, 40).unwrap();
+    assert!(store.conversation_by_external("imessage-local", "iMessage;-;+15550100001").unwrap().is_none());
+    w.fx.message(1, Msg { guid: "T-A", handle: 1, date: 700_000_270 * NS, assoc: Some(("p:0/G-1", 2000, None)), ..Default::default() });
+    c.sync_blocking(&ctx, 20).unwrap();
+    w.fx.message(1, Msg { guid: "G-NOW", text: Some("back on top"), handle: 1, date: 700_009_000 * NS, ..Default::default() });
+    c.sync_blocking(&ctx, 40).unwrap();
+    let reactions = |chat: &str, ext: &str| {
+        let conv = store.conversation_by_external("imessage-local", chat).unwrap().unwrap();
+        store.conversation(&conv.id).unwrap().unwrap().1.into_iter().find(|m| m.external_id == ext).map(|m| m.reactions)
+    };
+    assert_eq!(reactions("iMessage;-;+15550100001", "G-1").unwrap(), ["❤️"]);
+    w.fx.message(2, Msg { guid: "T-B", handle: 3, date: 700_000_520 * NS, assoc: Some(("p:0/G-5", 2003, None)), ..Default::default() });
+    c.sync_blocking(&ctx, 20).unwrap();
+    assert_eq!(reactions("iMessage;+;chat000111", "G-5").unwrap(), ["❤️", "😂", "👍"]);
+}
+
+#[test]
+fn chat_recency_falls_back_when_message_date_is_missing() {
+    let order = |path: &std::path::Path| {
+        Reader::with_contacts(path, names()).chats(40).unwrap().into_iter().map(|c| (c.guid, c.last_activity, c.unread)).collect::<Vec<_>>()
+    };
+    let w = world();
+    let expected = order(&w.path);
+    assert_eq!(expected[0].0, "iMessage;+;chat000111");
+    w.fx.db.execute("UPDATE chat_message_join SET message_date = 0", []).unwrap();
+    assert_eq!(order(&w.path), expected);
+    w.fx.db
+        .execute_batch(
+            "DROP INDEX chat_message_join_idx_message_date_id_chat_id;
+             DROP INDEX chat_message_join_idx_message_date_and_id;
+             ALTER TABLE chat_message_join DROP COLUMN message_date;",
+        )
+        .unwrap();
+    assert_eq!(order(&w.path), expected);
+    let r = Reader::with_contacts(&w.path, names());
+    assert_eq!(r.chat("iMessage;-;+15550100001").unwrap().unwrap().title, "Test Alpha");
+}
+
+#[test]
+fn a_replaced_database_is_reopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let first = Fixture::create(&path);
+    let h = first.handle("+15550100001");
+    let chat = first.chat("iMessage;-;one", "one", None, &[h]);
+    first.message(chat, Msg { guid: "F-1", text: Some("first file"), handle: h, date: 700_000_000 * NS, ..Default::default() });
+    let avatars = Arc::new(AvatarDirectory::new(dir.path().join("a")));
+    let c = IMessageConnector::for_tests(account(), Reader::with_contacts(&path, names()), avatars);
+    let (store, ctx, _rx) = harness();
+    assert_eq!(c.sync_blocking(&ctx, 40).unwrap(), 1);
+    drop(first);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+    assert!(c.sync_blocking(&ctx, 20).is_err());
+    let second = Fixture::create(&path);
+    let h = second.handle("+15550100002");
+    let chat = second.chat("iMessage;-;two", "two", None, &[h]);
+    second.message(chat, Msg { guid: "S-1", text: Some("second file"), handle: h, date: 700_000_100 * NS, ..Default::default() });
+    c.sync_blocking(&ctx, 40).unwrap();
+    assert!(store.conversation_by_external("imessage-local", "iMessage;-;two").unwrap().is_some());
+}
+
+fn scaled_world(chats: i64, messages: i64) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.db");
+    let fx = Fixture::create(&path);
+    fx.db.execute_batch("BEGIN").unwrap();
+    let handles: Vec<i64> = (0..chats).map(|i| fx.handle(&format!("+1555{i:07}"))).collect();
+    let ids: Vec<i64> = (0..chats)
+        .map(|i| {
+            let mut members = vec![handles[i as usize]];
+            if i % 10 == 0 {
+                members.push(handles[((i + 1) % chats) as usize]);
+                members.push(handles[((i + 2) % chats) as usize]);
+            }
+            fx.chat(&format!("iMessage;-;chat{i}"), &format!("chat{i}"), None, &members)
+        })
+        .collect();
+    let mut last_guid: HashMap<i64, String> = HashMap::new();
+    for n in 0..messages {
+        let c = ((n * 7919) % chats + (n % 13) * (n % 3)) % chats;
+        let chat = ids[c as usize];
+        let guid = format!("M-{n}");
+        let tapback = n % 50 == 49 && c % 4 == 0;
+        let assoc = last_guid.get(&chat).filter(|_| tapback).map(|t| format!("p:0/{t}"));
+        fx.message(
+            chat,
+            Msg {
+                guid: &guid,
+                text: Some("scaled message body"),
+                handle: handles[c as usize],
+                date: (700_000_000 + n) * NS,
+                from_me: n % 3 == 0,
+                read: n < messages - 500,
+                assoc: assoc.as_deref().map(|a| (a, 2000, None)),
+                ..Default::default()
+            },
+        );
+        if !tapback {
+            last_guid.insert(chat, guid);
+        }
+    }
+    fx.db.execute_batch("COMMIT").unwrap();
+    World { _dir: dir, path, fx }
+}
+
+fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize, Duration) {
+    let (q, o) = (QUERIES.with(|n| n.get()), OPENS.with(|n| n.get()));
+    let t = std::time::Instant::now();
+    let out = f();
+    (out, QUERIES.with(|n| n.get()) - q, OPENS.with(|n| n.get()) - o, t.elapsed())
+}
+
+#[test]
+#[ignore]
+fn bench_scaled_chat_db_passes() {
+    let w = scaled_world(2000, 50_000);
+    let c = connector(&w);
+    let (_store, ctx, _rx) = harness();
+    let report = |label: &str, runs: Vec<(anyhow::Result<usize>, usize, usize, Duration)>| {
+        let mut ms: Vec<f64> = runs.iter().map(|r| r.3.as_secs_f64() * 1000.0).collect();
+        ms.sort_by(f64::total_cmp);
+        let (_, q, o, _) = &runs[0];
+        eprintln!("{label:<22} median {:>8.2} ms  queries/pass={q:<5} opens/pass={o}", ms[ms.len() / 2]);
+    };
+    let pass = || counted(|| c.sync_blocking(&ctx, 20));
+    report("first pass", vec![counted(|| c.sync_blocking(&ctx, 40))]);
+    report("idle pass", (0..7).map(|_| pass()).collect());
+    let mut runs = Vec::new();
+    for i in 0..7 {
+        let guid = format!("NEW-{i}");
+        w.fx.message(5, Msg { guid: &guid, text: Some("new one"), handle: 6, date: (800_000_000 + i) * NS, ..Default::default() });
+        runs.push(pass());
+    }
+    report("one new message", runs);
+    let mut runs = Vec::new();
+    for i in 0..7 {
+        let (guid, kind) = (format!("NEW-T{i}"), 2000 + i % 2);
+        w.fx.message(5, Msg { guid: &guid, handle: 6, date: (800_000_100 + i) * NS, assoc: Some(("p:0/NEW-1", kind, None)), ..Default::default() });
+        runs.push(pass());
+    }
+    report("one new tapback", runs);
+    let mut runs = Vec::new();
+    for i in 0..7 {
+        w.fx.db.execute("UPDATE message SET date_read = ?1 WHERE guid = 'M-49998'", [i + 1]).unwrap();
+        runs.push(pass());
+    }
+    report("receipt-only change", runs);
+    let r = Reader::with_contacts(&w.path, names());
+    report("Reader::chats(60)", (0..7).map(|_| counted(|| r.chats(60).map(|c| c.len()))).collect());
 }

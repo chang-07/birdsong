@@ -233,6 +233,16 @@ impl ImapClient {
         Ok(())
     }
 
+    pub async fn add_seen_flags(&mut self, uids: &[u32]) -> ImapResult<()> {
+        let mut sorted = uids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        for chunk in sorted.chunks(500) {
+            self.execute(&format!("UID STORE {} +FLAGS.SILENT (\\Seen)", uid_set(chunk))).await?;
+        }
+        Ok(())
+    }
+
     pub async fn search_message_id(&mut self, message_id: &str) -> ImapResult<Vec<u32>> {
         let r = self.execute(&format!("UID SEARCH HEADER MESSAGE-ID {}", quote(message_id)?)).await?;
         if !r.is_ok() {

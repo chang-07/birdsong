@@ -22,19 +22,26 @@ const MAX_BODY: usize = 64 * 1024 * 1024;
 const FULL_MEMBERS: usize = 500;
 const LIVE_POLL: Duration = Duration::from_secs(120);
 const EVENT_SETTLE: Duration = Duration::from_millis(120);
+const MAX_SETTLE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Feed {
     Up,
     Down,
     Chat(String),
+    Messages(String, Vec<String>),
 }
 
 pub fn feed_event(frame: &str) -> Option<Feed> {
     let v: Value = serde_json::from_str(frame).ok()?;
+    let chat = || s(&v, "chatID").filter(|c| !c.is_empty());
     match v.get("type")?.as_str()? {
         "ready" => Some(Feed::Up),
-        "chat.upserted" | "message.upserted" | "message.deleted" => s(&v, "chatID").filter(|c| !c.is_empty()).map(Feed::Chat),
+        "message.upserted" => {
+            let ids = v.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            chat().map(|c| Feed::Messages(c, ids.unwrap_or_default()))
+        }
+        "chat.upserted" | "message.deleted" => chat().map(Feed::Chat),
         "error" => {
             tracing::warn!("Beeper events: {}", s(&v, "message").unwrap_or_default());
             None
@@ -526,8 +533,32 @@ pub fn convert(msg: &BeeperMessage, chat: &BeeperChat, page: &[BeeperMessage], a
     })
 }
 
+fn stored(ctx: &Context, account_id: &str, message_id: &str) -> bool {
+    ctx.store.message(&birdsong_core::Store::identifier(&[account_id, message_id])).ok().flatten().is_some()
+}
+
+fn with_quoted_originals(ctx: &Context, account: &Account, page: &[BeeperMessage]) -> Vec<BeeperMessage> {
+    let mut lookup = page.to_vec();
+    for m in page {
+        let Some(linked) = &m.linked_message_id else { continue };
+        if lookup.iter().any(|x| &x.id == linked) {
+            continue;
+        }
+        let Ok(Some(original)) = ctx.store.message(&birdsong_core::Store::identifier(&[&account.id, linked])) else { continue };
+        lookup.push(BeeperMessage {
+            id: linked.clone(),
+            text: Some(text::split_reply(&original.body).1.to_string()),
+            is_sender: Some(original.outbound),
+            sender_name: Some(original.sender_name),
+            ..Default::default()
+        });
+    }
+    lookup
+}
+
 pub fn deliver_page(ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], account: &Account, repair: bool) -> anyhow::Result<()> {
-    let converted: Vec<Converted> = page.iter().filter_map(|m| convert(m, chat, page, account)).collect();
+    let lookup = with_quoted_originals(ctx, account, page);
+    let converted: Vec<Converted> = page.iter().filter_map(|m| convert(m, chat, &lookup, account)).collect();
     if repair {
         for c in &converted {
             if let Some(body) = &c.repair {
@@ -585,9 +616,46 @@ struct BeeperInner {
     client: BeeperClient,
     poll_interval: Duration,
     backfill_chats: usize,
-    last_activity: Mutex<HashMap<String, Option<String>>>,
+    last_activity: Mutex<HashMap<String, Activity>>,
+    chats: Mutex<HashMap<String, BeeperChat>>,
+    people: Mutex<HashMap<String, HashSet<String>>>,
     ctx: Mutex<Option<Context>>,
     poll_failing: AtomicBool,
+}
+
+type Activity = (Option<String>, Option<i64>);
+
+fn activity(chat: &BeeperChat) -> Activity {
+    (chat.last_activity.clone(), chat.unread_count)
+}
+
+#[derive(Default)]
+struct ChatWork {
+    meta: bool,
+    messages: bool,
+    unknown: bool,
+    ids: HashSet<String>,
+}
+
+fn collect_work(events: Vec<Feed>, live: &mut bool, resync: &mut bool) -> HashMap<String, ChatWork> {
+    let mut work: HashMap<String, ChatWork> = HashMap::new();
+    for ev in events {
+        match ev {
+            Feed::Up => {
+                *live = true;
+                *resync = true;
+            }
+            Feed::Down => *live = false,
+            Feed::Chat(id) => work.entry(id).or_default().meta = true,
+            Feed::Messages(id, ids) => {
+                let w = work.entry(id).or_default();
+                w.messages = true;
+                w.unknown |= ids.is_empty();
+                w.ids.extend(ids);
+            }
+        }
+    }
+    work
 }
 
 impl BeeperConnector {
@@ -612,6 +680,8 @@ impl BeeperConnector {
                 poll_interval,
                 backfill_chats,
                 last_activity: Mutex::new(HashMap::new()),
+                chats: Mutex::new(HashMap::new()),
+                people: Mutex::new(HashMap::new()),
                 ctx: Mutex::new(None),
                 poll_failing: AtomicBool::new(false),
             }),
@@ -621,11 +691,29 @@ impl BeeperConnector {
     pub fn client(&self) -> &BeeperClient {
         &self.inner.client
     }
+
+    #[cfg(test)]
+    pub(crate) async fn apply_events(&self, ctx: &Context, events: Vec<Feed>) {
+        let (mut live, mut resync) = (false, false);
+        let work = collect_work(events, &mut live, &mut resync);
+        if resync {
+            self.inner.poll_once(ctx).await;
+        }
+        for (id, w) in work {
+            self.inner.apply(ctx, &id, w).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn poll(&self, ctx: &Context) {
+        self.inner.poll_once(ctx).await;
+    }
 }
 
 impl BeeperInner {
     async fn backfill(&self, ctx: &Context) -> anyhow::Result<()> {
         let chats = self.client.chats(self.backfill_chats, &[], None).await?;
+        self.remember_chats(&chats.items);
         for chat in &chats.items {
             // One bad chat must not stop the rest; it stays out of
             // `last_activity`, so the next poll tries it again.
@@ -638,51 +726,67 @@ impl BeeperInner {
     }
 
     async fn backfill_chat(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
-        // Catch up on anything newer than the cursor saved by the last run before
-        // the latest page below replaces it.
-        if ctx.cursor(&cursor_key(&chat.id)).is_some() {
+        let key = cursor_key(&chat.id);
+        let page = self.client.messages(&chat.id, None, None).await?;
+        if ctx.cursor(&key).is_some() && !self.reaches_stored(ctx, &page) {
             self.catch_up(ctx, chat).await?;
         }
-        let page = self.client.messages(&chat.id, None, None).await?;
         self.register_people(chat, &page.items).await;
         deliver_page(ctx, chat, &page.items, &self.account, true)?;
         if let Some(c) = &page.newest_cursor {
+            ctx.set_cursor(&key, c);
+        }
+        self.last_activity.lock().insert(chat.id.clone(), activity(chat));
+        Ok(())
+    }
+
+    fn reaches_stored(&self, ctx: &Context, page: &BeeperList<BeeperMessage>) -> bool {
+        if page.has_more == Some(false) {
+            return true;
+        }
+        let oldest = page.items.iter().min_by_key(|m| parse_time(m.timestamp.as_deref()).unwrap_or(i64::MAX));
+        oldest.is_some_and(|m| stored(ctx, &self.account.id, &m.id))
+    }
+
+    fn remember_chats(&self, chats: &[BeeperChat]) {
+        let mut cache = self.chats.lock();
+        for c in chats {
+            cache.insert(c.id.clone(), c.clone());
+        }
+    }
+
+    async fn latest(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
+        let page = self.client.messages(&chat.id, None, None).await?;
+        self.register_people(chat, &page.items).await;
+        deliver_page(ctx, chat, &page.items, &self.account, false)?;
+        if let Some(c) = &page.newest_cursor {
             ctx.set_cursor(&cursor_key(&chat.id), c);
         }
-        self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
         Ok(())
     }
 
     /// Pages forward from the saved cursor (at most `MAX_POLL_PAGES` pages) and
     /// saves the new cursor once each page is stored. Without a saved cursor it
     /// reads the latest page. A rejected cursor falls back to the latest page.
-    async fn catch_up(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
+    async fn catch_up(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<Option<HashSet<String>>> {
         let key = cursor_key(&chat.id);
+        let mut seen = HashSet::new();
         let Some(mut cursor) = ctx.cursor(&key) else {
-            let page = self.client.messages(&chat.id, None, None).await?;
-            self.register_people(chat, &page.items).await;
-            deliver_page(ctx, chat, &page.items, &self.account, false)?;
-            if let Some(c) = &page.newest_cursor {
-                ctx.set_cursor(&key, c);
-            }
-            return Ok(());
+            self.latest(ctx, chat).await?;
+            return Ok(None);
         };
         for _ in 0..MAX_POLL_PAGES {
             let page = match self.client.messages(&chat.id, Some(&cursor), Some("after")).await {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::debug!(chat = %chat.id, "Beeper cursor rejected, reading the latest page: {e:#}");
-                    let page = self.client.messages(&chat.id, None, None).await?;
-                    self.register_people(chat, &page.items).await;
-                    deliver_page(ctx, chat, &page.items, &self.account, false)?;
-                    if let Some(c) = &page.newest_cursor {
-                        ctx.set_cursor(&key, c);
-                    }
-                    return Ok(());
+                    self.latest(ctx, chat).await?;
+                    return Ok(None);
                 }
             };
             self.register_people(chat, &page.items).await;
             deliver_page(ctx, chat, &page.items, &self.account, false)?;
+            seen.extend(page.items.iter().map(|m| m.id.clone()));
             let next = page.newest_cursor.filter(|n| *n != cursor);
             if let Some(n) = &next {
                 ctx.set_cursor(&key, n);
@@ -692,7 +796,39 @@ impl BeeperInner {
                 _ => break,
             }
         }
-        Ok(())
+        Ok(Some(seen))
+    }
+
+    async fn apply(&self, ctx: &Context, chat_id: &str, work: ChatWork) {
+        let cached = self.chats.lock().get(chat_id).cloned();
+        let chat = match (&cached, work.meta) {
+            (Some(c), false) => c.clone(),
+            _ => match self.client.chat(chat_id).await {
+                Ok(c) => {
+                    self.remember_chats(std::slice::from_ref(&c));
+                    c
+                }
+                Err(_) => return,
+            },
+        };
+        let retitled = cached.as_ref().is_some_and(|c| c.title != chat.title);
+        let known = self.last_activity.lock().get(chat_id).cloned();
+        if !work.messages && !retitled && known.as_ref() == Some(&activity(&chat)) {
+            return;
+        }
+        let done = async {
+            let Some(seen) = self.catch_up(ctx, &chat).await? else { return anyhow::Ok(()) };
+            let unseen = work.messages && (work.unknown || work.ids.iter().any(|id| !seen.contains(id)));
+            if retitled || unseen {
+                self.latest(ctx, &chat).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if done.is_ok() {
+            self.last_activity.lock().insert(chat_id.to_string(), activity(&chat));
+        }
+        avatars::persist();
     }
 
     async fn poll_once(&self, ctx: &Context) {
@@ -707,13 +843,14 @@ impl BeeperInner {
         if self.poll_failing.swap(false, Ordering::SeqCst) {
             ctx.status(ConnectorState::Live, None);
         }
+        self.remember_chats(&chats.items);
         for chat in &chats.items {
-            let changed = self.last_activity.lock().get(&chat.id) != Some(&chat.last_activity);
-            if !changed && chat.unread_count.unwrap_or(0) <= 0 {
+            let now = activity(chat);
+            if self.last_activity.lock().get(&chat.id) == Some(&now) {
                 continue;
             }
             if self.catch_up(ctx, chat).await.is_ok() {
-                self.last_activity.lock().insert(chat.id.clone(), chat.last_activity.clone());
+                self.last_activity.lock().insert(chat.id.clone(), now);
             }
         }
         avatars::persist();
@@ -721,20 +858,28 @@ impl BeeperInner {
 
     async fn register_people(&self, chat: &BeeperChat, page: &[BeeperMessage]) {
         register_avatars(chat);
-        let listed = |id: &str| chat.participants.iter().any(|p| p.id.as_deref() == Some(id));
-        let missing = page.iter().any(|m| m.is_sender != Some(true) && m.sender_id.as_deref().is_some_and(|id| !listed(id)));
-        if missing && let Ok(full) = self.client.chat_with_members(&chat.id, FULL_MEMBERS).await {
+        let missing: Vec<String> = {
+            let known = self.people.lock();
+            let cached = known.get(&chat.id);
+            let listed = |id: &str| {
+                chat.participants.iter().any(|p| p.id.as_deref() == Some(id)) || cached.is_some_and(|c| c.contains(id))
+            };
+            page.iter()
+                .filter(|m| m.is_sender != Some(true))
+                .filter_map(|m| m.sender_id.clone())
+                .filter(|id| !listed(id))
+                .collect()
+        };
+        if missing.is_empty() {
+            return;
+        }
+        if let Ok(full) = self.client.chat_with_members(&chat.id, FULL_MEMBERS).await {
             register_avatars(&full);
+            let mut known = self.people.lock();
+            let entry = known.entry(chat.id.clone()).or_default();
+            entry.extend(full.participants.iter().filter_map(|p| p.id.clone()));
+            entry.extend(missing);
         }
-    }
-
-    async fn sync_chat(&self, ctx: &Context, chat_id: &str) {
-        let (Ok(chat), Ok(page)) = tokio::join!(self.client.chat(chat_id), self.client.messages(chat_id, None, None)) else { return };
-        self.register_people(&chat, &page.items).await;
-        if deliver_page(ctx, &chat, &page.items, &self.account, false).is_ok() {
-            self.last_activity.lock().insert(chat_id.to_string(), chat.last_activity.clone());
-        }
-        avatars::persist();
     }
 
     fn listen(self: &Arc<Self>) -> (tokio::sync::mpsc::UnboundedReceiver<Feed>, tokio::task::JoinHandle<()>) {
@@ -769,7 +914,7 @@ impl BeeperInner {
                 continue;
             };
             if deliver_page(&ctx, &chat, &page.items, &self.account, false).is_ok() {
-                self.last_activity.lock().insert(chat_id.to_string(), chat.last_activity.clone());
+                self.last_activity.lock().insert(chat_id.to_string(), activity(&chat));
             }
             if page.items.iter().any(|m| m.is_sender == Some(true) && m.text.as_deref().unwrap_or("").contains(&prefix)) {
                 return;
@@ -805,28 +950,25 @@ impl birdsong_core::Connector for BeeperConnector {
                 }
             };
             let Some(first) = first else { anyhow::bail!("Beeper event feed stopped") };
-            tokio::time::sleep(EVENT_SETTLE).await;
-            let mut chats = HashSet::new();
-            let mut resync = false;
-            let mut next = Some(first);
-            while let Some(ev) = next {
-                match ev {
-                    Feed::Up => {
-                        live = true;
-                        resync = true;
-                    }
-                    Feed::Down => live = false,
-                    Feed::Chat(id) => {
-                        chats.insert(id);
-                    }
+            let mut events = vec![first];
+            let settling = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(EVENT_SETTLE).await;
+                let before = events.len();
+                while let Ok(ev) = feed.try_recv() {
+                    events.push(ev);
                 }
-                next = feed.try_recv().ok();
+                if events.len() == before || settling.elapsed() >= MAX_SETTLE {
+                    break;
+                }
             }
+            let mut resync = false;
+            let work = collect_work(events, &mut live, &mut resync);
             if resync {
                 self.inner.poll_once(&ctx).await;
             }
-            for id in chats {
-                self.inner.sync_chat(&ctx, &id).await;
+            for (id, w) in work {
+                self.inner.apply(&ctx, &id, w).await;
             }
         }
     }

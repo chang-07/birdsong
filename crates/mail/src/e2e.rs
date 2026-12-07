@@ -37,6 +37,7 @@ struct Mailbox {
     /// (mailbox, flags, message) for each accepted APPEND.
     appended: Vec<(String, String, Vec<u8>)>,
     refuse_append: bool,
+    sent_bytes: usize,
 }
 
 impl Mailbox {
@@ -204,10 +205,18 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                             .collect();
                         out.extend(format!("* SEARCH {}\r\n{tag} OK\r\n", hits.join(" ")).bytes());
                     } else if upper.starts_with("UID STORE") {
-                        let uid: u32 = rest.split(' ').nth(2).unwrap().parse().unwrap();
+                        let spec = rest.split(' ').nth(2).unwrap();
                         let mut s = state.lock();
-                        if let Some(m) = s.msgs.iter_mut().find(|m| m.uid == uid) {
-                            m.flags.push("\\Seen".into());
+                        let max = s.msgs.last().map_or(0, |m| m.uid);
+                        let wanted = seq_set(spec, max);
+                        let silent = upper.contains(".SILENT");
+                        for (i, m) in s.msgs.iter_mut().enumerate().filter(|(_, m)| wanted.contains(&m.uid)) {
+                            if !m.flags.iter().any(|f| f == "\\Seen") {
+                                m.flags.push("\\Seen".into());
+                            }
+                            if !silent {
+                                out.extend(format!("* {} FETCH (UID {} FLAGS ({}))\r\n", i + 1, m.uid, m.flags.join(" ")).bytes());
+                            }
                         }
                         out.extend(format!("{tag} OK stored\r\n").bytes());
                     } else if upper == "IDLE" && state.lock().no_idle {
@@ -238,6 +247,7 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                     } else {
                         out.extend(format!("{tag} BAD unknown\r\n").bytes());
                     }
+                    state.lock().sent_bytes += out.len();
                     if w.write_all(&out).await.is_err() {
                         return;
                     }
@@ -649,6 +659,87 @@ async fn failed_store_write_holds_the_cursor() {
     raw.execute_batch("DROP TRIGGER fail_ingest;").unwrap();
     eventually("retry delivers", || message_count(&store) == 1).await;
     eventually("cursor advances", || store.sync_state("test-acct", CURSOR_LASTUID).unwrap().as_deref() == Some("2")).await;
+    h.task.abort();
+}
+
+fn long_thread(n: usize) -> Arc<Mutex<Mailbox>> {
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 6, ..Default::default() }));
+    let mut m = mailbox.lock();
+    m.add(email("<t0@x.test>", &[], "Ada <ada@example.test>", "Thread", "start"), false);
+    for i in 1..n {
+        let id = format!("<t{i}@x.test>");
+        m.add(email(&id, &["<t0@x.test>"], "Bob <bob@example.test>", "Re: Thread", "more"), i % 3 == 0);
+    }
+    drop(m);
+    mailbox
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marking_a_long_thread_read_is_one_store() {
+    let mailbox = long_thread(40);
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 100);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 40).await;
+    eventually("idle", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    let before = mailbox.lock().log.len();
+    let conv = store.conversation_by_external("test-acct", "<t0@x.test>").unwrap().unwrap();
+    h.connector.mark_read(&conv).await.unwrap();
+    eventually("all seen", || mailbox.lock().msgs.iter().all(|m| m.flags.contains(&"\\Seen".to_string()))).await;
+    let log: Vec<String> = mailbox.lock().log[before..].to_vec();
+    assert!(!log.iter().any(|l| l.contains("HEADER MESSAGE-ID")), "{log:?}");
+    let stores: Vec<&String> = log.iter().filter(|l| l.starts_with("UID STORE")).collect();
+    assert_eq!(stores, ["UID STORE 1:40 +FLAGS.SILENT (\\Seen)"]);
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn marking_read_after_a_restart_still_finds_the_uids() {
+    let mailbox = long_thread(5);
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 100);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 5).await;
+    h.task.abort();
+    mailbox.lock().add(email("<t9@x.test>", &["<t0@x.test>"], "Bob <bob@example.test>", "Re: Thread", "late"), false);
+    let h2 = start(store.clone(), &cfg);
+    eventually("resume", || message_count(&store) == 6).await;
+    eventually("idle", || mailbox.lock().log.iter().filter(|l| *l == "IDLE").count() >= 2).await;
+    let conv = store.conversation_by_external("test-acct", "<t0@x.test>").unwrap().unwrap();
+    h2.connector.mark_read(&conv).await.unwrap();
+    eventually("all seen", || mailbox.lock().msgs.iter().all(|m| m.flags.contains(&"\\Seen".to_string()))).await;
+    h2.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn bench_mark_read_commands() {
+    let mailbox = long_thread(200);
+    let port = fake_imap(mailbox.clone(), Arc::new(Notify::new())).await;
+    let cfg = config(port, 1, 200);
+    let store = Arc::new(Store::in_memory().unwrap());
+    let h = start(store.clone(), &cfg);
+    eventually("backfill", || message_count(&store) == 200).await;
+    eventually("idle", || mailbox.lock().log.iter().any(|l| l == "IDLE")).await;
+    let (before, bytes) = { let m = mailbox.lock(); (m.log.len(), m.sent_bytes) };
+    let conv = store.conversation_by_external("test-acct", "<t0@x.test>").unwrap().unwrap();
+    let t = std::time::Instant::now();
+    h.connector.mark_read(&conv).await.unwrap();
+    eventually("all seen", || mailbox.lock().msgs.iter().all(|m| m.flags.contains(&"\\Seen".to_string()))).await;
+    let took = t.elapsed();
+    let m = mailbox.lock();
+    let log = &m.log[before..];
+    eprintln!(
+        "mark_read 200-message thread: {} commands ({} SEARCH, {} STORE), {} bytes from server, {:.1} ms",
+        log.iter().filter(|l| *l != "IDLE" && *l != "DONE").count(),
+        log.iter().filter(|l| l.starts_with("UID SEARCH")).count(),
+        log.iter().filter(|l| l.starts_with("UID STORE")).count(),
+        m.sent_bytes - bytes,
+        took.as_secs_f64() * 1000.0
+    );
+    drop(m);
     h.task.abort();
 }
 

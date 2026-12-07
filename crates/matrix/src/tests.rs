@@ -1230,6 +1230,14 @@ fn beeper_feed_events_are_parsed() {
     assert_eq!(beeper::feed_event(r#"{"type":"ready","version":1,"chatIDs":[]}"#), Some(beeper::Feed::Up));
     assert_eq!(
         beeper::feed_event(r#"{"type":"message.upserted","seq":1,"ts":"x","chatID":"!c:beeper.local","ids":["m"]}"#),
+        Some(beeper::Feed::Messages("!c:beeper.local".into(), vec!["m".into()]))
+    );
+    assert_eq!(
+        beeper::feed_event(r#"{"type":"message.upserted","chatID":"!c:beeper.local"}"#),
+        Some(beeper::Feed::Messages("!c:beeper.local".into(), vec![]))
+    );
+    assert_eq!(
+        beeper::feed_event(r#"{"type":"chat.upserted","chatID":"!c:beeper.local"}"#),
         Some(beeper::Feed::Chat("!c:beeper.local".into()))
     );
     assert_eq!(beeper::feed_event(r#"{"type":"subscriptions.updated","chatIDs":["*"]}"#), None);
@@ -1461,6 +1469,25 @@ fn crypto_log_is_capped_rotated_and_private() {
     assert!(!logs.join("crypto.log.2").exists());
 }
 
+#[test]
+fn crypto_log_kept_open_still_rotates_and_survives_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("logs").join("crypto.log");
+    let mut log = crate::cryptolog::kept_open(&path);
+    for i in 0..40 {
+        log(200, &format!("line number {i} with some padding"));
+    }
+    assert!(path.with_file_name("crypto.log.1").is_file());
+    assert!(std::fs::metadata(&path).unwrap().len() < 400);
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::remove_file(&path).unwrap();
+    for i in 0..64 {
+        log(1 << 20, &format!("after delete {i}"));
+    }
+    assert!(std::fs::read_to_string(&path).unwrap().contains("after delete"));
+}
+
 #[tokio::test]
 async fn backup_credentials_file_is_private() {
     use std::os::unix::fs::PermissionsExt;
@@ -1501,9 +1528,11 @@ async fn beeper_backfill_skips_a_failing_chat() {
 #[tokio::test]
 async fn beeper_poll_pages_forward_from_the_saved_cursor() {
     home();
-    let m = mock(Arc::new(|r: &Req| {
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let m = mock(Arc::new(move |r: &Req| {
         if r.path.starts_with("/v1/chats?") {
-            return ok(json!({"items": [{"id": "!q:beeper.local", "network": "signal", "title": "Quinn", "lastActivity": "2026-01-01T00:00:00Z", "unreadCount": 1}]}));
+            let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return ok(json!({"items": [{"id": "!q:beeper.local", "network": "signal", "title": "Quinn", "lastActivity": format!("2026-01-01T00:00:{:02}Z", n % 60), "unreadCount": 1}]}));
         }
         if r.path.starts_with("/v1/chats/!q:beeper.local/messages") {
             let msg = |id: &str, ts: &str| json!({"id": id, "senderID": "@q", "senderName": "Quinn", "timestamp": ts, "text": id});
@@ -1551,4 +1580,380 @@ async fn undecryptable_attachments_are_not_cached_as_files() {
     };
     assert!(media::fetch(&att).await.is_err());
     assert!(media::cached_path(&att).is_none(), "ciphertext must not be stored as the attachment");
+}
+
+#[tokio::test]
+async fn reactions_after_a_restart_build_on_the_stored_ones() {
+    home();
+    let m = mock(Arc::new(|_r: &Req| ok(json!({})))).await;
+    let (ctx, store, _rx) = context("acct-seed");
+    let room = "!seed:example.org";
+    let react = |id: &str, key: &str| json!({"type": "m.reaction", "event_id": id, "sender": "@ann:example.org", "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$t", "key": key}}});
+    let first = connector("acct-seed", &m.base);
+    first
+        .process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [
+            {"type": "m.room.message", "event_id": "$t", "sender": "@ann:example.org", "origin_server_ts": 1, "content": {"body": "hi"}},
+            react("$r1", "👍")
+        ]}}}}}))
+        .await;
+    assert_eq!(messages(&store, "acct-seed", room)[0].reactions, ["👍"]);
+    let second = connector("acct-seed", &m.base);
+    second.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [react("$r2", "❤️")]}}}}})).await;
+    assert_eq!(messages(&store, "acct-seed", room)[0].reactions, ["👍", "❤️"]);
+}
+
+#[tokio::test]
+async fn room_name_lookups_back_off_across_restarts() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path.contains("/state/m.room.name") {
+            return ok(json!({"name": "Tom and Jerry"}));
+        }
+        if r.path.contains("/joined_members") {
+            return ok(json!({"joined": {}}));
+        }
+        status(404, json!({}))
+    }))
+    .await;
+    let (ctx, _store, _rx) = context("acct-backoff");
+    let room = "!tj:example.org";
+    let first = connector("acct-backoff", &m.base);
+    first
+        .process_sync(&ctx, &json!({"rooms": {"join": {room: {
+            "state": {"events": [{"type": "m.room.name", "state_key": "", "content": {"name": "Tom and Jerry"}}]},
+            "timeline": {"events": [{"type": "m.room.message", "event_id": "$x", "sender": "@tom:example.org", "content": {"body": "hi"}}]}
+        }}}}))
+        .await;
+    let lookups = || m.log.lock().iter().filter(|r| r.path.contains("/state/m.room.name")).count();
+    first.resolve_room_names_for_tests(&ctx).await;
+    assert_eq!(lookups(), 1);
+    first.resolve_room_names_for_tests(&ctx).await;
+    assert_eq!(lookups(), 1, "backed off");
+    let restarted = connector("acct-backoff", &m.base);
+    restarted.resolve_room_names_for_tests(&ctx).await;
+    assert_eq!(lookups(), 1, "backoff survives a restart");
+    let saved: HashMap<String, (u32, i64)> = serde_json::from_str(&ctx.cursor(keys::ROOM_NAME_BACKOFF).unwrap()).unwrap();
+    assert_eq!(saved[room].0, 1);
+    ctx.set_cursor(keys::ROOM_NAME_BACKOFF, &json!({room: [1, 0]}).to_string());
+    let later = connector("acct-backoff", &m.base);
+    later.resolve_room_names_for_tests(&ctx).await;
+    assert_eq!(lookups(), 2);
+    let saved: HashMap<String, (u32, i64)> = serde_json::from_str(&ctx.cursor(keys::ROOM_NAME_BACKOFF).unwrap()).unwrap();
+    let wait = saved[room].1 - birdsong_core::now_millis();
+    assert_eq!(saved[room].0, 2);
+    assert!(wait > 19 * 60 * 1000 && wait <= 20 * 60 * 1000, "{wait}");
+}
+
+#[test]
+fn pending_events_are_retried_only_for_sessions_whose_keys_arrived() {
+    let keys: std::collections::HashSet<crypto::RoomKey> =
+        [crypto::RoomKey { room_id: "!a:x".into(), session_id: "S1".into() }].into_iter().collect();
+    let event = |session: &str| json!({"content": {"session_id": session}}).to_string();
+    assert!(matrix::unlocked_by(&keys, "!a:x", &event("S1")));
+    assert!(!matrix::unlocked_by(&keys, "!a:x", &event("S2")));
+    assert!(!matrix::unlocked_by(&keys, "!b:x", &event("S1")));
+    assert!(matrix::unlocked_by(&keys, "!a:x", "not json"), "unreadable rows are picked up so they get cleared");
+}
+
+#[tokio::test]
+async fn to_device_batches_without_room_keys_do_not_retry_locked_messages() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    home();
+    let chatter = Arc::new(AtomicBool::new(false));
+    let on = chatter.clone();
+    let handler = crypto_mock(move |r| {
+        (r.path.contains("/sync") && on.load(Ordering::SeqCst)).then(|| {
+            ok(json!({"next_batch": "n2", "to_device": {"events": [{"type": "m.dummy", "sender": "@ann:example.org", "content": {}}]}}))
+        })
+    });
+    let (c, ctx, store, _m) = start_crypto("acct-retry", handler, |_| {}).await;
+    let room = "!locked2:example.org";
+    let (_sid, _export, event) = megolm_fixture(room);
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [event]}}}}})).await;
+    assert_eq!(store.pending_decryption_count("acct-retry").unwrap(), 1);
+    chatter.store(true, Ordering::SeqCst);
+    let before = c.retry_passes();
+    for _ in 0..4 {
+        c.sync_for_tests(&ctx).await.unwrap();
+    }
+    assert_eq!(c.retry_passes(), before + 1, "one sweep, not one per to-device batch");
+    secrets::delete(&secrets::key("acct-retry", Purpose::MatrixToken));
+}
+
+type SimMessage = (String, String, Vec<String>);
+
+#[derive(Default)]
+struct SimChat {
+    id: String,
+    unread: i64,
+    listed: Vec<String>,
+    members: Vec<String>,
+    messages: Vec<SimMessage>,
+    links: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct BeeperSim {
+    chats: Vec<SimChat>,
+}
+
+fn sim_ts(i: usize) -> String {
+    format!("2026-01-01T{:02}:{:02}:{:02}Z", i / 3600, (i / 60) % 60, i % 60)
+}
+
+impl BeeperSim {
+    fn new(chats: usize, per_chat: usize) -> Arc<Mutex<Self>> {
+        let mut sim = Self::default();
+        for c in 0..chats {
+            let mut chat = SimChat { id: format!("!b{c}:beeper.local"), listed: vec![format!("@s{c}")], ..Default::default() };
+            chat.members = chat.listed.clone();
+            for _ in 0..per_chat {
+                let sender = format!("@s{c}");
+                chat.messages.push((String::new(), sender, vec![]));
+            }
+            sim.chats.push(chat);
+        }
+        for chat in &mut sim.chats {
+            for (i, m) in chat.messages.iter_mut().enumerate() {
+                m.0 = format!("{}-m{i}", chat.id);
+            }
+        }
+        Arc::new(Mutex::new(sim))
+    }
+
+    fn add(&mut self, chat: usize, sender: &str) -> String {
+        let c = &mut self.chats[chat];
+        let id = format!("{}-m{}", c.id, c.messages.len());
+        c.messages.push((id.clone(), sender.to_string(), vec![]));
+        c.unread += 1;
+        id
+    }
+
+    fn chat_json(c: &SimChat, full: bool) -> Value {
+        let people = if full { &c.members } else { &c.listed };
+        json!({"id": c.id, "network": "signal", "title": format!("Chat {}", c.id), "type": "group",
+               "lastActivity": sim_ts(c.messages.len()), "unreadCount": c.unread,
+               "participants": {"items": people.iter().map(|p| json!({"id": p, "fullName": p})).collect::<Vec<_>>()}})
+    }
+
+    fn message_json(c: &SimChat, i: usize, m: &SimMessage) -> Value {
+        json!({"id": m.0, "senderID": m.1, "senderName": m.1, "timestamp": sim_ts(i), "text": format!("body {i}"),
+               "linkedMessageID": c.links.get(&m.0),
+               "reactions": m.2.iter().map(|r| json!({"reactionKey": r, "emoji": true})).collect::<Vec<_>>()})
+    }
+
+    fn handler(sim: Arc<Mutex<Self>>) -> Handler {
+        Arc::new(move |r: &Req| {
+            let s = sim.lock();
+            let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+            if path == "/v1/chats" {
+                return ok(json!({"items": s.chats.iter().map(|c| Self::chat_json(c, false)).collect::<Vec<_>>(), "hasMore": false}));
+            }
+            let Some(rest) = path.strip_prefix("/v1/chats/") else { return status(404, json!({})) };
+            let (chat_id, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            let Some(c) = s.chats.iter().find(|c| c.id == chat_id) else { return status(404, json!({})) };
+            if tail.is_empty() {
+                return ok(Self::chat_json(c, query.contains("maxParticipantCount")));
+            }
+            let after = query.split('&').find_map(|kv| kv.strip_prefix("cursor=c")).and_then(|n| n.parse::<usize>().ok());
+            let all: Vec<(usize, &SimMessage)> = c.messages.iter().enumerate().collect();
+            let (items, more) = match after {
+                Some(k) => (all.into_iter().filter(|(i, _)| *i > k).collect::<Vec<_>>(), false),
+                None => {
+                    let start = all.len().saturating_sub(20);
+                    (all[start..].to_vec(), start > 0)
+                }
+            };
+            let newest = c.messages.len().saturating_sub(1);
+            ok(json!({"items": items.iter().rev().map(|(i, m)| Self::message_json(c, *i, m)).collect::<Vec<_>>(),
+                      "newestCursor": format!("c{newest}"), "hasMore": more}))
+        })
+    }
+}
+
+fn beeper_account(id: &str) -> Account {
+    Account { id: id.into(), kind: AccountKind::Matrix, label: "Beeper".into(), self_handle: "beeper".into(), color_hex: "#000".into() }
+}
+
+fn message_event(chat: &str, ids: &[&str]) -> beeper::Feed {
+    beeper::feed_event(&json!({"type": "message.upserted", "chatID": chat, "ids": ids}).to_string()).unwrap()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BeeperCalls {
+    list: usize,
+    chat: usize,
+    members: usize,
+    latest: usize,
+    after: usize,
+}
+
+fn beeper_calls(log: &[Req]) -> BeeperCalls {
+    let mut n = BeeperCalls::default();
+    for r in log {
+        let (path, query) = r.path.split_once('?').unwrap_or((&r.path, ""));
+        if path == "/v1/chats" {
+            n.list += 1;
+        } else if path.ends_with("/messages") && query.contains("direction=after") {
+            n.after += 1;
+        } else if path.ends_with("/messages") {
+            n.latest += 1;
+        } else if query.contains("maxParticipantCount") {
+            n.members += 1;
+        } else {
+            n.chat += 1;
+        }
+    }
+    n
+}
+
+async fn beeper_sim_connector(id: &str, sim: &Arc<Mutex<BeeperSim>>) -> (beeper::BeeperConnector, Context, Arc<Store>, Mock) {
+    home();
+    let m = mock(BeeperSim::handler(sim.clone())).await;
+    let (ctx, store, _rx) = context(id);
+    let c = beeper::BeeperConnector::with_options(beeper_account(id), beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::ZERO, 50);
+    c.run(ctx.clone()).await.unwrap();
+    (c, ctx, store, m)
+}
+
+fn since(m: &Mock, from: usize) -> BeeperCalls {
+    beeper_calls(&m.log.lock()[from..])
+}
+
+#[tokio::test]
+async fn beeper_new_message_events_read_only_what_is_new() {
+    let sim = BeeperSim::new(3, 5);
+    let (c, ctx, store, m) = beeper_sim_connector("beeper-ev", &sim).await;
+    let mark = m.log.lock().len();
+    let id = sim.lock().add(1, "@s1");
+    c.apply_events(&ctx, vec![message_event("!b1:beeper.local", &[&id])]).await;
+    assert_eq!(since(&m, mark), BeeperCalls { after: 1, ..Default::default() });
+    assert!(messages(&store, "beeper-ev", "!b1:beeper.local").iter().any(|x| x.external_id == id));
+
+    let mark = m.log.lock().len();
+    let ids: Vec<String> = (0..4).map(|_| sim.lock().add(2, "@s2")).collect();
+    let events = ids.iter().map(|i| message_event("!b2:beeper.local", &[i])).collect();
+    c.apply_events(&ctx, events).await;
+    assert_eq!(since(&m, mark), BeeperCalls { after: 1, ..Default::default() }, "a burst in one chat is one read");
+    assert_eq!(messages(&store, "beeper-ev", "!b2:beeper.local").len(), 9);
+}
+
+#[tokio::test]
+async fn beeper_reactions_on_older_messages_still_arrive() {
+    let sim = BeeperSim::new(1, 5);
+    let (c, ctx, store, m) = beeper_sim_connector("beeper-react", &sim).await;
+    let target = sim.lock().chats[0].messages[2].0.clone();
+    sim.lock().chats[0].messages[2].2.push("🎉".into());
+    let mark = m.log.lock().len();
+    c.apply_events(&ctx, vec![message_event("!b0:beeper.local", &[&target])]).await;
+    assert_eq!(since(&m, mark), BeeperCalls { after: 1, latest: 1, ..Default::default() });
+    let got = messages(&store, "beeper-react", "!b0:beeper.local").into_iter().find(|x| x.external_id == target).unwrap();
+    assert_eq!(got.reactions, ["🎉"]);
+}
+
+#[tokio::test]
+async fn beeper_poll_skips_unchanged_chats_even_when_unread() {
+    let sim = BeeperSim::new(4, 3);
+    sim.lock().add(0, "@s0");
+    let (c, ctx, _store, m) = beeper_sim_connector("beeper-quiet", &sim).await;
+    let mark = m.log.lock().len();
+    c.poll(&ctx).await;
+    assert_eq!(since(&m, mark), BeeperCalls { list: 1, ..Default::default() });
+    sim.lock().add(3, "@s3");
+    let mark = m.log.lock().len();
+    c.poll(&ctx).await;
+    assert_eq!(since(&m, mark), BeeperCalls { list: 1, after: 1, ..Default::default() });
+}
+
+#[tokio::test]
+async fn beeper_unlisted_senders_fetch_members_once() {
+    let sim = BeeperSim::new(1, 2);
+    sim.lock().chats[0].members.push("@late".into());
+    let (c, ctx, _store, m) = beeper_sim_connector("beeper-people", &sim).await;
+    let mark = m.log.lock().len();
+    for _ in 0..3 {
+        let id = sim.lock().add(0, "@late");
+        c.apply_events(&ctx, vec![message_event("!b0:beeper.local", &[&id])]).await;
+    }
+    assert_eq!(since(&m, mark).members, 1);
+}
+
+#[tokio::test]
+async fn beeper_restart_reads_each_chat_once_unless_there_is_a_gap() {
+    let sim = BeeperSim::new(3, 30);
+    let (_c, ctx, store, m) = beeper_sim_connector("beeper-restart", &sim).await;
+    let mark = m.log.lock().len();
+    let again = beeper::BeeperConnector::with_options(beeper_account("beeper-restart"), beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::ZERO, 50);
+    again.run(ctx.clone()).await.unwrap();
+    assert_eq!(since(&m, mark), BeeperCalls { list: 1, latest: 3, ..Default::default() });
+
+    for _ in 0..25 {
+        sim.lock().add(0, "@s0");
+    }
+    let mark = m.log.lock().len();
+    let third = beeper::BeeperConnector::with_options(beeper_account("beeper-restart"), beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::ZERO, 50);
+    third.run(ctx.clone()).await.unwrap();
+    assert_eq!(since(&m, mark), BeeperCalls { list: 1, latest: 3, after: 1, ..Default::default() });
+    assert_eq!(messages(&store, "beeper-restart", "!b0:beeper.local").len(), 20 + 25);
+}
+
+#[tokio::test]
+async fn beeper_replies_caught_up_alone_keep_their_quote() {
+    let sim = BeeperSim::new(1, 3);
+    let (c, ctx, store, _m) = beeper_sim_connector("beeper-quote", &sim).await;
+    let original = sim.lock().chats[0].messages[1].0.clone();
+    let reply = sim.lock().add(0, "@s0");
+    sim.lock().chats[0].links.insert(reply.clone(), original);
+    c.apply_events(&ctx, vec![message_event("!b0:beeper.local", &[&reply])]).await;
+    let got = messages(&store, "beeper-quote", "!b0:beeper.local").into_iter().find(|x| x.external_id == reply).unwrap();
+    let (quote, rest) = birdsong_core::text::split_reply(&got.body);
+    assert_eq!((quote, rest), (Some("@s0: body 1"), "body 3"));
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_beeper_request_counts() {
+    let sim = BeeperSim::new(50, 30);
+    for c in 0..10 {
+        sim.lock().add(c, &format!("@s{c}"));
+    }
+    sim.lock().chats[0].members.push("@late".into());
+    let (c, ctx, _store, m) = beeper_sim_connector("beeper-bench", &sim).await;
+    eprintln!("first backfill:        {:?}", since(&m, 0));
+
+    let mark = m.log.lock().len();
+    let again = beeper::BeeperConnector::with_options(beeper_account("beeper-bench"), beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::ZERO, 50);
+    again.run(ctx.clone()).await.unwrap();
+    eprintln!("restart backfill:      {:?}", since(&m, mark));
+
+    let mark = m.log.lock().len();
+    for i in 0..20 {
+        let chat = 10 + i % 10;
+        let id = sim.lock().add(chat, &format!("@s{chat}"));
+        c.apply_events(&ctx, vec![message_event(&format!("!b{chat}:beeper.local"), &[&id])]).await;
+    }
+    eprintln!("20 new-message events: {:?}", since(&m, mark));
+
+    let mark = m.log.lock().len();
+    for i in 0..5 {
+        let id = sim.lock().add(0, "@late");
+        let _ = i;
+        c.apply_events(&ctx, vec![message_event("!b0:beeper.local", &[&id])]).await;
+    }
+    eprintln!("5 events, unlisted sender: {:?}", since(&m, mark));
+
+    let mark = m.log.lock().len();
+    let target = sim.lock().chats[5].messages[3].0.clone();
+    sim.lock().chats[5].messages[3].2.push("👍".into());
+    c.apply_events(&ctx, vec![message_event("!b5:beeper.local", &[&target])]).await;
+    eprintln!("1 reaction event:      {:?}", since(&m, mark));
+
+    let mark = m.log.lock().len();
+    c.poll(&ctx).await;
+    eprintln!("first poll after events: {:?}", since(&m, mark));
+    let mark = m.log.lock().len();
+    for _ in 0..5 {
+        c.poll(&ctx).await;
+    }
+    eprintln!("5 quiet polls:         {:?}", since(&m, mark));
 }

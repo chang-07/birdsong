@@ -11,11 +11,25 @@ CREATE TABLE message (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT UNIQUE 
     is_read INTEGER DEFAULT 0, cache_has_attachments INTEGER DEFAULT 0, associated_message_guid TEXT,
     associated_message_type INTEGER DEFAULT 0, associated_message_emoji TEXT,
     date_delivered INTEGER DEFAULT 0, date_read INTEGER DEFAULT 0, thread_originator_guid TEXT);
-CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
-CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER DEFAULT 0);
+CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER, UNIQUE(chat_id, handle_id));
+CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER DEFAULT 0,
+    PRIMARY KEY (chat_id, message_id));
 CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY AUTOINCREMENT, guid TEXT, filename TEXT, mime_type TEXT,
     transfer_name TEXT, total_bytes INTEGER DEFAULT 0);
-CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
+CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER, UNIQUE(message_id, attachment_id));
+CREATE INDEX chat_message_join_idx_message_date_id_chat_id ON chat_message_join(chat_id, message_date, message_id);
+CREATE INDEX chat_message_join_idx_message_date_and_id ON chat_message_join(message_date, message_id);
+CREATE INDEX chat_message_join_idx_message_id_only ON chat_message_join(message_id);
+CREATE INDEX chat_message_join_idx_chat_id ON chat_message_join(chat_id);
+CREATE INDEX chat_handle_join_idx_handle_id ON chat_handle_join(handle_id);
+CREATE INDEX message_attachment_join_idx_message_id ON message_attachment_join(message_id);
+CREATE INDEX message_idx_date ON message(date);
+CREATE INDEX message_idx_handle ON message(handle_id, date);
+CREATE INDEX message_idx_is_read ON message(is_read, is_from_me);
+CREATE INDEX message_idx_thread_originator_guid ON message(thread_originator_guid);
+CREATE INDEX message_idx_associated_message2 ON message(associated_message_guid) WHERE associated_message_guid IS NOT NULL;
+CREATE INDEX handle_idx_id ON handle(id, rowid);
+CREATE INDEX chat_idx_chat_identifier ON chat(chat_identifier);
 ";
 
 pub struct Fixture {
@@ -73,7 +87,9 @@ impl Fixture {
             )
             .unwrap();
         let id = self.db.last_insert_rowid();
-        self.db.execute("INSERT INTO chat_message_join (chat_id, message_id) VALUES (?1, ?2)", [chat, id]).unwrap();
+        self.db
+            .execute("INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (?1, ?2, ?3)", [chat, id, m.date])
+            .unwrap();
         id
     }
 
