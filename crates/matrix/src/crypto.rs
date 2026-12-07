@@ -200,6 +200,15 @@ where
     R::try_from_http_response(http).map_err(|e| anyhow::anyhow!("unexpected response: {e:?}"))
 }
 
+/// The crypto store with the crate's low-memory settings: by default it allows a
+/// pool of four connections per physical core (72 on an 18-core Mac), each with a
+/// 2 MB page cache and a 10 MB WAL limit. This is one account's E2EE keys, read and
+/// written by one sync loop, so one connection per core, a 500 KB cache and a 2 MB
+/// WAL limit are plenty.
+async fn open_store(dir: &Path, passphrase: Option<&str>) -> Result<SqliteCryptoStore, matrix_sdk_sqlite::OpenStoreError> {
+    SqliteCryptoStore::open_with_config(&matrix_sdk_sqlite::SqliteStoreConfig::with_low_memory_config(dir).passphrase(passphrase)).await
+}
+
 pub async fn store_device_id(dir: &Path) -> Option<String> {
     let path = dir.join(STORE_FILE);
     if !path.is_file() {
@@ -208,7 +217,7 @@ pub async fn store_device_id(dir: &Path) -> Option<String> {
     let dir = dir.to_path_buf();
     let opened = guarded("open store", async move {
         let pass = store_passphrase(&dir)?;
-        Ok(SqliteCryptoStore::open(&dir, pass.as_deref()).await?)
+        Ok(open_store(&dir, pass.as_deref()).await?)
     })
     .await
     .ok()?;
@@ -238,7 +247,7 @@ impl Crypto {
         let device = device_id.to_string();
         let machine: OlmMachine = guarded("open", async move {
             let pass = store_passphrase(&d)?;
-            let store = SqliteCryptoStore::open(&d, pass.as_deref()).await?;
+            let store = open_store(&d, pass.as_deref()).await?;
             Ok(OlmMachineBuilder::new(&u, device.as_str().into()).with_crypto_store(store).build().await?)
         })
         .await?;
@@ -265,11 +274,15 @@ impl Crypto {
 
     pub async fn receive(&self, slice: SyncSlice) -> HashSet<RoomKey> {
         let count = slice.to_device_events.len();
-        cryptolog::write(&format!(
-            "sync: toDevice={count} changed={} otk={:?}",
-            slice.changed_devices.len(),
-            slice.one_time_key_counts
-        ));
+        // An empty long-poll returns every 30 s; logging those filled crypto.log
+        // (about 1 MB a day) with nothing.
+        if count > 0 || !slice.changed_devices.is_empty() {
+            cryptolog::write(&format!(
+                "sync: toDevice={count} changed={} otk={:?}",
+                slice.changed_devices.len(),
+                slice.one_time_key_counts
+            ));
+        }
         let mut keys = HashSet::new();
         match self.receive_events(&slice, slice.to_device_events.clone(), true).await {
             Ok(k) => keys.extend(k),
@@ -392,7 +405,9 @@ impl Crypto {
         let _g = self.outgoing.lock().await;
         match guarded("outgoingRequests", async { Ok(self.machine.outgoing_requests().await?) }).await {
             Ok(requests) => {
-                cryptolog::write(&format!("outgoing requests: {}", requests.len()));
+                if !requests.is_empty() {
+                    cryptolog::write(&format!("outgoing requests: {}", requests.len()));
+                }
                 for r in &requests {
                     self.send(r).await;
                 }

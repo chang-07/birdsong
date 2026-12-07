@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::model::{Account, AccountKind, Conversation, IncomingMessage, Message, Millis};
@@ -28,11 +29,16 @@ pub struct Context {
     pub account_id: String,
     pub kind: AccountKind,
     events: UnboundedSender<EngineEvent>,
+    /// The last status sent, shared by every clone, so a connector that reports
+    /// `Live` after each poll doesn't wake the app each time.
+    last_status: Arc<Mutex<Option<StatusReport>>>,
 }
+
+type StatusReport = (ConnectorState, Option<String>);
 
 impl Context {
     pub fn new(store: Arc<Store>, account: &Account, events: UnboundedSender<EngineEvent>) -> Self {
-        Self { store, account_id: account.id.clone(), kind: account.kind, events }
+        Self { store, account_id: account.id.clone(), kind: account.kind, events, last_status: Arc::default() }
     }
 
     pub fn deliver(&self, m: IncomingMessage) -> bool {
@@ -111,7 +117,15 @@ impl Context {
         self.changed(None);
     }
 
+    /// Report the connector's state. Repeating the current state is a no-op.
     pub fn status(&self, state: ConnectorState, detail: Option<String>) {
+        {
+            let mut last = self.last_status.lock();
+            if last.as_ref().is_some_and(|(s, d)| *s == state && *d == detail) {
+                return;
+            }
+            *last = Some((state, detail.clone()));
+        }
         let _ = self.events.send(EngineEvent::Status { account_id: self.account_id.clone(), state, detail });
     }
 
