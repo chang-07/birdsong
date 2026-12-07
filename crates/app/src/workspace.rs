@@ -20,7 +20,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::Icon;
 use crate::format;
-use crate::model::{Mode, Model, ModelEvent, PendingSend, PendingState, Tab};
+use crate::model::{Mode, Model, ModelEvent, PendingSend, PendingState};
 use crate::palette::{Command, Palette, PaletteEvent, Scope};
 use crate::sources::SourceInfo;
 use crate::theme::{Theme, hex, sender_color, tint};
@@ -39,8 +39,6 @@ actions!(
         ToggleSidebar,
         OpenApprovals,
         GoInbox,
-        GoChats,
-        GoMail,
         ShowUnread,
         ShowArchived,
         Dismiss,
@@ -596,19 +594,13 @@ impl Workspace {
                 self.composer.update(cx, |s, cx| s.focus(window, cx));
             }
             Command::OpenChat(id) => {
-                self.model.update(cx, |m, cx| {
-                    if !m.items.iter().any(|i| i.conversation.id == id) {
-                        m.account_filter = None;
-                        m.filter = FeedFilter::All;
-                        m.set_tab(Tab::Chats, cx);
-                    }
-                    m.mode = Mode::Inbox;
-                    m.select(&id, cx);
-                });
+                self.model.update(cx, |m, cx| m.open_conversation(&id, cx));
                 self.composer.update(cx, |s, cx| s.focus(window, cx));
             }
             Command::OpenSession(id) => crate::assistant::open_session(&self.model, &id, cx),
-            Command::Tab(t) => self.model.update(cx, |m, cx| m.set_tab(t, cx)),
+            Command::Space(id) => self.model.update(cx, |m, cx| m.show_space(&id, cx)),
+            Command::EditSpaces => crate::spaces_ui::open(&self.model, None, cx),
+            Command::NewSpace => crate::spaces_ui::create(&self.model, cx),
             Command::Filter(f) => self.model.update(cx, |m, cx| m.set_filter(f, cx)),
             Command::Approvals => self.model.update(cx, |m, cx| {
                 m.outbox_open = true;
@@ -671,10 +663,7 @@ impl Workspace {
             "drafts" => self.run(Command::Approvals, window, cx),
             "archived" => self.run(Command::Filter(FeedFilter::Archived), window, cx),
             "calendar" => self.open_calendar(cx),
-            _ => {
-                self.run(Command::Filter(FeedFilter::All), window, cx);
-                self.run(Command::Tab(Tab::Inbox), window, cx);
-            }
+            _ => self.model.update(cx, |m, cx| m.show_feed(cx)),
         }
     }
 
@@ -751,10 +740,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Reply, w, cx| this.composer.update(cx, |s, cx| s.focus(w, cx))))
             .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.run(Command::ToggleSidebar, w, cx)))
             .on_action(cx.listener(|this, _: &OpenApprovals, w, cx| this.run(Command::Approvals, w, cx)))
-            .on_action(cx.listener(|this, _: &GoInbox, w, cx| {
-                this.run(Command::Filter(FeedFilter::All), w, cx);
-                this.run(Command::Tab(Tab::Inbox), w, cx);
-            }))
+            .on_action(cx.listener(|this, _: &GoInbox, _, cx| this.model.update(cx, |m, cx| m.show_feed(cx))))
             .on_action(cx.listener(|this, _: &ShowUnread, w, cx| this.run(Command::Filter(FeedFilter::Unread), w, cx)))
             .on_action(cx.listener(|this, _: &ShowArchived, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
@@ -783,6 +769,7 @@ impl Render for Workspace {
             })
             .child(self.accounts.clone())
             .children(crate::media::viewer_overlay(cx))
+            .children(crate::spaces_ui::overlay(cx))
             .children(crate::shortcuts::overlay(cx))
             .when(error.is_some() || self.toast.is_some(), |d| {
                 d.child(
@@ -875,7 +862,9 @@ impl Workspace {
         let accounts: Vec<(String, String, String)> =
             m.statuses.iter().map(|s| (s.account.id.clone(), s.account.label.clone(), s.account.color_hex.clone())).collect();
         let account_filter = m.account_filter.clone();
-        let row = |id: &'static str, label: &'static str, on: bool, trailing: Option<AnyElement>| {
+        let feed_badge = m.badge(m.spaces.active_id());
+        let feed_name: SharedString = m.spaces.current().map_or_else(|| "Inbox".to_string(), |s| s.name.clone()).into();
+        let row = |id: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>| {
             div()
                 .id(id)
                 .h(px(30.))
@@ -928,18 +917,18 @@ impl Workspace {
             )
             .child(crate::assistant::sidebar_new_ask(&self.model, t, cx))
             .child(
-                row("nav-inbox", "Inbox", inbox_on, (m.inbox_count > 0).then(|| count(m.inbox_count)))
-                    .on_click(cx.listener(|this, _, w, cx| this.run(Command::Tab(Tab::Inbox), w, cx))),
+                row("nav-inbox", feed_name, inbox_on, (feed_badge > 0).then(|| count(feed_badge)))
+                    .on_click(cx.listener(|this, _, _, cx| this.model.update(cx, |m, cx| m.show_feed(cx)))),
             )
             .children(m.companion.clone().map(|(id, unread)| {
                 let on = m.mode == Mode::Inbox && m.selected.as_deref() == Some(id.as_str());
-                row("nav-birdsong", "Birdsong", on, (unread > 0).then(|| count(unread as usize)))
+                row("nav-birdsong", "Birdsong".into(), on, (unread > 0).then(|| count(unread as usize)))
                     .on_click(cx.listener(move |this, _, w, cx| this.run(Command::OpenChat(id.clone()), w, cx)))
             }))
             .child(
                 row(
                     "nav-unread",
-                    "Unread",
+                    "Unread".into(),
                     m.mode == Mode::Inbox && m.filter == FeedFilter::Unread,
                     (m.unread_total > 0).then(|| count(m.unread_total as usize)),
                 )
@@ -948,7 +937,7 @@ impl Workspace {
             .child(
                 row(
                     "nav-drafts",
-                    "Drafts to approve",
+                    "Drafts to approve".into(),
                     false,
                     (pending > 0).then(|| {
                         div()
@@ -965,14 +954,14 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.run(Command::Approvals, w, cx))),
             )
             .child(
-                row("nav-archive", "Archive", m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
+                row("nav-archive", "Archive".into(), m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx))),
             )
             .child(crate::assistant::sidebar_history(&self.model, t, cx))
             .child(
                 row(
                     "nav-calendar",
-                    "Calendar",
+                    "Calendar".into(),
                     m.mode == Mode::Calendar,
                     self.calendar.read(cx).next_event_label().map(|n| {
                         div().text_size(px(11.5)).text_color(t.text3).child(n).into_any_element()
@@ -1099,8 +1088,10 @@ impl Workspace {
     fn render_toolbar(&self, t: &Theme, list_width: f32, thread_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
         let heading = m.list_heading();
-        let waiting = (m.tab == Tab::Inbox && m.filter == FeedFilter::All && m.inbox_count > 0)
-            .then(|| format!("{} waiting", m.inbox_count));
+        let waiting = m.spaces.current().filter(|s| s.needs_you && m.filter == FeedFilter::All && m.account_filter.is_none()).and_then(|s| {
+            let n = m.badge(&s.id);
+            (n > 0).then(|| format!("{n} waiting"))
+        });
         let header = m.selected_conversation().map(|c| {
             let info = m.source_info(c);
             let people = m.participants_line(c);
@@ -1232,24 +1223,109 @@ impl Workspace {
             )
     }
 
+    fn render_switcher(&self, t: &Theme, highlight: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.model.read(cx);
+        let active = m.spaces.active_id().to_string();
+        let count = m.spaces.list().len();
+        let names: Vec<(String, String)> = m.statuses.iter().map(|s| (s.account.id.clone(), s.account.label.clone())).collect();
+        let tabs: Vec<(usize, String, String, usize, String)> = m
+            .spaces
+            .list()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, s.id.clone(), s.name.clone(), m.badge(&s.id), s.members.summary(&names)))
+            .collect();
+        let keys = cx.try_global::<crate::keymap::KeyBindings>().cloned();
+        let model = self.model.clone();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .pl(px(16.))
+            .pr(px(6.))
+            .border_b_1()
+            .border_color(t.divider)
+            .child(
+                div()
+                    .id("space-tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap(px(16.))
+                    .overflow_x_scroll()
+                    .children(tabs.into_iter().map(|(i, id, name, n, summary)| {
+                        let on = highlight && id == active;
+                        let hint = crate::keymap::ShortcutAction::workspace(i).and_then(|a| keys.as_ref().and_then(|k| k.hint(a)));
+                        let (go, menu_model) = (id.clone(), model.clone());
+                        div()
+                            .id(SharedString::from(format!("space-{id}")))
+                            .flex_none()
+                            .h(px(34.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if on { t.text } else { t.text3 })
+                            .when(on, |d| d.border_b_2().border_color(t.text))
+                            .when(!on, |d| d.hover(|s| s.text_color(t.text2)))
+                            .cursor_pointer()
+                            .child(name.clone())
+                            .when(n > 0, |d| d.child(div().text_size(px(11.)).text_color(t.text3).child(n.to_string())))
+                            .tooltip(move |window, cx| {
+                                let tip = match &hint {
+                                    Some(h) => format!("{summary}  {h}"),
+                                    None => summary.clone(),
+                                };
+                                gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.model.update(cx, |m, cx| m.show_space(&go, cx))))
+                            .context_menu(move |menu, _, _| {
+                                let act = |label: &'static str, f: fn(&Entity<Model>, &str, &mut App)| {
+                                    let (model, id) = (menu_model.clone(), id.clone());
+                                    PopupMenuItem::new(label).on_click(move |_, _, cx| f(&model, &id, cx))
+                                };
+                                let mut menu = menu
+                                    .item(act("Edit…", |m, id, cx| crate::spaces_ui::open(m, Some(id.to_string()), cx)))
+                                    .item(act("New Workspace…", |m, _, cx| crate::spaces_ui::create(m, cx)))
+                                    .separator();
+                                if i > 0 {
+                                    menu = menu.item(act("Move Left", |m, id, cx| m.update(cx, |m, cx| m.edit_spaces(cx, |s| s.move_by(id, -1)))));
+                                }
+                                if i + 1 < count {
+                                    menu = menu.item(act("Move Right", |m, id, cx| m.update(cx, |m, cx| m.edit_spaces(cx, |s| s.move_by(id, 1)))));
+                                }
+                                if count > 1 {
+                                    menu.separator().item(act("Delete", |m, id, cx| m.update(cx, |m, cx| m.edit_spaces(cx, |s| s.remove(id)))))
+                                } else {
+                                    menu
+                                }
+                            })
+                    })),
+            )
+            .child(tool_button(t, "space-edit", "Edit workspaces", "sliders-horizontal", cx.listener(|this, _, _, cx| {
+                crate::spaces_ui::open(&this.model, None, cx)
+            })))
+    }
+
     fn render_list(&self, t: &Theme, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
         let searching = m.is_searching();
         let count = if searching { m.hits.len() } else { m.items.len() };
         let empty = m.is_loaded() && count == 0;
-        let tab = m.tab;
-        let tabs = [(Tab::Inbox, "Inbox", m.inbox_count), (Tab::Chats, "Chats", m.chats_unread), (Tab::Mail, "Mail", m.mail_unread)];
         let filtered = m.account_filter.is_some() || m.filter != FeedFilter::All;
         let theme = *t;
+        let needs_you = m.spaces.current().is_some_and(|s| s.needs_you);
         let empty_text = if searching {
             ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim()))
         } else if m.filter == FeedFilter::Archived {
             ("Nothing archived".into(), String::new())
-        } else if tab == Tab::Inbox {
+        } else if needs_you && !filtered {
             ("Nobody is waiting on you".into(), "Conversations leave the inbox once you reply.".into())
         } else {
-            ("Nothing here yet".into(), "New messages from every account land here.".into())
+            ("Nothing here yet".into(), "New messages from this workspace's accounts land here.".into())
         };
+        let switcher = self.render_switcher(t, !filtered && !searching, cx);
         div()
             .id("list-pane")
             .key_context("ConversationList")
@@ -1259,35 +1335,7 @@ impl Workspace {
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(px(18.))
-                    .px(px(16.))
-                    .border_b_1()
-                    .border_color(t.divider)
-                    .children(tabs.into_iter().map(|(tb, label, n)| {
-                        let on = tb == tab && !filtered && !searching;
-                        div()
-                            .id(label)
-                            .h(px(34.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if on { t.text } else { t.text3 })
-                            .when(on, |d| d.border_b_2().border_color(t.text))
-                            .cursor_pointer()
-                            .child(label)
-                            .when(n > 0, |d| d.child(div().text_size(px(11.)).text_color(t.text3).child(n.to_string())))
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                this.model.update(cx, |m, cx| m.set_filter(FeedFilter::All, cx));
-                                this.run(Command::Tab(tb), w, cx);
-                            }))
-                    })),
-            )
+            .child(switcher)
             .child(if empty {
                 div()
                     .flex_1()

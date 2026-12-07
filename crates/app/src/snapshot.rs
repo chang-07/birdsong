@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use gpui_kit::*;
 
-use crate::model::{Model, Tab};
+use crate::model::Model;
 use crate::theme::Theme;
 use crate::workspace::Workspace;
 
@@ -36,7 +36,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(400).await;
         if std::env::var_os("BIRDSONG_BACKDROP_SHEET").is_some() {
             let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
-            model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+            model.update(cx, |m, cx| m.show_space_at(1, cx));
             wait(500).await;
             let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
             if let Some(id) = first {
@@ -82,8 +82,13 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             cx.update(|cx| cx.quit());
             return;
         }
+        if std::env::var_os("BIRDSONG_WORKSPACE_SCENES").is_some() {
+            workspace_scenes(&dir, window, &model, cx).await;
+            cx.update(|cx| cx.quit());
+            return;
+        }
         shot("1-inbox", cx);
-        model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+        model.update(cx, |m, cx| m.show_space_at(1, cx));
         wait(500).await;
         let first_chat = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
         if let Some(id) = first_chat.clone() {
@@ -194,7 +199,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             }
         });
         wait(300).await;
-        model.update(cx, |m, cx| m.set_tab(Tab::Mail, cx));
+        model.update(cx, |m, cx| m.show_space_at(2, cx));
         wait(500).await;
         let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
         if let Some(id) = first {
@@ -251,7 +256,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         shot("7-calendar", cx);
         model.update(cx, |m, cx| {
             m.set_search(String::new(), cx);
-            m.set_tab(Tab::Chats, cx);
+            m.show_space_at(1, cx);
         });
         wait(500).await;
         media_scenes(&dir, window, &model, cx).await;
@@ -276,7 +281,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(300).await;
         shot("10-assistant", cx);
-        model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+        model.update(cx, |m, cx| m.show_space_at(1, cx));
         wait(500).await;
         let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
         if let Some(id) = first {
@@ -403,7 +408,7 @@ async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut Asyn
     ];
     for phase in ["list", "composer"] {
         if phase == "composer" {
-            model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+            model.update(cx, |m, cx| m.show_space_at(1, cx));
             wait(400).await;
             let second = model.read_with(cx, |m, _| m.items.get(1).map(|i| i.conversation.id.clone()));
             if let Some(id) = second {
@@ -427,6 +432,66 @@ async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut Asyn
             wait(100).await;
         }
     }
+}
+
+async fn workspace_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    let report = |label: &str, cx: &mut AsyncApp| {
+        let (active, selected, items) = model.read_with(cx, |m, _| (m.spaces.active_id().to_string(), m.selected.clone().unwrap_or_default(), m.items.len()));
+        eprintln!("SPACES {label}: active={active} selected={selected} items={items}");
+    };
+    capture(dir, "ws-1-inbox", window, cx);
+    report("launch", cx);
+    let mut chats_pick = None;
+    for (stroke, name) in [("ctrl-2", "ws-2-chats"), ("ctrl-right", "ws-3-mail"), ("ctrl-right", "ws-wrap-inbox"), ("ctrl-left", "ws-wrap-mail"), ("ctrl-2", "")] {
+        probe_key(window, stroke, cx);
+        wait(600).await;
+        report(stroke, cx);
+        if name == "ws-2-chats" {
+            chats_pick = model.read_with(cx, |m, _| m.items.get(1).map(|i| i.conversation.id.clone()));
+            if let Some(id) = chats_pick.clone() {
+                model.update(cx, |m, cx| m.select(&id, cx));
+                wait(300).await;
+            }
+        }
+        if !name.is_empty() && !name.contains("wrap") {
+            capture(dir, name, window, cx);
+        }
+    }
+    let remembered = model.read_with(cx, |m, _| m.selected.clone());
+    eprintln!("SPACES chats selection remembered: {}", remembered.is_some() && remembered == chats_pick);
+    model.update(cx, |m, cx| {
+        m.edit_spaces(cx, |s| {
+            let id = s.add("Work", crate::spaces::Members::Accounts { ids: vec!["demo-chat".into()] });
+            s.move_by(&id, -2);
+            true
+        })
+    });
+    probe_key(window, "ctrl-2", cx);
+    wait(600).await;
+    report("custom", cx);
+    capture(dir, "ws-4-custom", window, cx);
+    let active = model.read_with(cx, |m, _| m.spaces.active_id().to_string());
+    cx.update(|cx| crate::spaces_ui::open(model, Some(active), cx));
+    wait(500).await;
+    capture(dir, "ws-5-sheet", window, cx);
+    let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
+    wait(300).await;
+    capture(dir, "ws-6-sheet-dark", window, cx);
+    cx.update(crate::spaces_ui::close);
+    wait(300).await;
+    capture(dir, "ws-7-switcher-dark", window, cx);
+    let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+    cx.update(crate::shortcuts::open);
+    wait(400).await;
+    capture(dir, "ws-8-shortcuts", window, cx);
+    cx.update(crate::shortcuts::close);
+    probe_key(window, "cmd-k", cx);
+    wait(400).await;
+    capture(dir, "ws-9-palette", window, cx);
+    probe_key(window, "escape", cx);
+    wait(200).await;
 }
 
 async fn click_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
@@ -459,7 +524,7 @@ async fn click_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
             );
         });
     };
-    model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+    model.update(cx, |m, cx| m.show_space_at(1, cx));
     wait(600).await;
     report("launch", cx);
     for (label, y) in [("click row 2", 170.), ("click row 1", 112.), ("click row 1 again", 112.)] {
@@ -487,7 +552,7 @@ async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
     let exec = cx.background_executor().clone();
     let wait = |ms| exec.timer(Duration::from_millis(ms));
     cx.update(|_| crate::agent::force_for_probe());
-    model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+    model.update(cx, |m, cx| m.show_space_at(1, cx));
     wait(600).await;
     let target = model.read_with(cx, |m, _| {
         m.items.iter().find(|i| {
@@ -533,7 +598,7 @@ async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
 async fn reply_probe(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
     let exec = cx.background_executor().clone();
     let wait = |ms| exec.timer(Duration::from_millis(ms));
-    model.update(cx, |m, cx| m.set_tab(Tab::Chats, cx));
+    model.update(cx, |m, cx| m.show_space_at(1, cx));
     wait(600).await;
     let target = model.read_with(cx, |m, _| {
         m.items.first().map(|i| i.conversation.id.clone())

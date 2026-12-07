@@ -49,6 +49,25 @@ fn ingest_is_idempotent_and_feeds() {
 }
 
 #[test]
+fn feed_filters_by_account_set_before_the_limit() {
+    let s = store();
+    for (id, kind) in [("b", AccountKind::Matrix), ("c", AccountKind::Email)] {
+        s.upsert_account(&Account { id: id.into(), kind, label: id.into(), self_handle: "me".into(), color_hex: "#000000".into() }).unwrap();
+    }
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "old mail")).unwrap();
+    for i in 0..5 {
+        s.ingest("b", AccountKind::Matrix, &msg(&format!("chat{i}"), &format!("c{i}"), 10 + i, "chat")).unwrap();
+    }
+    s.ingest("c", AccountKind::Email, &msg("m2", "t2", 3, "other mail")).unwrap();
+    let ids = |q: FeedQuery| s.feed(&q).unwrap().into_iter().map(|i| i.conversation.account_id).collect::<Vec<_>>();
+    assert_eq!(ids(FeedQuery { limit: 2, ..Default::default() }), ["b", "b"]);
+    let mail = Some(vec!["a".to_string(), "c".to_string()]);
+    assert_eq!(ids(FeedQuery { account_ids: mail.clone(), limit: 2, ..Default::default() }), ["c", "a"]);
+    assert_eq!(ids(FeedQuery { account_ids: Some(vec![]), ..Default::default() }), Vec::<String>::new());
+    assert_eq!(ids(FeedQuery { account_id: Some("a".into()), account_ids: mail, ..Default::default() }), ["a"]);
+}
+
+#[test]
 fn search_prefix_and_hostile_input() {
     let s = store();
     s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "your invoice is ready")).unwrap();
