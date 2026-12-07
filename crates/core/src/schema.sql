@@ -43,6 +43,15 @@ CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, sent_at);
 CREATE INDEX IF NOT EXISTS idx_msg_unread ON messages(read, sent_at DESC);
 CREATE INDEX IF NOT EXISTS idx_msg_conv_read ON messages(conversation_id, read);
 
+-- Email HTML, apart from the messages it belongs to: it is most of the
+-- database by size, and only the thread view and a few readers need it, so
+-- keeping it out of `messages` keeps feed, thread and unread scans small.
+-- `html` is TEXT, or a raw-deflate BLOB for anything longer than a snippet.
+CREATE TABLE IF NOT EXISTS message_html (
+  message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  html       NOT NULL
+);
+
 -- Search index, kept in sync by triggers so a message is findable the
 -- instant it lands.
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(

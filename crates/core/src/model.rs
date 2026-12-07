@@ -88,6 +88,7 @@ pub struct Message {
     pub outbound: bool,
     pub read: bool,
     pub attachments: Vec<Attachment>,
+    /// Filled only on the newest message of a thread load; `Store::message_html` has the rest.
     pub html: Option<String>,
     pub reactions: Vec<String>,
     pub receipt: Receipt,

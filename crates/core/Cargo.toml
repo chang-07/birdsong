@@ -15,6 +15,7 @@ async-trait.workspace = true
 chrono.workspace = true
 sha1.workspace = true
 hex.workspace = true
+flate2.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 dirs.workspace = true
