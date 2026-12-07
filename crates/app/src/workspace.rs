@@ -4,7 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use birdsong_core::{AccountKind, FeedFilter, FeedItem, Message, text};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEditsEvent, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::*;
 
 #[allow(unused_imports)]
@@ -76,6 +76,7 @@ pub struct Workspace {
     drafts: HashMap<String, String>,
     composer_conv: Option<String>,
     mention: Option<crate::mention::Mention>,
+    emoji: Option<crate::mention::Mention>,
     auto_select: bool,
     booting: bool,
     read_intent: Option<String>,
@@ -98,6 +99,7 @@ pub struct Workspace {
 }
 
 const ROW_HEIGHT: f32 = 58.0;
+const EMOJI_SHOWN: usize = 6;
 
 impl Workspace {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -115,13 +117,23 @@ impl Workspace {
             InputEvent::PressEnter { secondary: false, shift: false } => {
                 if this.mention.is_some() {
                     this.pick_mention(None, window, cx);
+                } else if this.emoji.is_some() {
+                    this.pick_emoji(None, window, cx);
                 } else {
                     this.send(window, cx);
                 }
             }
-            InputEvent::Change => this.update_mention(cx),
-            InputEvent::Blur if this.mention.take().is_some() => cx.notify(),
+            InputEvent::Change => {
+                this.update_mention(cx);
+                this.update_emoji(cx);
+            }
+            InputEvent::Blur if this.mention.take().is_some() | this.emoji.take().is_some() => cx.notify(),
             _ => {}
+        }));
+        subs.push(cx.subscribe_in(&composer, window, |this, _, ev: &InputEditsEvent, window, cx| {
+            if ev.edits().last().is_some_and(|(e, _)| e.new_end_byte > e.start_byte) {
+                this.expand_shortcode(window, cx);
+            }
         }));
         subs.push(cx.subscribe_in(&model, window, |this, _, ev: &ModelEvent, window, cx| match ev {
             ModelEvent::Reselected => {
@@ -191,6 +203,7 @@ impl Workspace {
             drafts: HashMap::new(),
             composer_conv: None,
             mention: None,
+            emoji: None,
             auto_select,
             booting: auto_select,
             read_intent: None,
@@ -234,6 +247,7 @@ impl Workspace {
         self.composer.update(cx, |s, cx| s.set_value(restored, window, cx));
         self.composer_conv = next;
         self.mention = None;
+        self.emoji = None;
     }
 
     fn mention_people(&self, cx: &App) -> Vec<crate::mention::Person> {
@@ -290,6 +304,99 @@ impl Workspace {
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    fn emoji_choices(&self) -> Vec<birdsong_local::EmojiMatch> {
+        self.emoji.as_ref().map(|e| birdsong_local::emoji_matches(&e.query, EMOJI_SHOWN)).unwrap_or_default()
+    }
+
+    fn update_emoji(&mut self, cx: &mut Context<Self>) {
+        let state = self.composer.read(cx);
+        let found = if self.mention.is_some() { None } else { birdsong_local::emoji::query_at(&state.value(), state.cursor()) };
+        let next = found.and_then(|(start, query)| {
+            let ix = self.emoji.as_ref().filter(|e| e.start == start && e.query == query).map_or(0, |e| e.ix);
+            let shown = birdsong_local::emoji_matches(&query, EMOJI_SHOWN).len();
+            (shown > 0).then(|| crate::mention::Mention { start, query, ix: ix.min(shown - 1) })
+        });
+        if next != self.emoji {
+            self.emoji = next;
+            cx.notify();
+        }
+    }
+
+    fn expand_shortcode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.composer.read(cx);
+        let cursor = state.cursor();
+        let Some((start, emoji)) = birdsong_local::emoji::closed_at(&state.value(), cursor) else { return };
+        self.composer.update(cx, |s, cx| {
+            s.set_selected_range(start..cursor, cx);
+            s.replace(emoji, window, cx);
+        });
+        self.emoji = None;
+        cx.notify();
+    }
+
+    fn move_emoji(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
+        let shown = self.emoji_choices().len();
+        let Some(at) = self.emoji.as_mut() else { return false };
+        if shown == 0 {
+            return false;
+        }
+        at.ix = if down { (at.ix + 1) % shown } else { (at.ix + shown - 1) % shown };
+        cx.notify();
+        true
+    }
+
+    fn pick_emoji(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = self.emoji_choices();
+        let Some(at) = self.emoji.take() else { return };
+        let Some(choice) = choices.get(ix.unwrap_or(at.ix)) else { return };
+        let text = format!("{} ", choice.emoji);
+        self.composer.update(cx, |s, cx| {
+            let end = s.cursor().max(at.start);
+            s.set_selected_range(at.start..end, cx);
+            s.replace(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn emoji_list(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let at = self.emoji.as_ref()?;
+        let choices = self.emoji_choices();
+        if choices.is_empty() {
+            return None;
+        }
+        let selected = at.ix;
+        Some(
+            div()
+                .id("emoji-picks")
+                .mb(px(6.))
+                .p(px(4.))
+                .rounded(px(10.))
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .children(choices.into_iter().enumerate().map(|(ix, choice)| {
+                    let on = ix == selected;
+                    div()
+                        .id(("emoji-pick", ix))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(t.hover))
+                        .hover(|s| s.bg(t.hover))
+                        .child(div().w(px(22.)).text_size(px(17.)).child(choice.emoji))
+                        .child(div().truncate().text_size(px(13.)).text_color(t.text).child(format!(":{}:", choice.name)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_emoji(Some(ix), window, cx)))
+                })),
+        )
     }
 
     fn mention_list(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1303,12 +1410,12 @@ impl Workspace {
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &gpui_kit::component::input::MoveUp, _, cx| {
-                        if this.move_mention(false, cx) {
+                        if this.move_mention(false, cx) || this.move_emoji(false, cx) {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &gpui_kit::component::input::MoveDown, _, cx| {
-                        if this.move_mention(true, cx) {
+                        if this.move_mention(true, cx) || this.move_emoji(true, cx) {
                             cx.stop_propagation();
                         }
                     }))
@@ -1316,15 +1423,19 @@ impl Workspace {
                         if this.mention.is_some() {
                             this.pick_mention(None, window, cx);
                             cx.stop_propagation();
+                        } else if this.emoji.is_some() {
+                            this.pick_emoji(None, window, cx);
+                            cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _, cx| {
-                        if this.mention.take().is_some() {
+                        if this.mention.take().is_some() | this.emoji.take().is_some() {
                             cx.notify();
                             cx.stop_propagation();
                         }
                     }))
                     .children(self.mention_list(t, cx))
+                    .children(self.emoji_list(t, cx))
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
                     .children(self.reply_banner(t, cx))
                     .children(self.attachment_tray(t, cx))
@@ -1523,6 +1634,7 @@ impl Workspace {
             s.focus(window, cx);
         });
         self.update_mention(cx);
+        self.update_emoji(cx);
     }
 
     #[cfg(feature = "snapshot")]

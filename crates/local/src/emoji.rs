@@ -111,44 +111,52 @@ pub fn matches(query: &str, limit: usize) -> Vec<EmojiMatch> {
     out
 }
 
-pub fn active_token(text: &str) -> Option<String> {
-    let colon = text.rfind(':')?;
-    let token = text.get(colon + 1..)?;
-    if token.chars().count() < 2 || !token.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '+')) {
-        return None;
-    }
-    if colon != 0 && !text.get(..colon)?.chars().next_back().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    Some(token.to_string())
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '+')
 }
 
-pub fn replacing_token(text: &str, emoji: &str) -> String {
-    match text.rfind(':').and_then(|c| text.get(..c)) {
-        Some(head) => format!("{head}{emoji} "),
-        None => text.to_string(),
-    }
+fn opens_token(head: &str) -> bool {
+    head.chars().next_back().is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c))
 }
 
-pub fn expand_closed_shortcode(text: &str) -> Option<String> {
-    if !text.ends_with(':') || text.chars().count() <= 2 {
+pub fn query_at(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let before = text.get(..cursor)?;
+    let colon = before.rfind(':')?;
+    let token = before.get(colon + 1..)?;
+    if token.chars().count() < 2 || !token.chars().all(is_token_char) || !opens_token(before.get(..colon)?) {
         return None;
     }
-    let body = text.get(..text.len() - 1)?;
+    Some((colon, token.to_string()))
+}
+
+pub fn closed_at(text: &str, cursor: usize) -> Option<(usize, String)> {
+    let body = text.get(..cursor)?.strip_suffix(':')?;
     let open = body.rfind(':')?;
     let name = body.get(open + 1..)?.to_lowercase();
-    if name.is_empty() || name.contains(' ') {
-        return None;
-    }
-    let head = body.get(..open)?;
-    if open != 0 && !head.chars().next_back().is_some_and(char::is_whitespace) {
+    if name.is_empty() || !name.chars().all(is_token_char) || !opens_token(body.get(..open)?) {
         return None;
     }
     let emoji = match shortcode(&name) {
         Some(e) => e.to_string(),
         None => matches(&name, 1).into_iter().find(|m| m.name == name)?.emoji,
     };
-    Some(format!("{head}{emoji}"))
+    Some((open, emoji))
+}
+
+pub fn active_token(text: &str) -> Option<String> {
+    query_at(text, text.len()).map(|(_, token)| token)
+}
+
+pub fn replacing_token(text: &str, emoji: &str) -> String {
+    match query_at(text, text.len()).and_then(|(c, _)| text.get(..c)) {
+        Some(head) => format!("{head}{emoji} "),
+        None => text.to_string(),
+    }
+}
+
+pub fn expand_closed_shortcode(text: &str) -> Option<String> {
+    let (open, emoji) = closed_at(text, text.len())?;
+    Some(format!("{}{emoji}", text.get(..open)?))
 }
 
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i64> {
@@ -227,6 +235,53 @@ mod tests {
         assert_eq!(expand_closed_shortcode(":no such:"), None);
         assert_eq!(expand_closed_shortcode(":zzzzqq:"), None);
         assert_eq!(expand_closed_shortcode("🎉:"), None);
+    }
+
+    #[test]
+    fn common_shortcodes_close_and_suggest() {
+        let cases = [
+            ("sob", "😭"),
+            ("joy", "😂"),
+            ("thumbsup", "👍"),
+            ("+1", "👍"),
+            ("-1", "👎"),
+            ("heart", "❤️"),
+            ("fire", "🔥"),
+            ("pray", "🙏"),
+            ("skull", "💀"),
+        ];
+        for (name, emoji) in cases {
+            let typed = format!("hey :{name}:");
+            assert_eq!(closed_at(&typed, typed.len()), Some((4, emoji.to_string())), "{name}");
+            assert_eq!(matches(name, 6).first().map(|m| m.emoji.as_str()), Some(emoji), "{name}");
+        }
+        assert_eq!(matches("so", 6).first().map(|m| m.emoji.as_str()), Some("😭"));
+    }
+
+    #[test]
+    fn query_tracks_the_cursor() {
+        assert_eq!(query_at("hey :sob", 8), Some((4, "sob".into())));
+        assert_eq!(query_at(":so", 3), Some((0, "so".into())));
+        assert_eq!(query_at("(:so", 4), Some((1, "so".into())));
+        assert_eq!(query_at("hey :sob there", 8), Some((4, "sob".into())));
+        assert_eq!(query_at("hey :sob there", 14), None);
+        assert_eq!(query_at("hey :s", 6), None);
+        assert_eq!(query_at("at 10:30", 8), None);
+        assert_eq!(query_at("see http://ex", 13), None);
+        assert_eq!(query_at("😭 :jo", "😭 :jo".len()), Some(("😭 ".len(), "jo".into())));
+        assert_eq!(query_at("hey :sob", 99), None);
+    }
+
+    #[test]
+    fn closed_tracks_the_cursor() {
+        let text = "a :fire: b";
+        assert_eq!(closed_at(text, 8), Some((2, "🔥".into())));
+        assert_eq!(closed_at(text, text.len()), None);
+        assert_eq!(closed_at(":sob:", 4), None);
+        assert_eq!(closed_at("x:sob:", 6), None);
+        assert_eq!(closed_at("hey: you said:", 14), None);
+        assert_eq!(closed_at("http://x:", 9), None);
+        assert_eq!(closed_at("😭 :joy:", "😭 :joy:".len()), Some(("😭 ".len(), "😂".into())));
     }
 
     #[test]
