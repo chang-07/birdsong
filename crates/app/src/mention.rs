@@ -28,7 +28,8 @@ pub struct Person {
     pub handle: String,
 }
 
-pub fn people<'a>(senders: impl DoubleEndedIterator<Item = (&'a str, &'a str, bool)>) -> Vec<Person> {
+/// The distinct people who wrote in a thread, most recent first, stopping at `limit`.
+pub fn people<'a>(senders: impl DoubleEndedIterator<Item = (&'a str, &'a str, bool)>, limit: usize) -> Vec<Person> {
     let mut out: Vec<Person> = Vec::new();
     let mut names: HashSet<String> = HashSet::new();
     let mut handles: HashSet<&str> = HashSet::new();
@@ -41,6 +42,9 @@ pub fn people<'a>(senders: impl DoubleEndedIterator<Item = (&'a str, &'a str, bo
             handles.insert(handle);
         }
         out.push(Person { name: name.to_string(), handle: handle.to_string() });
+        if out.len() >= limit {
+            break;
+        }
     }
     out
 }
@@ -97,7 +101,7 @@ mod tests {
     #[test]
     fn people_are_recent_senders_without_me() {
         let msgs = [("Sam Lee", "s", false), ("me", "me", true), ("Pat", "p", false), ("sam lee", "s", false), ("Pat P.", "p", false), ("Unknown", "u", false)];
-        let names: Vec<String> = people(msgs.into_iter()).into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = people(msgs.into_iter(), usize::MAX).into_iter().map(|p| p.name).collect();
         assert_eq!(names, vec!["Pat P.".to_string(), "sam lee".to_string()]);
     }
 
@@ -138,13 +142,13 @@ mod tests {
         let t = std::time::Instant::now();
         let mut found = 0;
         for _ in 0..n {
-            found += people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound))).len();
+            found += people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), usize::MAX).len();
         }
         let build = t.elapsed().as_secs_f64() * 1e3 / n as f64;
         let mut roster = Roster::default();
         let t = std::time::Instant::now();
         for _ in 0..n {
-            found += roster.get("c1", msgs.len(), || people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))).len();
+            found += roster.get("c1", msgs.len(), || people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), usize::MAX)).len();
         }
         let cached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
         eprintln!("mention people over 20k messages: build {build:.3} ms, per keystroke with roster {cached:.4} ms ({found})");

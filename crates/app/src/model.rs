@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use birdsong_core::{
     AccountKind, AccountStatus, Conversation, ConnectorState, Engine, EngineEvent, FeedFilter, FeedItem, FeedQuery,
-    Message, OutboxItem, OutboxStatus, SearchHit, Store, now_millis,
+    Message, OutboxItem, OutboxStatus, SearchHit, Store, ThreadPage, now_millis,
 };
 use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -48,6 +48,11 @@ pub struct PendingSend {
 const PENDING_ECHO_SLACK: i64 = 5_000;
 const PENDING_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Messages loaded when a conversation opens, and per step when the reader
+/// scrolls back past them. A long chat holds thousands; one screen shows a few
+/// dozen.
+pub const THREAD_PAGE: usize = 200;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swipe {
     pub id: String,
@@ -56,7 +61,7 @@ pub struct Swipe {
 }
 
 #[derive(Default)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     items: Vec<FeedItem>,
     companion: Option<(String, i64)>,
     badges: Vec<(String, usize)>,
@@ -74,7 +79,13 @@ pub struct Model {
     pub badges: Vec<(String, usize)>,
     pub unread_total: i64,
     pub selected: Option<String>,
+    /// The open conversation and the newest of its messages, oldest first. Older
+    /// ones load a page at a time as the reader scrolls up (`load_older`).
     pub thread: Option<(Conversation, Vec<Message>)>,
+    /// How many messages the open conversation holds, loaded or not.
+    pub thread_total: usize,
+    older_gen: u64,
+    older_loading: bool,
     pub search: String,
     pub hits: Vec<SearchHit>,
     pub statuses: Vec<AccountStatus>,
@@ -156,6 +167,9 @@ impl Model {
             unread_total: 0,
             selected: None,
             thread: None,
+            thread_total: 0,
+            older_gen: 0,
+            older_loading: false,
             search: String::new(),
             hits: vec![],
             outbox: vec![],
@@ -216,11 +230,18 @@ impl Model {
                 if m.reload_gen != generation {
                     return;
                 }
-                match snap {
+                let changed = match snap {
                     Ok(s) => m.apply(s, thread, cx),
-                    Err(e) => m.error = Some(e.to_string()),
+                    Err(e) => {
+                        m.error = Some(e.to_string());
+                        true
+                    }
+                };
+                // Most engine events touch nothing on screen; redraw only when
+                // the snapshot differs (thread loads notify for themselves).
+                if changed {
+                    cx.notify();
                 }
-                cx.notify();
                 if from_engine
                     && let EngineReload::Running { queued } = std::mem::replace(&mut m.engine_reload, EngineReload::Idle)
                     && let Some(thread) = queued
@@ -232,10 +253,17 @@ impl Model {
         .detach();
     }
 
-    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) {
+    /// Take a fresh feed snapshot; whether anything it shows changed.
+    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) -> bool {
         let first_load = !self.loaded;
         self.loaded = true;
-        if self.items != s.items {
+        let fresh_items = self.items != s.items;
+        let changed = first_load
+            || fresh_items
+            || self.badges != s.badges
+            || self.unread_total != s.unread_total
+            || self.companion != s.companion;
+        if fresh_items {
             self.items = s.items;
         }
         self.badges = s.badges;
@@ -249,6 +277,7 @@ impl Model {
                     self.selected = None;
                     self.thread = None;
                     cx.emit(ModelEvent::SelectionChanged { auto: true });
+                    return true;
                 }
             }
         } else if first_load && self.selected.is_none()
@@ -258,6 +287,7 @@ impl Model {
         } else if self.selected.is_some() && (thread || self.thread.is_none()) {
             self.load_selection(cx);
         }
+        changed
     }
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -275,27 +305,42 @@ impl Model {
         self.reply_to = None;
         self.attachments.clear();
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
+        self.forget_older();
         self.load_selection(cx);
         cx.emit(ModelEvent::SelectionChanged { auto });
         cx.notify();
     }
 
+    /// Drop any in-flight page of older messages, for when the thread it was
+    /// meant for is going away.
+    fn forget_older(&mut self) {
+        self.older_gen += 1;
+        self.older_loading = false;
+    }
+
+    /// (Re)load the open conversation: everything from the oldest message already
+    /// shown on, or its newest page when nothing is shown yet. Reloads for engine
+    /// events read a few hundred rows, however long the chat.
     fn load_selection(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             self.thread = None;
+            self.thread_total = 0;
             return;
         };
         self.selection_gen += 1;
         let generation = self.selection_gen;
         let store = self.store.clone();
-        let task = cx.background_executor().spawn(async move { store.conversation(&id) });
+        let from = self.thread.as_ref().filter(|(c, _)| c.id == id).and_then(|(_, msgs)| msgs.first()).map(|m| m.id.clone());
+        let task = cx.background_executor().spawn(async move { store.conversation_window(&id, from.as_deref(), THREAD_PAGE) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |m, cx| {
                 if m.selection_gen != generation {
                     return;
                 }
-                let next = result.ok().flatten();
+                let page = result.ok().flatten();
+                m.thread_total = page.as_ref().map_or(0, |p| p.total);
+                let next = page.map(|p| with_older(m.thread.as_ref(), p));
                 if m.thread != next {
                     m.thread = next;
                     cx.notify();
@@ -303,6 +348,53 @@ impl Model {
                 if m.reconcile_pending() {
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the open conversation has messages older than those loaded.
+    pub fn has_older(&self) -> bool {
+        self.thread.as_ref().is_some_and(|(_, msgs)| self.thread_total > msgs.len())
+    }
+
+    /// Load the page of messages just before the oldest one shown, and put it in
+    /// front of the thread. Does nothing while a page is already on its way.
+    pub fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.older_loading || !self.has_older() {
+            return;
+        }
+        let Some((conv, Some(first))) = self.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.first().map(|m| m.id.clone()))) else {
+            return;
+        };
+        self.older_gen += 1;
+        self.older_loading = true;
+        let generation = self.older_gen;
+        let store = self.store.clone();
+        let (id, before) = (conv.clone(), first.clone());
+        let task = cx.background_executor().spawn(async move { store.messages_before(&id, &before, THREAD_PAGE) });
+        cx.spawn(async move |this, cx| {
+            let older = task.await;
+            let _ = this.update(cx, |m, cx| {
+                if m.older_gen != generation {
+                    return;
+                }
+                m.older_loading = false;
+                let Some((c, msgs)) = m.thread.as_mut() else { return };
+                // A reload may have replaced the thread meanwhile; the page only
+                // fits in front of the message it was fetched against.
+                if c.id != conv || msgs.first().map(|x| &x.id) != Some(&first) {
+                    return;
+                }
+                match older {
+                    Ok(older) if !older.is_empty() => {
+                        msgs.splice(0..0, older);
+                    }
+                    // Nothing older after all (deleted meanwhile): stop asking.
+                    Ok(_) => m.thread_total = msgs.len(),
+                    Err(e) => m.error = Some(format!("Couldn't load older messages: {e}")),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -861,6 +953,23 @@ enum EngineReload {
     Running { queued: Option<bool> },
 }
 
+/// A freshly loaded window of a thread, keeping the older messages that were
+/// shown in front of it. A reload asked for everything from the oldest message
+/// shown at the time; a page of older messages that arrived since then would
+/// otherwise vanish again, and the reader's place with it.
+pub(crate) fn with_older(current: Option<&(Conversation, Vec<Message>)>, page: ThreadPage) -> (Conversation, Vec<Message>) {
+    let ThreadPage { conversation, mut messages, .. } = page;
+    if let Some((c, shown)) = current
+        && c.id == conversation.id
+        && let Some(first) = messages.first()
+        && let Some(k) = shown.iter().position(|m| m.id == first.id)
+        && let Some(older) = shown.get(..k)
+    {
+        messages.splice(0..0, older.iter().cloned());
+    }
+    (conversation, messages)
+}
+
 struct ChangedSet {
     ids: HashSet<String>,
     unscoped: bool,
@@ -903,7 +1012,11 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     }
 }
 
-fn compute(
+/// Conversations read for badges and the needs-you view, and the most a list shows.
+const FEED_SCAN: usize = 600;
+const FEED_SHOWN: usize = 400;
+
+pub(crate) fn compute(
     store: &Store,
     filter: FeedFilter,
     account: Option<String>,
@@ -916,37 +1029,31 @@ fn compute(
         (Some(_), _) | (None, Members::All) => None,
         (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
     };
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: 600 })?;
+    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?;
+    let badges = badges(spaces, &everything, now);
     let plain = filter == FeedFilter::All && account.is_none();
+    // Only the needs-you view filters after the query and so needs the longer
+    // scan; every other view shows the first FEED_SHOWN rows as they come.
+    let limit = if needs && plain { FEED_SCAN } else { FEED_SHOWN };
     let feed = if plain && scope.is_none() {
-        everything.clone()
+        everything
     } else {
-        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: 600 })?
+        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: limit as i64 })?
     };
-    let mut shown: Vec<FeedItem> = match (needs, plain) {
-        (true, true) => {
-            let mut v: Vec<FeedItem> = feed.iter().filter(|i| needs_you(i, now)).cloned().collect();
-            if let Some(sel) = &selected
-                && !v.iter().any(|i| &i.conversation.id == sel)
-                && let Some(kept) = feed.iter().find(|i| &i.conversation.id == sel)
-            {
-                v.push(kept.clone());
-                v.sort_by_key(|i| std::cmp::Reverse(i.conversation.last_activity));
-            }
-            v
-        }
-        _ => feed,
+    let mut shown: Vec<FeedItem> = if needs && plain {
+        // The selected conversation stays listed after it stops needing you, in
+        // its place by activity (the feed is already in that order).
+        feed.into_iter().filter(|i| needs_you(i, now) || selected.as_ref() == Some(&i.conversation.id)).collect()
+    } else {
+        feed
     };
-    shown.truncate(400);
+    shown.truncate(FEED_SHOWN);
+    // Filtering in place keeps the buffer the whole scan was read into.
+    shown.shrink_to_fit();
     let companion = store
         .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
         .map(|c| (c.id, c.unread_count));
-    Ok(Snapshot {
-        companion,
-        badges: badges(spaces, &everything, now),
-        unread_total: store.counts()?.unread,
-        items: shown,
-    })
+    Ok(Snapshot { companion, badges, unread_total: store.counts()?.unread, items: shown })
 }
 
 fn badges(spaces: &Spaces, items: &[FeedItem], now: i64) -> Vec<(String, usize)> {
@@ -1057,6 +1164,37 @@ mod tests {
         let ids: Vec<&str> = snap.badges.iter().map(|(i, _)| i.as_str()).collect();
         assert_eq!(ids, ["inbox", "chats", "mail", work.as_str()]);
         assert_eq!(snap.badges.iter().find(|(i, _)| i == "chats").map(|(_, n)| *n), Some(0));
+    }
+
+    fn conversation(id: &str) -> Conversation {
+        Conversation {
+            id: id.into(),
+            account_id: "a".into(),
+            kind: AccountKind::Matrix,
+            external_id: id.into(),
+            title: id.into(),
+            participants: vec![],
+            last_activity: 0,
+            unread_count: 0,
+            archived: false,
+            muted: false,
+        }
+    }
+
+    fn ids(t: &(Conversation, Vec<Message>)) -> Vec<&str> {
+        t.1.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_reload_keeps_older_pages_loaded_while_it_ran() {
+        let shown = (conversation("c"), vec![message("m1", 1, false), message("m2", 2, false), message("m3", 3, false)]);
+        // Asked for everything from m2 on, before m1 was paged in; m4 arrived.
+        let page = |c: &str| ThreadPage { conversation: conversation(c), messages: vec![message("m2", 2, false), message("m3", 3, true), message("m4", 4, false)], total: 4 };
+        let next = with_older(Some(&shown), page("c"));
+        assert_eq!(ids(&next), ["m1", "m2", "m3", "m4"]);
+        assert!(next.1.get(2).is_some_and(|m| m.outbound), "the reloaded copy wins");
+        assert_eq!(ids(&with_older(None, page("c"))), ["m2", "m3", "m4"]);
+        assert_eq!(ids(&with_older(Some(&shown), page("other"))), ["m2", "m3", "m4"]);
     }
 
     #[test]

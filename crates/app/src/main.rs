@@ -13,6 +13,8 @@ mod embeds;
 #[cfg(feature = "snapshot")]
 mod fixtures;
 mod format;
+#[cfg(test)]
+mod footprint;
 mod image_lru;
 mod keymap;
 mod keys;

@@ -82,7 +82,7 @@ pub struct Workspace {
     content_gen: std::cell::Cell<(u64, u64, u64, bool)>,
     mention_roster: RefCell<crate::mention::Roster>,
     thread_list: ListState,
-    thread_key: Option<(String, usize, usize)>,
+    thread_key: Option<ThreadKey>,
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     list_focus: FocusHandle,
@@ -101,6 +101,13 @@ pub struct Workspace {
 
 const ROW_HEIGHT: f32 = 58.0;
 const EMOJI_SHOWN: usize = 6;
+/// Scrolling to within this many messages of the oldest one loaded fetches the
+/// page before it.
+const OLDER_MARGIN: usize = 30;
+
+/// What the thread list was last laid out for: conversation, its first loaded
+/// message, how many messages, and how many pending sends below them.
+type ThreadKey = (String, Option<String>, usize, usize);
 
 impl Workspace {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -191,6 +198,13 @@ impl Workspace {
         }));
         let list_focus = cx.focus_handle();
         window.focus(&list_focus, cx);
+        let thread_list = ListState::new(0, ListAlignment::Bottom, px(800.));
+        let weak = model.downgrade();
+        thread_list.set_scroll_handler(move |ev, _, cx| {
+            if ev.visible_range.start < OLDER_MARGIN {
+                let _ = weak.update(cx, |m, cx| m.load_older(cx));
+            }
+        });
         let auto_select = {
             let m = model.read(cx);
             !m.is_loaded() && m.selected.is_none()
@@ -213,7 +227,7 @@ impl Workspace {
             thread_cache: Rc::default(),
             content_gen: std::cell::Cell::new((0, 0, 0, false)),
             mention_roster: RefCell::default(),
-            thread_list: ListState::new(0, ListAlignment::Bottom, px(800.)),
+            thread_list,
             thread_key: None,
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -261,7 +275,7 @@ impl Workspace {
             return Rc::default();
         }
         self.mention_roster.borrow_mut().get(&conv.id, msgs.len(), || {
-            crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+            crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), usize::MAX)
         })
     }
 
@@ -485,16 +499,36 @@ impl Workspace {
 
     fn sync_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let m = self.model.read(cx);
-        let key = m.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.len(), m.pending_for(&c.id).count()));
+        let key = m.thread.as_ref().map(|(c, msgs)| {
+            (c.id.clone(), msgs.first().map(|x| x.id.clone()), msgs.len(), m.pending_for(&c.id).count())
+        });
         if key == self.thread_key {
             return;
         }
         let same_conv = matches!((&key, &self.thread_key), (Some(a), Some(b)) if a.0 == b.0);
-        let count = key.as_ref().map_or(0, |k| k.1 + k.2);
-        if same_conv && let (Some((_, sent, _)), Some((_, old_sent, old_pending))) = (&key, &self.thread_key) {
+        let count = key.as_ref().map_or(0, |k| k.2 + k.3);
+        // How many older messages now sit in front of the ones laid out before:
+        // zero when the first message is unchanged, None when the old first
+        // message is gone and nothing lines up any more.
+        let prepended = match (&key, &self.thread_key, m.thread.as_ref()) {
+            (Some(new), Some(old), _) if same_conv && new.1 == old.1 => Some(0),
+            (Some(_), Some((_, Some(first), ..)), Some((_, msgs))) if same_conv => msgs.iter().position(|x| &x.id == first),
+            _ => None,
+        };
+        if let (Some(added), Some((_, _, sent, _)), Some((_, _, old_sent, old_pending))) = (prepended, &key, &self.thread_key) {
+            if added > 0 {
+                // Splicing in front shifts the list's scroll anchor along with
+                // the items, so the reader stays on the message they were on.
+                // The old first message gains a neighbour above, which can drop
+                // its day header or tighten its spacing: measure it again.
+                self.thread_list.splice(0..0, added);
+                self.thread_list.remeasure_items(added..added + 1);
+                self.thread_cache.borrow_mut().shift(added);
+            }
             // Everything after the messages both states share is re-laid out: a
             // pending bubble turning into the real message changes the tail.
-            let keep = (*sent).min(*old_sent);
+            let old_sent = old_sent + added;
+            let keep = (*sent).min(old_sent);
             let old = old_sent + old_pending;
             if count >= keep {
                 self.thread_list.splice(keep..old, count - keep);
@@ -1107,9 +1141,8 @@ impl Workspace {
                 (info.title.clone(), sub)
             };
             let faces: Vec<(String, String)> = match m.thread.as_ref().filter(|(t, _)| t.id == c.id) {
-                Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+                Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), 3)
                     .into_iter()
-                    .take(3)
                     .map(|p| (p.handle, p.name))
                     .collect(),
                 None => m.items.iter().find(|i| i.conversation.id == c.id).map(|i| i.faces.clone()).unwrap_or_default(),

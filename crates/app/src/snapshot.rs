@@ -556,7 +556,7 @@ async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
     wait(600).await;
     let target = model.read_with(cx, |m, _| {
         m.items.iter().find(|i| {
-            m.store.conversation(&i.conversation.id).ok().flatten().and_then(|(_, msgs)| msgs.last().map(|l| !l.outbound && !l.read)).unwrap_or(false)
+            m.store.conversation_tail(&i.conversation.id, 1).ok().flatten().and_then(|(_, msgs)| msgs.last().map(|l| !l.outbound && !l.read)).unwrap_or(false)
         })
         .map(|i| i.conversation.id.clone())
     });

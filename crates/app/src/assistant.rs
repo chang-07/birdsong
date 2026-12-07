@@ -1030,7 +1030,7 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let Some((conv, msgs)) = m.thread.as_ref() else { return div().into_any_element() };
     let Some(state) = m.assistant.read(cx).summaries.get(&conv.id).cloned() else { return div().into_any_element() };
-    let count = msgs.len();
+    let count = m.thread_total.max(msgs.len());
     let (close_m, retry_m) = (model.clone(), model.clone());
     let done = match &state {
         InlineSummary::Done(text) => Some(text.clone()),

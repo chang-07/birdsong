@@ -467,6 +467,61 @@ impl Store {
         })
     }
 
+    /// The newest messages of a conversation, oldest first: every message from
+    /// `from` (a message id) on, and never fewer than the newest `min`. Keeping
+    /// `from` fixed lets a reload pick up new messages without the start of the
+    /// window sliding forward under the reader. A `from` that is gone counts for
+    /// nothing.
+    pub fn conversation_window(&self, id: &str, from: Option<&str>, min: usize) -> Result<Option<ThreadPage>> {
+        self.read(|c| {
+            let conv = c
+                .prepare_cached(
+                    "SELECT c.*, (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0)
+                       AS unread_count FROM conversations c WHERE c.id = ?1",
+                )?
+                .query_row([id], conversation_row)
+                .optional()?;
+            let Some(conv) = conv else { return Ok(None) };
+            let total: i64 =
+                c.prepare_cached("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1")?.query_row([id], |r| r.get(0))?;
+            let since: i64 = match from {
+                Some(from) => c
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM messages m,
+                           (SELECT sent_at AS a, rowid AS r FROM messages WHERE id = ?2 AND conversation_id = ?1) k
+                         WHERE m.conversation_id = ?1 AND m.sent_at >= k.a AND NOT (m.sent_at = k.a AND m.rowid < k.r)",
+                    )?
+                    .query_row([id, from], |r| r.get(0))?,
+                None => 0,
+            };
+            let limit = since.max(i64::try_from(min).unwrap_or(i64::MAX)).max(1);
+            let mut s = c.prepare_cached(
+                "SELECT * FROM (SELECT rowid AS rid, * FROM messages WHERE conversation_id = ?1
+                                ORDER BY sent_at DESC, rowid DESC LIMIT ?2)
+                 ORDER BY sent_at ASC, rid ASC",
+            )?;
+            let messages = s.query_map(params![id, limit], message_row)?.collect::<rusqlite::Result<_>>()?;
+            Ok(Some(ThreadPage { conversation: conv, messages, total: usize::try_from(total).unwrap_or(0) }))
+        })
+    }
+
+    /// Up to `limit` messages of a conversation sent just before message
+    /// `before`, oldest first. Empty when `before` is not in that conversation.
+    pub fn messages_before(&self, id: &str, before: &str, limit: usize) -> Result<Vec<Message>> {
+        self.read(|c| {
+            let mut s = c.prepare_cached(
+                "SELECT * FROM (SELECT m.rowid AS rid, m.* FROM messages m,
+                                  (SELECT sent_at AS a, rowid AS r FROM messages WHERE id = ?2 AND conversation_id = ?1) k
+                                WHERE m.conversation_id = ?1 AND m.sent_at <= k.a AND NOT (m.sent_at = k.a AND m.rowid >= k.r)
+                                ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?3)
+                 ORDER BY sent_at ASC, rid ASC",
+            )?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = s.query_map(params![id, before, limit], message_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn conversation_by_external(&self, account_id: &str, external_id: &str) -> Result<Option<Conversation>> {
         self.read(|c| {
             Ok(c.prepare_cached(
