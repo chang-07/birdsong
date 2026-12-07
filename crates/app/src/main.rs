@@ -101,7 +101,7 @@ fn boot() -> anyhow::Result<Booted> {
     {
         tracing::warn!("{n} sends were interrupted by the last quit and marked failed");
     }
-    let (engine, events) = Engine::new(store, rt.handle().clone(), Box::new(factory));
+    let (engine, events) = Engine::new(store.clone(), rt.handle().clone(), Box::new(factory));
     for account in &config.accounts {
         if let Err(e) = engine.register(account) {
             tracing::warn!("skipping {}: {e:#}", account.label);
@@ -111,10 +111,18 @@ fn boot() -> anyhow::Result<Booted> {
         tracing::warn!("Birdsong agent chat unavailable: {e:#}");
     }
     engine.start_all();
+    let upkeep = store.clone();
     rt.spawn(async move {
         loop {
             let dir = paths::support_dir();
-            if let Err(e) = tokio::task::spawn_blocking(move || storage::maintain(&dir)).await {
+            let store = upkeep.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                storage::maintain(&dir);
+                if let Err(e) = store.maintain() {
+                    tracing::warn!("database upkeep failed: {e}");
+                }
+            });
+            if let Err(e) = done.await {
                 tracing::warn!("cache cleanup failed: {e}");
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;

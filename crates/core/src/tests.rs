@@ -410,3 +410,53 @@ fn concurrent_reads_on_a_file_store() {
     }
     assert_eq!(s.conversation(&Store::identifier(&["a", "t0"])).unwrap().unwrap().1.len(), 210);
 }
+
+fn acct() -> Account {
+    Account { id: "a".into(), kind: AccountKind::Email, label: "A".into(), self_handle: "me@x.test".into(), color_hex: "#000000".into() }
+}
+
+fn data_version(c: &rusqlite::Connection) -> i64 {
+    c.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn rewriting_a_cursor_with_its_value_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sqlite");
+    let s = Store::open(&path).unwrap();
+    s.upsert_account(&acct()).unwrap();
+    let watcher = rusqlite::Connection::open(&path).unwrap();
+    s.set_sync_state("a", "since", "s1").unwrap();
+    let before = data_version(&watcher);
+    s.set_sync_state("a", "since", "s1").unwrap();
+    assert_eq!(data_version(&watcher), before, "an unchanged cursor must not commit a write");
+    s.set_sync_state("a", "since", "s2").unwrap();
+    assert_ne!(data_version(&watcher), before);
+    assert_eq!(s.sync_state("a", "since").unwrap().as_deref(), Some("s2"));
+}
+
+#[test]
+fn single_connection_store_reads_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open_single(dir.path().join("s.sqlite")).unwrap();
+    s.upsert_account(&acct()).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "hello")).unwrap();
+    assert_eq!(s.feed(&FeedQuery { limit: 10, ..Default::default() }).unwrap().len(), 1);
+    assert_eq!(s.search("hello", 10).unwrap().len(), 1);
+    assert_eq!(s.accounts().unwrap().len(), 1);
+}
+
+#[test]
+fn maintenance_truncates_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sqlite");
+    let s = Store::open(&path).unwrap();
+    s.upsert_account(&acct()).unwrap();
+    let batch: Vec<IncomingMessage> = (0..300).map(|i| msg(&format!("m{i}"), "t", i, &"word ".repeat(200))).collect();
+    s.ingest_batch("a", AccountKind::Email, &batch).unwrap();
+    let wal = path.with_extension("sqlite-wal");
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+    assert!(s.maintain().unwrap());
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    assert_eq!(s.feed(&FeedQuery { limit: 10, ..Default::default() }).unwrap().len(), 1);
+}

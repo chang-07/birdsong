@@ -68,7 +68,7 @@ impl Commands {
             return Ok(s);
         }
         std::fs::create_dir_all(paths::support_dir())?;
-        let s = Store::open(paths::database())?;
+        let s = Store::open_single(paths::database())?;
         let _ = self.store.set(s);
         self.store.get().ok_or_else(|| CliError::new("store unavailable"))
     }
