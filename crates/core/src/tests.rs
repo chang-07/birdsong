@@ -362,6 +362,47 @@ fn outbox_reads_do_not_need_the_writer_lock() {
 }
 
 #[test]
+fn conversation_window_keeps_its_start_and_pages_back() {
+    let s = store();
+    // Two messages share a timestamp, so order falls back to arrival.
+    for (i, at) in [(1, 10), (2, 30), (3, 20), (4, 30), (5, 40), (6, 50), (7, 60)] {
+        s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), "t1", at, &format!("b{i}"))).unwrap();
+    }
+    let id = Store::identifier(&["a", "t1"]);
+    let (_, full) = s.conversation(&id).unwrap().unwrap();
+    let page = s.conversation_window(&id, None, 3).unwrap().unwrap();
+    assert_eq!(page.messages, full[4..].to_vec());
+    assert_eq!(page.total, 7);
+    assert!(page.has_older());
+
+    // New arrivals extend the window instead of sliding its start forward.
+    s.ingest("a", AccountKind::Email, &msg("m8", "t1", 70, "b8")).unwrap();
+    let from = page.messages[0].id.clone();
+    let grown = s.conversation_window(&id, Some(&from), 3).unwrap().unwrap();
+    assert_eq!(grown.messages.first().map(|m| m.id.as_str()), Some(from.as_str()));
+    assert_eq!(grown.messages.len(), 4);
+    assert_eq!(grown.total, 8);
+
+    // Paging back walks the rest of the conversation without gaps or repeats,
+    // including across the tie at 30.
+    let mut loaded = grown.messages.clone();
+    while let Some(first) = loaded.first().map(|m| m.id.clone()) {
+        let older = s.messages_before(&id, &first, 2).unwrap();
+        if older.is_empty() {
+            break;
+        }
+        loaded.splice(0..0, older);
+    }
+    let (_, everything) = s.conversation(&id).unwrap().unwrap();
+    assert_eq!(loaded, everything);
+
+    // A window start that no longer exists falls back to the newest page.
+    assert_eq!(s.conversation_window(&id, Some("gone"), 2).unwrap().unwrap().messages.len(), 2);
+    assert!(s.messages_before(&id, "gone", 5).unwrap().is_empty());
+    assert!(s.conversation_window("missing", None, 1).unwrap().is_none());
+}
+
+#[test]
 fn conversation_tail_returns_newest_in_order() {
     let s = store();
     for (i, at) in [(1, 10), (2, 30), (3, 20), (4, 30), (5, 40)] {

@@ -93,6 +93,22 @@ pub struct Message {
     pub receipt: Receipt,
 }
 
+/// Part of a conversation: a run of its newest messages, oldest first, and how
+/// many messages the conversation holds in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadPage {
+    pub conversation: Conversation,
+    pub messages: Vec<Message>,
+    pub total: usize,
+}
+
+impl ThreadPage {
+    /// Whether the conversation has messages older than the ones loaded.
+    pub fn has_older(&self) -> bool {
+        self.total > self.messages.len()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 #[serde(rename_all = "lowercase", tag = "state", content = "at")]
 pub enum Receipt {
