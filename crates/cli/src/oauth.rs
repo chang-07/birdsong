@@ -2,7 +2,8 @@
 //! rotated-token handling are the mail crate's `CredentialResolver` and
 //! `OAuthClient`; this adds the CLI's keychain fallback and the calendar scopes.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use birdsong_core::AccountConfig;
 use birdsong_core::secrets;
@@ -62,9 +63,60 @@ impl SecretStore for CliSecrets {
     }
 }
 
-pub fn imap_auth(cfg: &AccountConfig) -> Res<ResolvedAuth> {
-    let resolver = CredentialResolver::new(cfg.clone(), Arc::new(CliSecrets));
+pub fn imap_auth(resolver: &CredentialResolver) -> Res<ResolvedAuth> {
     Ok(block_on(resolver.imap_auth())??)
+}
+
+pub struct Resolvers {
+    secrets: Arc<dyn SecretStore>,
+    provider: Option<OAuthProvider>,
+    lock_dir: Option<std::path::PathBuf>,
+    by_account: Mutex<HashMap<String, Arc<CredentialResolver>>>,
+}
+
+impl Default for Resolvers {
+    fn default() -> Self {
+        Self { secrets: Arc::new(CliSecrets), provider: None, lock_dir: None, by_account: Mutex::default() }
+    }
+}
+
+impl Resolvers {
+    #[cfg(test)]
+    fn for_tests(secrets: Arc<dyn SecretStore>, provider: OAuthProvider, lock_dir: std::path::PathBuf) -> Self {
+        Self { secrets, provider: Some(provider), lock_dir: Some(lock_dir), by_account: Mutex::default() }
+    }
+
+    pub fn resolver(&self, cfg: &AccountConfig) -> Arc<CredentialResolver> {
+        let key = serde_json::to_string(cfg).unwrap_or_else(|_| cfg.id.clone());
+        let mut map = self.by_account.lock().unwrap_or_else(PoisonError::into_inner);
+        map.entry(key)
+            .or_insert_with(|| {
+                let mut r = CredentialResolver::new(cfg.clone(), self.secrets.clone());
+                if let Some(p) = &self.provider {
+                    r = r.with_provider(p.clone());
+                }
+                if let Some(d) = &self.lock_dir {
+                    r = r.with_lock_dir(d.clone());
+                }
+                Arc::new(r)
+            })
+            .clone()
+    }
+}
+
+#[derive(Default)]
+pub struct TokenCache(Mutex<HashMap<String, OAuthTokens>>);
+
+impl TokenCache {
+    pub fn access_token(&self, key: &str, fetch: impl FnOnce() -> Res<OAuthTokens>) -> Res<String> {
+        if let Some(t) = self.0.lock().unwrap_or_else(PoisonError::into_inner).get(key).filter(|t| !t.is_expired()) {
+            return Ok(t.access_token.clone());
+        }
+        let fresh = fetch()?;
+        let access = fresh.access_token.clone();
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(key.to_string(), fresh);
+        Ok(access)
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +170,54 @@ mod tests {
         let (provider, _) = token_endpoint("400 Bad Request", r#"{"error":"invalid_grant","error_description":"Token has been revoked."}"#);
         let err = refresh(provider, "cid", None, "r").unwrap_err();
         assert_eq!(err.0, "Token has been revoked.");
+    }
+
+    struct Memory(Mutex<HashMap<String, String>>);
+
+    impl SecretStore for Memory {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+        fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().insert(key.into(), value.into());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mail_access_tokens_are_reused_across_calls() {
+        let (provider, request) = token_endpoint("200 OK", r#"{"access_token":"tok","expires_in":3600}"#);
+        let secrets = Arc::new(Memory(Mutex::new(HashMap::from([("acct-1.oauth-refresh".to_string(), "r1".to_string())]))));
+        let dir = tempfile::tempdir().unwrap();
+        let resolvers = Resolvers::for_tests(secrets, provider, dir.path().to_path_buf());
+        let cfg: AccountConfig = serde_json::from_value(serde_json::json!({
+            "id": "acct-1", "kind": "imap", "label": "Test", "address": "me@example.test", "auth": "oauth",
+            "imap": {"host": "imap.example.test", "user": "me@example.test"}, "oauthClientID": "cid"
+        }))
+        .unwrap();
+        for _ in 0..3 {
+            let auth = imap_auth(&resolvers.resolver(&cfg)).unwrap();
+            assert_eq!(auth.secret, Secret::AccessToken("tok".into()));
+        }
+        assert!(request.join().unwrap().contains("refresh_token=r1"));
+        assert!(Arc::ptr_eq(&resolvers.resolver(&cfg), &resolvers.resolver(&cfg)));
+    }
+
+    #[test]
+    fn calendar_tokens_are_cached_until_they_expire() {
+        let cache = TokenCache::default();
+        let calls = std::cell::Cell::new(0);
+        let token = |secs: i64| {
+            calls.set(calls.get() + 1);
+            Ok(OAuthTokens { access_token: format!("t{}", calls.get()), refresh_token: None, expires_at: chrono::Utc::now() + chrono::Duration::seconds(secs), email: None })
+        };
+        assert_eq!(cache.access_token("a", || token(3600)).unwrap(), "t1");
+        assert_eq!(cache.access_token("a", || token(3600)).unwrap(), "t1");
+        assert_eq!(cache.access_token("b", || token(30)).unwrap(), "t2");
+        assert_eq!(cache.access_token("b", || token(3600)).unwrap(), "t3");
+        assert_eq!(calls.get(), 3);
+        assert!(cache.access_token("c", || Err(crate::error::CliError::new("nope"))).is_err());
+        assert_eq!(cache.access_token("c", || token(3600)).unwrap(), "t4");
     }
 
     #[test]

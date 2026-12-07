@@ -123,41 +123,112 @@ impl IMessageReader {
     pub fn chats(&self, limit: i64) -> Res<Vec<IMessageChat>> {
         let names = self.contact_names();
         let db = self.open()?;
-        let sql = "SELECT c.ROWID, c.guid, c.chat_identifier, IFNULL(c.display_name,''), IFNULL(c.service_name,''),
+        Self::chats_where(&db, names, "1", &[], limit)
+    }
+
+    fn chats_where(db: &Connection, names: &HashMap<String, String>, filter: &str, bind: &[&dyn ToSql], limit: i64) -> Res<Vec<IMessageChat>> {
+        let sql = format!(
+            "SELECT c.ROWID, c.guid, c.chat_identifier, IFNULL(c.display_name,''), IFNULL(c.service_name,''),
                    MAX(m.date), SUM(CASE WHEN m.is_read = 0 AND m.is_from_me = 0 THEN 1 ELSE 0 END)
             FROM chat c
             JOIN chat_message_join cmj ON cmj.chat_id = c.ROWID
             JOIN message m ON m.ROWID = cmj.message_id
-            GROUP BY c.ROWID ORDER BY MAX(m.date) DESC LIMIT ?";
-        let raw = rows(&db, sql, &[&limit], |r| {
+            WHERE {filter}
+            GROUP BY c.ROWID ORDER BY MAX(m.date) DESC LIMIT ?"
+        );
+        let mut params: Vec<&dyn ToSql> = bind.to_vec();
+        params.push(&limit);
+        let raw = rows(db, &sql, &params, |r| {
             Some((col_i64(r, 0), col_text(r, 1), col_text(r, 2), col_text(r, 3), col_text(r, 4), col_i64(r, 5), col_i64(r, 6)))
         })?;
-        let mut out = vec![];
-        for (rowid, guid, ident, display, service, date, unread) in raw {
-            let handles = rows(
-                &db,
-                "SELECT h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id WHERE chj.chat_id = ?",
-                &[&rowid],
-                |r| Some(col_text(r, 0)),
-            )?;
-            let title = if !display.is_empty() {
-                display
-            } else if handles.is_empty() {
-                name_for(&ident, names)
-            } else {
-                handles.iter().map(|h| name_for(h, names)).collect::<Vec<_>>().join(", ")
-            };
-            out.push(IMessageChat {
-                guid,
-                identifier: ident,
-                title,
-                service,
-                participants: handles,
-                last_activity: apple_date(date),
-                unread,
-            });
+        let mut handles = Self::handles_for(db, raw.iter().map(|r| r.0))?;
+        Ok(raw
+            .into_iter()
+            .map(|(rowid, guid, ident, display, service, date, unread)| {
+                let handles = handles.remove(&rowid).unwrap_or_default();
+                IMessageChat {
+                    title: chat_title(display, &ident, &handles, names),
+                    guid,
+                    identifier: ident,
+                    service,
+                    participants: handles,
+                    last_activity: apple_date(date),
+                    unread,
+                }
+            })
+            .collect())
+    }
+
+    fn handles_for(db: &Connection, chats: impl Iterator<Item = i64>) -> Res<HashMap<i64, Vec<String>>> {
+        let ids: Vec<String> = chats.map(|c| c.to_string()).collect();
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let sql = format!(
+            "SELECT chj.chat_id, h.id FROM chat_handle_join chj JOIN handle h ON h.ROWID = chj.handle_id WHERE chj.chat_id IN ({})",
+            ids.join(",")
+        );
+        for (chat, handle) in rows(db, &sql, &[], |r| Some((col_i64(r, 0), col_text(r, 1))))? {
+            out.entry(chat).or_default().push(handle);
         }
         Ok(out)
+    }
+
+    pub fn titles(&self, guids: &[String]) -> Res<HashMap<String, String>> {
+        if guids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let names = self.contact_names();
+        let db = self.open()?;
+        let sql = format!(
+            "SELECT ROWID, guid, chat_identifier, IFNULL(display_name,'') FROM chat WHERE guid IN ({})",
+            vec!["?"; guids.len()].join(",")
+        );
+        let bind: Vec<&dyn ToSql> = guids.iter().map(|g| g as &dyn ToSql).collect();
+        let raw = rows(&db, &sql, &bind, |r| Some((col_i64(r, 0), col_text(r, 1), col_text(r, 2), col_text(r, 3))))?;
+        let mut handles = Self::handles_for(&db, raw.iter().map(|r| r.0))?;
+        Ok(raw
+            .into_iter()
+            .map(|(rowid, guid, ident, display)| {
+                let hs = handles.remove(&rowid).unwrap_or_default();
+                (guid, chat_title(display, &ident, &hs, names))
+            })
+            .collect())
+    }
+
+    pub fn latest_snippets(&self, guids: &[String]) -> Res<HashMap<String, String>> {
+        if guids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let names = self.contact_names();
+        let db = self.open()?;
+        let newest = if has_column(&db, "chat_message_join", "message_date") { "cmj.message_date DESC" } else { "m.date DESC" };
+        let sql = format!(
+            "SELECT latest.guid, m.ROWID, IFNULL(m.text,''), m.attributedBody, m.is_from_me, IFNULL(h.id,''),
+                    m.cache_has_attachments AND EXISTS(SELECT 1 FROM message_attachment_join maj JOIN attachment a ON a.ROWID = maj.attachment_id
+                                                       WHERE maj.message_id = m.ROWID)
+             FROM (SELECT c.guid AS guid,
+                          (SELECT cmj.message_id FROM chat_message_join cmj JOIN message m ON m.ROWID = cmj.message_id
+                           WHERE cmj.chat_id = c.ROWID AND m.associated_message_type = 0 ORDER BY {newest} LIMIT 1) AS mid
+                   FROM chat c WHERE c.guid IN ({})) AS latest
+             JOIN message m ON m.ROWID = latest.mid
+             LEFT JOIN handle h ON h.ROWID = m.handle_id",
+            vec!["?"; guids.len()].join(",")
+        );
+        let bind: Vec<&dyn ToSql> = guids.iter().map(|g| g as &dyn ToSql).collect();
+        let found = rows(&db, &sql, &bind, |r| {
+            let text = col_text(r, 2);
+            let body = if text.is_empty() { col_blob(r, 3).as_deref().and_then(decode_attributed_body).unwrap_or_default() } else { text };
+            let body = clean_body(&body);
+            let has_files = col_i64(r, 6) != 0;
+            if body.is_empty() && !has_files {
+                return None;
+            }
+            let who = if col_i64(r, 4) != 0 { "me".to_string() } else { name_for(&col_text(r, 5), names) };
+            Some((col_text(r, 0), format!("{who}: {}", if body.is_empty() { "[attachment]" } else { &body })))
+        })?;
+        Ok(found.into_iter().collect())
     }
 
     pub fn messages(&self, chat_guid: &str, limit: i64, after_row_id: i64) -> Res<Vec<IMessageItem>> {
@@ -305,11 +376,27 @@ impl IMessageReader {
     }
 
     pub fn chat(&self, guid: &str) -> Res<Option<IMessageChat>> {
-        Ok(self.chats(2000)?.into_iter().find(|c| c.guid == guid))
+        let names = self.contact_names();
+        let db = self.open()?;
+        Ok(Self::chats_where(&db, names, "c.guid = ?", &[&guid], 1)?.into_iter().next())
     }
 
     fn contact_names(&self) -> &HashMap<String, String> {
         self.contacts.get_or_init(load_contacts)
+    }
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> bool {
+    rows(db, &format!("PRAGMA table_info({table})"), &[], |r| Some(col_text(r, 1))).is_ok_and(|cols| cols.iter().any(|c| c == column))
+}
+
+fn chat_title(display: String, identifier: &str, handles: &[String], names: &HashMap<String, String>) -> String {
+    if !display.is_empty() {
+        display
+    } else if handles.is_empty() {
+        name_for(identifier, names)
+    } else {
+        handles.iter().map(|h| name_for(h, names)).collect::<Vec<_>>().join(", ")
     }
 }
 

@@ -5,7 +5,12 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+mod imap_server;
+pub use imap_server::*;
 
 use birdsong_core::{Account, AccountKind, IncomingMessage, Store};
 use rusqlite::{Connection, params};
@@ -148,6 +153,83 @@ pub fn build_imessage(home: &Path, now: i64) {
     .unwrap();
 }
 
+pub fn build_big_imessage(home: &Path, now: i64, chats: i64, messages: i64) {
+    let dir = home.join("Library/Messages");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("chat.db");
+    let _ = std::fs::remove_file(&path);
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE handle (ROWID INTEGER PRIMARY KEY, id TEXT);
+        CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT UNIQUE, chat_identifier TEXT, display_name TEXT, service_name TEXT);
+        CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER, UNIQUE(chat_id, handle_id));
+        CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER, message_date INTEGER DEFAULT 0, PRIMARY KEY (chat_id, message_id));
+        CREATE TABLE message (ROWID INTEGER PRIMARY KEY, guid TEXT UNIQUE, text TEXT, attributedBody BLOB, date INTEGER,
+          is_from_me INTEGER, is_read INTEGER, handle_id INTEGER, cache_has_attachments INTEGER, associated_message_type INTEGER,
+          associated_message_guid TEXT, associated_message_emoji TEXT);
+        CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, transfer_name TEXT, mime_type TEXT, total_bytes INTEGER);
+        CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER, UNIQUE(message_id, attachment_id));
+        CREATE INDEX chat_message_join_idx_message_date_id_chat_id ON chat_message_join(chat_id, message_date, message_id);
+        CREATE INDEX chat_message_join_idx_message_date_and_id ON chat_message_join(message_date, message_id);
+        CREATE INDEX chat_message_join_idx_message_id_only ON chat_message_join(message_id);
+        CREATE INDEX chat_message_join_idx_chat_id ON chat_message_join(chat_id);
+        CREATE INDEX chat_handle_join_idx_handle_id ON chat_handle_join(handle_id);
+        CREATE INDEX message_attachment_join_idx_message_id ON message_attachment_join(message_id);
+        CREATE INDEX message_idx_date ON message(date);
+        CREATE INDEX message_idx_handle ON message(handle_id, date);
+        CREATE INDEX message_idx_is_read ON message(is_read, is_from_me);
+        CREATE INDEX handle_idx_id ON handle(id, rowid);",
+    )
+    .unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    let handles = chats.max(1);
+    for h in 1..=handles {
+        tx.execute("INSERT INTO handle VALUES (?1, ?2)", params![h, format!("+1555{h:07}")]).unwrap();
+    }
+    for c in 1..=chats {
+        let group = c % 10 == 0;
+        let guid = if group { format!("iMessage;+;chat{c}") } else { format!("iMessage;-;+1555{:07}", (c - 1) % handles + 1) };
+        let display = if group { format!("Group {c}") } else { String::new() };
+        tx.execute("INSERT INTO chat VALUES (?1, ?2, ?3, ?4, 'iMessage')", params![c, guid, guid, display]).unwrap();
+        let members = if group { 3 } else { 1 };
+        for k in 0..members {
+            tx.execute("INSERT OR IGNORE INTO chat_handle_join VALUES (?1, ?2)", params![c, (c - 1 + k * 7) % handles + 1]).unwrap();
+        }
+    }
+    let span = 365 * DAY;
+    for j in 1..=messages {
+        let chat = if j % 2 == 0 { 1 + (j * 7919) % chats } else { 1 + j % 20.min(chats) };
+        let date = now - span + span * j / messages;
+        let tapback = j % 20 == 0;
+        let from_me = j % 3 == 0;
+        let read = from_me || j % 10 != 0;
+        let has_file = j % 50 == 0;
+        tx.execute(
+            "INSERT INTO message (ROWID, guid, text, attributedBody, date, is_from_me, is_read, handle_id, cache_has_attachments, associated_message_type)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                j,
+                format!("msg-{j}"),
+                if has_file { None } else { Some(format!("message {j} about lunch plans and the weekly invoice")) },
+                apple(date),
+                from_me,
+                read,
+                (chat - 1) % handles + 1,
+                has_file,
+                if tapback { 2000 } else { 0 }
+            ],
+        )
+        .unwrap();
+        tx.execute("INSERT INTO chat_message_join VALUES (?1, ?2, ?3)", params![chat, j, apple(date)]).unwrap();
+        if has_file {
+            tx.execute("INSERT INTO attachment VALUES (?1, ?2, ?3, 'image/jpeg', 1000)", params![j, format!("~/a/{j}.jpg"), format!("{j}.jpg")]).unwrap();
+            tx.execute("INSERT INTO message_attachment_join VALUES (?1, ?1)", params![j]).unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    db.execute_batch("ANALYZE;").unwrap();
+}
+
 pub fn write_config(home: &Path, imap_port: u16) {
     let cfg = json!({"accounts": [
         {"id": "work", "kind": "imap", "label": "Work", "address": "me@work.example",
@@ -240,76 +322,6 @@ pub fn mail_source(uid: i64) -> Vec<u8> {
         11 => b"From: Bob Stone <bob@vendor.example>\r\nReply-To: billing@vendor.example\r\nTo: me@work.example, ann@client.example\r\nCc: carol@vendor.example\r\nSubject: =?utf-8?Q?Caf=C3=A9_order?=\r\nDate: Mon, 9 Nov 2026 09:30:00 -0500\r\nMessage-ID: <b11@vendor.example>\r\nReferences: <root@vendor.example>\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nYour caf=C3=A9 order [View](https://vendor.example/orders/123456789012345678901234567890) is ready.=\r\n Pick up &amp; enjoy.\r\n--b1\r\nContent-Type: text/html\r\n\r\n<p>ignored</p>\r\n--b1--\r\n".to_vec(),
         12 => b"From: news@news.example\r\nTo: me@work.example\r\nSubject: Weekly digest\r\nDate: Wed, 15 Jan 2025 08:00:00 +0000\r\nMessage-ID: <m3@news.example>\r\nContent-Type: multipart/mixed; boundary=\"zz\"\r\n\r\n--zz\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<html><style>p{}</style><p>Caf\xe9 news</p><br>Line two</html>\r\n--zz\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"digest.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--zz--\r\n".to_vec(),
         _ => vec![],
-    }
-}
-
-fn mail_flags(uid: i64) -> &'static str {
-    if uid == 11 { "" } else { "\\Seen" }
-}
-
-pub fn spawn_imap() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            thread::spawn(move || serve_imap(stream));
-        }
-    });
-    port
-}
-
-fn fetch_one(out: &mut TcpStream, seq: i64, uid: i64) {
-    let src = mail_source(uid);
-    let _ = write!(out, "* {seq} FETCH (UID {uid} FLAGS ({}) BODY[] {{{}}}\r\n", mail_flags(uid), src.len());
-    let _ = out.write_all(&src);
-    let _ = out.write_all(b")\r\n");
-}
-
-fn serve_imap(stream: TcpStream) {
-    let mut out = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
-    let _ = out.write_all(b"* OK fake IMAP ready\r\n");
-    let mut user = String::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            return;
-        }
-        let line = line.trim_end().to_string();
-        let (tag, cmd) = line.split_once(' ').unwrap_or((&line, ""));
-        let upper = cmd.to_ascii_uppercase();
-        if ["STORE", "UID STORE", "APPEND", "COPY", "UID COPY", "MOVE", "UID MOVE", "EXPUNGE"].iter().any(|w| upper.starts_with(w)) {
-            WRITES.fetch_add(1, Ordering::SeqCst);
-        }
-        if upper.starts_with("LOGIN") {
-            user = cmd.split('"').nth(1).unwrap_or("").to_string();
-            let _ = write!(out, "{tag} OK logged in\r\n");
-        } else if upper.starts_with("SELECT") {
-            let n = if user == "me@old.example" { 0 } else { 3 };
-            let _ = write!(out, "* {n} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK [READ-WRITE] selected\r\n");
-        } else if upper.starts_with("UID SEARCH") {
-            let found = if cmd.contains("<b11@vendor.example>") { " 11" } else if cmd.contains("<m1@client.example>") { " 10" } else { "" };
-            let _ = write!(out, "* SEARCH{found}\r\n{tag} OK done\r\n");
-        } else if upper.starts_with("UID FETCH") {
-            let uid: i64 = cmd.split_whitespace().nth(2).and_then(|u| u.parse().ok()).unwrap_or(0);
-            if (10..=12).contains(&uid) {
-                fetch_one(&mut out, uid - 9, uid);
-            }
-            let _ = write!(out, "{tag} OK fetched\r\n");
-        } else if upper.starts_with("FETCH") {
-            let range = cmd.split_whitespace().nth(1).unwrap_or("1:1");
-            let (a, b) = range.split_once(':').unwrap_or((range, range));
-            let (a, b): (i64, i64) = (a.parse().unwrap_or(1), b.parse().unwrap_or(1));
-            for seq in a.max(1)..=b.min(3) {
-                fetch_one(&mut out, seq, seq + 9);
-            }
-            let _ = write!(out, "{tag} OK fetched\r\n");
-        } else if upper.starts_with("LOGOUT") {
-            let _ = write!(out, "* BYE\r\n{tag} OK bye\r\n");
-            return;
-        } else {
-            let _ = write!(out, "{tag} BAD unknown\r\n");
-        }
     }
 }
 
