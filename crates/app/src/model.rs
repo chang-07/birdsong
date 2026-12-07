@@ -61,7 +61,7 @@ pub struct Swipe {
 }
 
 #[derive(Default)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     items: Vec<FeedItem>,
     companion: Option<(String, i64)>,
     badges: Vec<(String, usize)>,
@@ -957,7 +957,7 @@ enum EngineReload {
 /// shown in front of it. A reload asked for everything from the oldest message
 /// shown at the time; a page of older messages that arrived since then would
 /// otherwise vanish again, and the reader's place with it.
-fn with_older(current: Option<&(Conversation, Vec<Message>)>, page: ThreadPage) -> (Conversation, Vec<Message>) {
+pub(crate) fn with_older(current: Option<&(Conversation, Vec<Message>)>, page: ThreadPage) -> (Conversation, Vec<Message>) {
     let ThreadPage { conversation, mut messages, .. } = page;
     if let Some((c, shown)) = current
         && c.id == conversation.id
@@ -1016,7 +1016,7 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
 const FEED_SCAN: usize = 600;
 const FEED_SHOWN: usize = 400;
 
-fn compute(
+pub(crate) fn compute(
     store: &Store,
     filter: FeedFilter,
     account: Option<String>,
