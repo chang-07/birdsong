@@ -88,7 +88,7 @@ fn alert(title: &str, message: &str) {
 }
 
 fn boot() -> anyhow::Result<Booted> {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("birdsong-sync").build()?;
+    let rt = birdsong_core::runtime::build("birdsong-sync")?;
     let support = paths::support_dir();
     storage::ensure_private_dir(&support)?;
     let store = Arc::new(Store::open(paths::database())?);

@@ -31,6 +31,7 @@ webpki-roots = "1"
 
 [dev-dependencies]
 tempfile = "3"
+birdsong-local = { path = "../local" }
 regex.workspace = true
 
 [lints]

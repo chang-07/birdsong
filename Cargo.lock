@@ -695,6 +695,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "birdsong-core",
+ "birdsong-local",
  "birdsong-mail",
  "chrono",
  "dirs 6.0.0",
