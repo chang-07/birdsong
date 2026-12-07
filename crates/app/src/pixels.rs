@@ -82,6 +82,8 @@ const BAYER: [f32; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15
 
 type Key = (Pattern, Variant, usize, usize, usize, [u8; 3], [u8; 3]);
 
+const WIDTH_STEP: usize = 64;
+
 thread_local! {
     static CACHE: RefCell<Vec<(Key, Arc<RenderImage>)>> = const { RefCell::new(vec![]) };
 }
@@ -236,7 +238,7 @@ pub fn backdrop(p: Pattern, bg: Hsla, ink: Hsla, strength: f32) -> impl IntoElem
                 return;
             }
             let scale = window.scale_factor();
-            let w = (bounds.size.width.to_f64() as f32 * scale).round() as usize;
+            let w = ((bounds.size.width.to_f64() as f32 * scale).round() as usize).next_multiple_of(WIDTH_STEP);
             let h = (bounds.size.height.to_f64() as f32 * scale).round() as usize;
             if w < 4 || h < 4 || w > 16_384 || h > 16_384 {
                 return;
@@ -268,7 +270,9 @@ pub fn backdrop(p: Pattern, bg: Hsla, ink: Hsla, strength: f32) -> impl IntoElem
                     i
                 }
             };
-            let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+            let image_w = px(w as f32 / scale);
+            let image_bounds = Bounds::new(point(bounds.right() - image_w, bounds.origin.y), size(image_w, bounds.size.height));
+            let _ = window.paint_image(bounds, image_bounds, Corners::default(), image, 0, false);
         },
     )
     .absolute()
@@ -310,6 +314,36 @@ mod tests {
         });
         let n = lit.count();
         assert!(n > 0 && n < 600, "{n}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_backdrop_drag() {
+        let (h, k) = (1800, 6);
+        let widths: Vec<usize> = (0..240).map(|i| 1600 + i * 3).collect();
+        let t = std::time::Instant::now();
+        let mut renders = 0;
+        let mut last = None;
+        for w in &widths {
+            let q = w.next_multiple_of(WIDTH_STEP);
+            if last != Some(q) {
+                last = Some(q);
+                renders += usize::from(render(Variant::GlowMoon, Pattern::Chat, q, h, k, 3., [250.; 3], [200.; 3]).is_some());
+            }
+        }
+        let quantized = t.elapsed();
+        let t = std::time::Instant::now();
+        for w in &widths {
+            let _ = render(Variant::GlowMoon, Pattern::Chat, *w, h, k, 3., [250.; 3], [200.; 3]);
+        }
+        let every = t.elapsed();
+        eprintln!(
+            "backdrop drag over 240 frames ({}x{h} device px, 3 px/frame): every width {:.0} ms ({:.2} ms/frame), {WIDTH_STEP}px steps {:.0} ms ({renders} renders)",
+            widths.first().copied().unwrap_or(0),
+            every.as_secs_f64() * 1e3,
+            every.as_secs_f64() * 1e3 / widths.len() as f64,
+            quantized.as_secs_f64() * 1e3,
+        );
     }
 
     #[test]

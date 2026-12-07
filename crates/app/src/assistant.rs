@@ -599,6 +599,9 @@ pub struct Assistant {
     history_path: Option<PathBuf>,
 }
 
+const SKY_FRAME: Duration = Duration::from_millis(66);
+const SKY_START: f64 = 14.;
+
 fn snapshotting() -> bool {
     std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some()
 }
@@ -1292,6 +1295,8 @@ pub struct AssistantView {
     scroll: ScrollHandle,
     sky: Rc<RefCell<Sky>>,
     started: Instant,
+    sky_time: f64,
+    ticking: bool,
     home_rendered: Option<Instant>,
     expanded: HashSet<String>,
     copied: HashSet<String>,
@@ -1332,23 +1337,11 @@ impl AssistantView {
                 }
             }
         }));
-        cx.spawn(async move |this, cx| {
-            if snapshotting() {
-                return;
+        subs.push(cx.observe_window_activation(window, |this, _, cx| {
+            if this.home_rendered.is_some() {
+                cx.notify();
             }
-            loop {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
-                let alive = this.update(cx, |v, cx| {
-                    if v.home_rendered.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        }));
         let mode = model.read(cx).mode;
         Self {
             model,
@@ -1357,6 +1350,8 @@ impl AssistantView {
             scroll: ScrollHandle::new(),
             sky: Rc::new(RefCell::new(Sky::new())),
             started: Instant::now(),
+            sky_time: SKY_START,
+            ticking: false,
             home_rendered: None,
             expanded: HashSet::new(),
             copied: HashSet::new(),
@@ -1495,12 +1490,43 @@ impl AssistantView {
             .collect()
     }
 
-    fn render_home(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn animate_sky(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SKY_FRAME).await;
+                let go = this.update_in(cx, |v, window, cx| {
+                    let go = v.home_rendered.is_some_and(|t| t.elapsed() < SKY_FRAME * 3) && window.is_window_active() && !moonrise::reduce_motion();
+                    if go {
+                        cx.notify();
+                    } else {
+                        v.ticking = false;
+                    }
+                    go
+                });
+                if !matches!(go, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_home(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.home_rendered = Some(Instant::now());
         let running = self.assistant(cx).read(cx).running;
         let has_text = !self.home_input.read(cx).value().trim().is_empty();
-        let energy = if running { 1. } else if has_text { 0.5 } else { 0. };
-        let time = if snapshotting() { 14. } else { 14. + self.started.elapsed().as_secs_f64() };
+        let calm = moonrise::reduce_motion();
+        let still = calm || snapshotting();
+        let energy = if calm { 0. } else if running { 1. } else if has_text { 0.5 } else { 0. };
+        if !still && window.is_window_active() {
+            self.sky_time = SKY_START + self.started.elapsed().as_secs_f64();
+            self.animate_sky(window, cx);
+        }
+        let time = self.sky_time;
         let shape = px(18.);
         let ask_box = div()
             .w_full()
@@ -1899,9 +1925,9 @@ impl AssistantView {
 }
 
 impl Render for AssistantView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
-        if self.assistant(cx).read(cx).turns.is_empty() { self.render_home(&t, cx) } else { self.render_conversation(&t, cx) }
+        if self.assistant(cx).read(cx).turns.is_empty() { self.render_home(&t, window, cx) } else { self.render_conversation(&t, cx) }
     }
 }
 

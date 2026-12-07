@@ -22,14 +22,38 @@ enum Pic {
 
 #[derive(Default)]
 struct Cache {
-    generation: u64,
+    directory: u64,
     resolved: HashMap<String, Option<Pic>>,
     bytes: HashMap<String, (usize, Arc<Image>)>,
     requested: HashSet<String>,
 }
 
+impl Cache {
+    fn sync(&mut self) {
+        let fetched = std::mem::take(&mut *FETCHED_HANDLES.lock());
+        for handle in fetched {
+            self.resolved.remove(&handle);
+        }
+        let directory = AvatarDirectory::shared();
+        let generation = directory.generation();
+        if self.directory == generation {
+            return;
+        }
+        self.directory = generation;
+        let bytes = &self.bytes;
+        self.resolved.retain(|handle, pic| {
+            let now = directory.image(handle).map(|d| Arc::as_ptr(&d) as usize);
+            match pic {
+                Some(Pic::Bytes(_)) => now.is_some() && bytes.get(handle).map(|(id, _)| *id) == now,
+                _ => now.is_none(),
+            }
+        });
+    }
+}
+
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
 static FETCHED: AtomicU64 = AtomicU64::new(0);
+static FETCHED_HANDLES: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 pub fn generation() -> u64 {
     AvatarDirectory::shared().generation().wrapping_add(FETCHED.load(Ordering::Relaxed))
@@ -58,12 +82,8 @@ fn lookup(handle: &str) -> Option<Pic> {
     if handle.is_empty() {
         return None;
     }
-    let generation = generation();
     let mut cache = CACHE.lock();
-    if cache.generation != generation {
-        cache.generation = generation;
-        cache.resolved.clear();
-    }
+    cache.sync();
     if let Some(hit) = cache.resolved.get(handle) {
         return hit.clone();
     }
@@ -103,6 +123,7 @@ fn request(handle: String) {
     rt.spawn(async move {
         match birdsong_matrix::avatars::fetch(&handle).await {
             Ok(Some(_)) => {
+                FETCHED_HANDLES.lock().push(handle);
                 FETCHED.fetch_add(1, Ordering::Relaxed);
             }
             Ok(None) => {}
@@ -200,8 +221,19 @@ pub fn chat_avatar(t: &Theme, title: &str, external_id: &str, faces: &[(String, 
 
 #[cfg(test)]
 mod tests {
-    use super::format_of;
+    use super::{AvatarDirectory, Cache, FETCHED_HANDLES, Pic, format_of};
     use gpui_kit::ImageFormat;
+
+    #[test]
+    fn a_fetch_only_forgets_that_handle() {
+        let mut cache = Cache { directory: AvatarDirectory::shared().generation(), ..Default::default() };
+        cache.resolved.insert("@a:x".into(), None);
+        cache.resolved.insert("@b:x".into(), Some(Pic::File("/tmp/b.png".into())));
+        FETCHED_HANDLES.lock().push("@a:x".into());
+        cache.sync();
+        assert!(!cache.resolved.contains_key("@a:x"));
+        assert!(cache.resolved.contains_key("@b:x"));
+    }
 
     #[test]
     fn sniffs_formats() {

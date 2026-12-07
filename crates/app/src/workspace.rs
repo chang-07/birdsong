@@ -79,8 +79,9 @@ pub struct Workspace {
     auto_select: bool,
     booting: bool,
     read_intent: Option<String>,
-    plain_cache: Rc<RefCell<HashMap<String, (usize, SharedString)>>>,
-    content_gen: std::cell::Cell<(u64, u64)>,
+    thread_cache: Rc<RefCell<crate::bubble::Cache>>,
+    content_gen: std::cell::Cell<(u64, u64, u64, bool)>,
+    mention_roster: RefCell<crate::mention::Roster>,
     thread_list: ListState,
     thread_key: Option<(String, usize, usize)>,
     list_scroll: UniformListScrollHandle,
@@ -194,8 +195,9 @@ impl Workspace {
             auto_select,
             booting: auto_select,
             read_intent: None,
-            plain_cache: Rc::default(),
-            content_gen: std::cell::Cell::new((0, 0)),
+            thread_cache: Rc::default(),
+            content_gen: std::cell::Cell::new((0, 0, 0, false)),
+            mention_roster: RefCell::default(),
             thread_list: ListState::new(0, ListAlignment::Bottom, px(800.)),
             thread_key: None,
             list_scroll: UniformListScrollHandle::new(),
@@ -236,13 +238,15 @@ impl Workspace {
         self.mention = None;
     }
 
-    fn mention_people(&self, cx: &App) -> Vec<crate::mention::Person> {
+    fn mention_people(&self, cx: &App) -> Rc<Vec<crate::mention::Person>> {
         let m = self.model.read(cx);
-        let Some((conv, msgs)) = m.thread.as_ref() else { return Vec::new() };
+        let Some((conv, msgs)) = m.thread.as_ref() else { return Rc::default() };
         if conv.kind == AccountKind::Email || crate::companion::is_companion(&conv.account_id) {
-            return Vec::new();
+            return Rc::default();
         }
-        crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+        self.mention_roster.borrow_mut().get(&conv.id, msgs.len(), || {
+            crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)))
+        })
     }
 
     fn mention_choices(&self, cx: &App) -> Vec<crate::mention::Person> {
@@ -385,12 +389,14 @@ impl Workspace {
             let old = old_sent + old_pending;
             if count >= keep {
                 self.thread_list.splice(keep..old, count - keep);
+                self.thread_cache.borrow_mut().forget_from(keep);
             } else {
                 self.thread_list.reset(count);
+                self.thread_cache.borrow_mut().forget_from(0);
             }
         } else {
             self.thread_list.reset(count);
-            self.plain_cache.borrow_mut().clear();
+            self.thread_cache.borrow_mut().clear();
         }
         self.thread_key = key;
         if !same_conv {
@@ -1214,9 +1220,14 @@ impl Workspace {
     }
 
     fn render_thread(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = (crate::media::generation(), crate::embeds::generation() ^ crate::zoom::generation().rotate_left(32));
-        if self.content_gen.replace(content) != content {
+        let content = (crate::media::generation(), crate::embeds::generation(), crate::zoom::generation(), crate::embeds::enabled());
+        let before = self.content_gen.replace(content);
+        if before.2 != content.2 || before.3 != content.3 {
             self.thread_list.remeasure();
+        } else if before != content {
+            for run in self.thread_cache.borrow().media_runs() {
+                self.thread_list.remeasure_items(run);
+            }
         }
         let m = self.model.read(cx);
         let Some((conv, _)) = m.thread.as_ref() else {
@@ -1232,7 +1243,7 @@ impl Workspace {
         let email = conv.kind == AccountKind::Email;
         let model = self.model.clone();
         let theme = *t;
-        let plain_cache = self.plain_cache.clone();
+        let thread_cache = self.thread_cache.clone();
         let last_out = m.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.len(), msgs.iter().rposition(|m| m.outbound)));
         let thread = list(self.thread_list.clone(), move |ix, _, cx| {
             let m = model.read(cx);
@@ -1247,18 +1258,23 @@ impl Workspace {
             let next = msgs.get(ix + 1);
             if c.kind == AccountKind::Email {
                 let body = {
-                    let mut cache = plain_cache.borrow_mut();
-                    match cache.get(&msg.id) {
-                        Some((len, text)) if *len == msg.body.len() => text.clone(),
-                        _ => {
-                            let text = SharedString::from(text::plain(&msg.body));
-                            cache.insert(msg.id.clone(), (msg.body.len(), text.clone()));
-                            text
-                        }
+                    let mut cache = thread_cache.borrow_mut();
+                    if !msg.attachments.is_empty() {
+                        cache.note_media(ix);
                     }
+                    cache.plain(msg)
                 };
                 email_card(&theme, msg, body, ix + 1 == msgs.len()).into_any_element()
             } else {
+                let (prepared, new_day) = {
+                    let mut cache = thread_cache.borrow_mut();
+                    let here = cache.get(msg);
+                    let new_day = here.day.is_none() || prev.is_none_or(|p| cache.get(p).day != here.day);
+                    if !msg.attachments.is_empty() || here.link().is_some() {
+                        cache.note_media(ix);
+                    }
+                    (here, new_day)
+                };
                 let last = match &last_out {
                     Some((id, len, last)) if *id == c.id && *len == msgs.len() => *last,
                     _ => msgs.iter().rposition(|m| m.outbound),
@@ -1267,8 +1283,8 @@ impl Workspace {
                 let swipe = m.swipe.as_ref().filter(|s| s.id == msg.id).map_or(0., |s| s.dx);
                 let replying = m.reply_to.as_ref().is_some_and(|r| r.id == msg.id);
                 let can_react = m.engine.supports_reactions(&c.account_id);
-                let look = BubbleLook { group: c.participants.len() > 2, swipe, receipt, replying, can_react };
-                chat_bubble(&theme, msg, prev, next, look, model.clone()).into_any_element()
+                let look = BubbleLook { group: c.participants.len() > 2, new_day, swipe, receipt, replying, can_react };
+                chat_bubble(&theme, msg, &prepared, prev, next, look, model.clone()).into_any_element()
             }
         })
         .flex_1()
@@ -1838,7 +1854,7 @@ fn search_row(t: &Theme, h: &birdsong_core::SearchHit, selected: bool, model: En
                 .truncate()
                 .text_size(px(12.5))
                 .text_color(t.text2)
-                .child(format!("{}: {}", h.message.sender_name, text::plain(&h.message.body).replace('\n', " "))),
+                .child(format!("{}: {}", h.message.sender_name, crate::bubble::snippet(&h.message.body, 300))),
         )
 }
 
@@ -1855,6 +1871,7 @@ const REACTIONS: [(&str, &str); 7] =
 
 struct BubbleLook {
     group: bool,
+    new_day: bool,
     swipe: f32,
     receipt: Option<String>,
     replying: bool,
@@ -1953,19 +1970,26 @@ fn pending_bubble(t: &Theme, p: &PendingSend, model: Entity<Model>) -> impl Into
         )
 }
 
-fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&Message>, look: BubbleLook, model: Entity<Model>) -> impl IntoElement {
-    let BubbleLook { group, swipe, receipt, replying, can_react } = look;
+#[allow(clippy::too_many_arguments)]
+fn chat_bubble(
+    t: &Theme,
+    msg: &Message,
+    prepared: &crate::bubble::Prepared,
+    prev: Option<&Message>,
+    next: Option<&Message>,
+    look: BubbleLook,
+    model: Entity<Model>,
+) -> impl IntoElement {
+    let BubbleLook { group, new_day, swipe, receipt, replying, can_react } = look;
     let out = msg.outbound;
-    let new_day = prev.is_none_or(|p| !format::same_day(p.sent_at, msg.sent_at));
     let first_of_run = new_day || prev.is_none_or(|p| p.sender_handle != msg.sender_handle || msg.sent_at - p.sent_at > 300_000);
     let last_of_run = receipt.is_some() || next.is_none_or(|n| n.sender_handle != msg.sender_handle || n.sent_at - msg.sent_at > 300_000);
-    let body = text::plain(&msg.body);
-    let (quote, rest) = text::split_reply(&body);
-    let (quote, rest) = (quote.map(str::to_string), rest.to_string());
+    let (quote, rest) = (prepared.quote.clone(), prepared.rest.clone());
     let reactions = msg.reactions.join(" ");
     let show_body = crate::media::shows_body(&rest, &msg.attachments);
     let media = crate::media::attachments(t, &msg.id, &msg.attachments, false);
-    let embed = crate::embeds::card(t, &msg.id, &rest, out);
+    let embed = prepared.link().and_then(|u| crate::embeds::card(t, &msg.id, u, out));
+    let time = prepared.time.clone();
     let face = (group && !out).then(|| {
         if last_of_run {
             avatar(t, &msg.sender_name, &msg.sender_handle, 26., None).into_any_element()
@@ -2093,7 +2117,7 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                         model.update(cx, |m, cx| m.start_reply(&id, cx));
                     }))
                     .item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
                     }))
                 })
                 .when(shift > 4., |d| {
@@ -2142,8 +2166,8 @@ fn chat_bubble(t: &Theme, msg: &Message, prev: Option<&Message>, next: Option<&M
                     .text_size(px(10.5))
                     .text_color(t.text3)
                     .child(match &receipt {
-                        Some(r) => format!("{} · {r}", format::time(msg.sent_at)),
-                        None => format::time(msg.sent_at),
+                        Some(r) => SharedString::from(format!("{time} · {r}")),
+                        None => time,
                     }),
             )
         })

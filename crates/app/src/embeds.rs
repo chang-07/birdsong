@@ -400,6 +400,7 @@ async fn load(u: String) -> Option<Preview> {
     {
         p.image = p.image_url.as_deref().and_then(|i| cached_image(&dir, i));
         if p.image.is_some() || p.image_url.is_none() {
+            shrink(&mut p, &dir).await;
             return Some(p);
         }
     }
@@ -439,7 +440,17 @@ async fn load(u: String) -> Option<Preview> {
     if let Ok(data) = serde_json::to_vec(&preview) {
         let _ = birdsong_core::storage::write_private(&meta, &data);
     }
+    shrink(&mut preview, &dir).await;
     Some(preview)
+}
+
+async fn shrink(p: &mut Preview, dir: &std::path::Path) {
+    let Some(src) = p.image.clone() else { return };
+    let (w, h, cover) = if p.direct_image { (640, 640, false) } else { (640, 336, true) };
+    let thumbs = dir.join("thumbs");
+    if let Ok(Some(small)) = tokio::task::spawn_blocking(move || crate::media::thumbnail(&src, &thumbs, w, h, cover)).await {
+        p.image = Some(small);
+    }
 }
 
 pub fn lookup(u: &str) -> Option<Preview> {
@@ -472,9 +483,11 @@ pub fn seed(p: Preview) {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-pub fn card(t: &Theme, owner: &str, text: &str, out: bool) -> Option<AnyElement> {
-    let u = first_url(text)?;
-    let p = lookup(&u)?;
+pub fn card(t: &Theme, owner: &str, u: &str, out: bool) -> Option<AnyElement> {
+    if !enabled() {
+        return None;
+    }
+    let p = lookup(u)?;
     let open = p.url.clone();
     let id = SharedString::from(format!("embed-{owner}"));
     if p.direct_image {
