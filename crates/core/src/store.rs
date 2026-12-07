@@ -495,12 +495,15 @@ impl Store {
                 None => 0,
             };
             let limit = since.max(i64::try_from(min).unwrap_or(i64::MAX)).max(1);
-            let mut s = c.prepare_cached(
-                "SELECT * FROM (SELECT rowid AS rid, * FROM messages WHERE conversation_id = ?1
-                                ORDER BY sent_at DESC, rowid DESC LIMIT ?2)
-                 ORDER BY sent_at ASC, rid ASC",
-            )?;
-            let messages = s.query_map(params![id, limit], message_row)?.collect::<rusqlite::Result<_>>()?;
+            let mut s = c.prepare_cached(concat!(
+                "SELECT * FROM (SELECT m.rowid AS rid, ",
+                message_columns!(),
+                " FROM messages m WHERE conversation_id = ?1
+                                ORDER BY sent_at DESC, m.rowid DESC LIMIT ?2)
+                 ORDER BY sent_at ASC, rid ASC"
+            ))?;
+            let mut messages: Vec<Message> = s.query_map(params![id, limit], message_row)?.collect::<rusqlite::Result<_>>()?;
+            attach_newest_html(c, &mut messages)?;
             Ok(Some(ThreadPage { conversation: conv, messages, total: usize::try_from(total).unwrap_or(0) }))
         })
     }
@@ -509,13 +512,16 @@ impl Store {
     /// `before`, oldest first. Empty when `before` is not in that conversation.
     pub fn messages_before(&self, id: &str, before: &str, limit: usize) -> Result<Vec<Message>> {
         self.read(|c| {
-            let mut s = c.prepare_cached(
-                "SELECT * FROM (SELECT m.rowid AS rid, m.* FROM messages m,
+            // Older pages never hold the newest message, so they never need HTML.
+            let mut s = c.prepare_cached(concat!(
+                "SELECT * FROM (SELECT m.rowid AS rid, ",
+                message_columns!(),
+                " FROM messages m,
                                   (SELECT sent_at AS a, rowid AS r FROM messages WHERE id = ?2 AND conversation_id = ?1) k
                                 WHERE m.conversation_id = ?1 AND m.sent_at <= k.a AND NOT (m.sent_at = k.a AND m.rowid >= k.r)
                                 ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?3)
-                 ORDER BY sent_at ASC, rid ASC",
-            )?;
+                 ORDER BY sent_at ASC, rid ASC"
+            ))?;
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let rows = s.query_map(params![id, before, limit], message_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
