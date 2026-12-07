@@ -89,8 +89,14 @@ pub fn delivered(store: &Arc<Store>, ids: Vec<String>, cx: &mut App) {
             if platform::app_active() {
                 return;
             }
+            let mut notified = NOTIFIED.lock();
+            // Banners are only posted for messages under RECENT_MS old, so old ids can
+            // go; this keeps the set from growing for as long as the app runs.
+            if notified.len() > 5_000 {
+                notified.clear();
+            }
             for b in banners {
-                if NOTIFIED.lock().insert(b.id.clone()) {
+                if notified.insert(b.id.clone()) {
                     platform::post(&b);
                 }
             }

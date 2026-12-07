@@ -41,11 +41,23 @@ const SCHEMA: &str = include_str!("schema.sql");
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_with(path.as_ref(), READERS)
+    }
+
+    /// One connection and no reader pool, for short-lived or mostly idle processes
+    /// such as the CLI and `birdsong mcp`, which run one query at a time. Every
+    /// connection holds its own page cache, so the pool cost memory without
+    /// buying them anything.
+    pub fn open_single(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), 0)
+    }
+
+    fn open_with(path: &Path, readers: usize) -> Result<Self> {
         let writer = Connection::open(path)?;
         Self::configure(&writer)?;
+        Self::configure_writer(&writer)?;
         Self::migrate(&writer)?;
-        let readers = (0..READERS)
+        let readers = (0..readers)
             .map(|_| {
                 let r = Connection::open_with_flags(
                     path,
@@ -182,13 +194,33 @@ impl Store {
         Ok(())
     }
 
+    /// The writer runs every connector's ingest, cursor and receipt statements; the
+    /// default cache of 16 prepared statements is smaller than that set, so they were
+    /// re-prepared as connectors took turns. `journal_size_limit` truncates the WAL
+    /// back to 4 MB after a checkpoint instead of leaving it at its high-water mark.
+    fn configure_writer(c: &Connection) -> Result<()> {
+        c.set_prepared_statement_cache_capacity(64);
+        c.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
+        Ok(())
+    }
+
+    /// Periodic upkeep for a long-running process: fold the WAL back into the
+    /// database and truncate it. Returns whether the checkpoint completed (it
+    /// doesn't while a reader holds an old snapshot; the next run retries).
+    pub fn maintain(&self) -> Result<bool> {
+        self.write(|c| {
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            Ok(busy == 0)
+        })
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         for r in &self.readers {
             if let Some(c) = r.try_lock() {
                 return f(&c);
             }
         }
-        let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        let i = self.next_reader.fetch_add(1, Ordering::Relaxed).checked_rem(self.readers.len()).unwrap_or(0);
         match self.readers.get(i) {
             Some(r) => f(&r.lock()),
             None => f(&self.writer.lock()),
@@ -655,7 +687,8 @@ impl Store {
     pub fn set_sync_state(&self, account_id: &str, key: &str, value: &str) -> Result<()> {
         self.exec(
             "INSERT INTO sync_state (account_id, key, value) VALUES (?1, ?2, ?3)
-             ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value",
+             ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value
+             WHERE value IS NOT excluded.value",
             params![account_id, key, value],
         )
     }

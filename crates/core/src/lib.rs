@@ -4,6 +4,7 @@ pub mod engine;
 pub mod model;
 pub mod outbox;
 pub mod paths;
+pub mod runtime;
 pub mod secrets;
 pub mod storage;
 pub mod store;

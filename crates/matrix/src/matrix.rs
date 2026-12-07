@@ -1246,9 +1246,12 @@ impl Inner {
         let creds = self.load_backup_credentials()?;
         {
             let mut st = self.state.lock();
-            if st.backup_fetch_attempted.get(&session).is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            if st.backup_fetch_attempted.get(&session).is_some_and(|t| t.elapsed() < BACKUP_RETRY) {
                 return None;
             }
+            // Only entries inside the retry window matter; drop the rest so the map
+            // doesn't grow with every undecryptable session over a long run.
+            st.backup_fetch_attempted.retain(|_, t| t.elapsed() < BACKUP_RETRY);
             st.backup_fetch_attempted.insert(session.clone(), Instant::now());
         }
         let path = format!("/_matrix/client/v3/room_keys/keys/{}/{}", escape(room_id), escape(&session));
@@ -1429,6 +1432,7 @@ impl Inner {
     }
 }
 
+const BACKUP_RETRY: Duration = Duration::from_secs(90);
 const FULL_RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) fn unlocked_by(keys: &HashSet<crypto::RoomKey>, room_id: &str, event_json: &str) -> bool {

@@ -20,7 +20,10 @@ pub const DEFAULT_BASE_URL: &str = "http://localhost:23373";
 const ID_UNSAFE: &AsciiSet = &CONTROLS.add(b' ').add(b'/').add(b'?').add(b'#').add(b'%').add(b'"').add(b'<').add(b'>').add(b'\\');
 const MAX_BODY: usize = 64 * 1024 * 1024;
 const FULL_MEMBERS: usize = 500;
-const LIVE_POLL: Duration = Duration::from_secs(120);
+/// Safety poll while the websocket is up. Events arrive over the socket and a
+/// reconnect resyncs, so this only catches an event the socket dropped; each poll
+/// also wakes Beeper Desktop for a 50-chat listing.
+const LIVE_POLL: Duration = Duration::from_secs(300);
 const EVENT_SETTLE: Duration = Duration::from_millis(120);
 const MAX_SETTLE: Duration = Duration::from_millis(1500);
 

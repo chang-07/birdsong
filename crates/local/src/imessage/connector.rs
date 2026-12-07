@@ -20,7 +20,10 @@ const LIVE_PASS: i64 = 20;
 const PAGE: i64 = 200;
 const HIGH_WATER: &str = "high_water";
 const DEBOUNCE: Duration = Duration::from_millis(250);
-const SAFETY_POLL: Duration = Duration::from_secs(15);
+/// With the kqueue watch armed, new rows wake the loop within `DEBOUNCE`; this poll
+/// only covers a watch gone stale (Messages recreating chat.db-wal) until the next
+/// re-arm, so it can be slow.
+const SAFETY_POLL: Duration = Duration::from_secs(30);
 const RECEIPT_WINDOW_MS: i64 = 3 * 24 * 3600 * 1000;
 const ATTACH_WAIT: Duration = Duration::from_secs(20);
 

@@ -37,10 +37,19 @@ struct Cache {
     /// Thumbnail jobs in flight, and sources that could not be shrunk (keyed by thumb key).
     shrinking: HashSet<String>,
     unshrinkable: HashSet<String>,
+    misses_checked: Option<std::time::Instant>,
 }
+
+/// A handle with no picture is looked up again after this long, in case one arrived.
+const MISS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Cache {
     fn sync(&mut self) {
+        // Checked on lookup rather than by a timer, so nothing runs while nothing draws.
+        if self.misses_checked.is_none_or(|t| t.elapsed() >= MISS_TTL) {
+            self.misses_checked = Some(std::time::Instant::now());
+            self.resolved.retain(|_, v| v.is_some());
+        }
         let fetched = std::mem::take(&mut *FETCHED_HANDLES.lock());
         for handle in fetched {
             self.resolved.remove(&handle);
@@ -167,6 +176,7 @@ fn small(handle: &str, origin: Origin, cache: &mut Cache) -> Option<PathBuf> {
             drop(cache);
             FETCHED_HANDLES.lock().push(handle);
             FETCHED.fetch_add(1, Ordering::Relaxed);
+            crate::media::request_redraw();
         });
     }
     None
@@ -215,10 +225,6 @@ fn resolve(handle: &str, cache: &mut Cache) -> Option<PathBuf> {
     None
 }
 
-pub fn expire_misses() {
-    CACHE.lock().resolved.retain(|_, v| v.is_some());
-}
-
 fn request(handle: String) {
     let Some(rt) = crate::media::runtime() else { return };
     rt.spawn(async move {
@@ -226,6 +232,7 @@ fn request(handle: String) {
             Ok(Some(_)) => {
                 FETCHED_HANDLES.lock().push(handle);
                 FETCHED.fetch_add(1, Ordering::Relaxed);
+                crate::media::request_redraw();
             }
             Ok(None) => {}
             Err(e) => tracing::debug!("avatar for {handle}: {e:#}"),
