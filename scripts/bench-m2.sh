@@ -35,7 +35,7 @@ cleanup() {
 }
 
 FREE_GB=$(ssh "$HOST" "df -g / | awk 'NR==2{print \$4}'")
-if [ "$FREE_GB" -lt "${M2_MIN_FREE_GB:-20}" ]; then
+if [ "$FREE_GB" -lt 20 ]; then
     echo "error: chang-m2 has only ${FREE_GB} GB free" >&2
     exit 1
 fi
