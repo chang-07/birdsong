@@ -14,7 +14,9 @@
 # The data dir is made once and kept on m2 at ~/m2-e2e/birdsong-bench-fixture: a
 # 2,800-conversation / 35,000-message store seeded by crates/core/examples/perf.rs
 # plus 900 avatars from scripts/bench/make-fixture.py (made here; m2 has no PIL).
-# Remove that folder on m2 to regenerate it.
+# Remove that folder on m2 to regenerate it. BENCH_FIXTURE_REMOTE picks another data dir
+# on m2; BENCH_PROFILE=1 runs with MallocStackLogging and saves `malloc_history -allBySize`
+# next to the vmmap summaries (slow; for finding what holds memory, not for timings).
 set -euo pipefail
 
 LABEL="${1:?usage: bench-m2.sh <label> [runs]}"
@@ -23,7 +25,7 @@ ROOT="$(git rev-parse --show-toplevel)"
 NAME="${ROOT:t}"
 HOST=chang-m2
 CARGO_BASE=m2-e2e/birdsong-cargo
-FIXTURE=m2-e2e/birdsong-bench-fixture
+FIXTURE="${BENCH_FIXTURE_REMOTE:-m2-e2e/birdsong-bench-fixture}"
 REMOTE="m2-e2e/birdsong-bench-$LABEL"
 OUT="$ROOT/bench-results"
 mkdir -p "$OUT"
@@ -33,7 +35,7 @@ cleanup() {
 }
 
 FREE_GB=$(ssh "$HOST" "df -g / | awk 'NR==2{print \$4}'")
-if [ "$FREE_GB" -lt 20 ]; then
+if [ "$FREE_GB" -lt "${M2_MIN_FREE_GB:-20}" ]; then
     echo "error: chang-m2 has only ${FREE_GB} GB free" >&2
     exit 1
 fi
@@ -66,13 +68,15 @@ trap cleanup EXIT
 
 for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
-    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' zsh -s" <<'REMOTE_SCRIPT'
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='${BENCH_PROFILE:-}' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
 rm -f "$D/run.jsonl"
 (caffeinate -u -t 400 >/dev/null 2>&1 &)
-open -n "$D/out/Birdsong.app" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
+MSL=()
+[ -n "$PROFILE" ] && MSL=(--env MallocStackLogging=lite)
+open -n "$D/out/Birdsong.app" "${MSL[@]}" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
     --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
 taken=""
@@ -82,6 +86,7 @@ for s in $(seq 1 400); do
     for ph in idle_before browse idle_after; do
         if [[ " $taken " != *" $ph "* ]] && grep -q "\"phase\":\"$ph\"" "$D/run.jsonl" 2>/dev/null; then
             vmmap --summary "$pid" > "$D/vmmap-$ph.txt" 2>/dev/null || true
+            [ -n "$PROFILE" ] && malloc_history "$pid" -allBySize > "$D/mh-$ph.txt" 2>/dev/null || true
             taken="$taken $ph"
         fi
     done
@@ -92,6 +97,7 @@ REMOTE_SCRIPT
     mkdir -p "$OUT/vmmap"
     for ph in idle_before browse idle_after; do
         rsync -a "$HOST:$REMOTE/vmmap-$ph.txt" "$OUT/vmmap/$LABEL-$i-$ph.txt" 2>/dev/null || true
+        rsync -a "$HOST:$REMOTE/mh-$ph.txt" "$OUT/vmmap/$LABEL-$i-$ph.malloc.txt" 2>/dev/null || true
     done
     ssh "$HOST" "cat \"\$HOME/$REMOTE/run.jsonl\" 2>/dev/null" | sed "s/^{/{\"label\":\"$LABEL\",\"run\":$i,/" | tee -a "$OUT/$LABEL.jsonl"
 done
