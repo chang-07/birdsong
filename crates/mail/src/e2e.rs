@@ -40,6 +40,10 @@ struct Mailbox {
     sent_bytes: usize,
     /// Answer BODYSTRUCTURE with BAD, like a server that lacks it.
     no_bodystructure: bool,
+    /// Sections answered with NIL, like a server that lost them.
+    nil_sections: Vec<String>,
+    /// Send unsolicited FETCH responses alongside BODYSTRUCTURE answers.
+    unsolicited: bool,
 }
 
 /// One MIME part of a test message, split the way an IMAP server would.
@@ -216,6 +220,10 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                                     continue;
                                 }
                                 let (bs, _) = structure(&m.raw);
+                                if s.unsolicited {
+                                    out.extend(b"* 40 FETCH (UID 37 FLAGS (\\Seen))\r\n");
+                                    out.extend(format!("* {} FETCH (UID {} FLAGS (\\Seen))\r\n", i + 1, m.uid).bytes());
+                                }
                                 out.extend(
                                     format!("* {} FETCH (UID {} FLAGS ({}) BODYSTRUCTURE {bs})\r\n", i + 1, m.uid, m.flags.join(" "))
                                         .bytes(),
@@ -224,6 +232,10 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                                 let (_, sections) = structure(&m.raw);
                                 out.extend(format!("* {} FETCH (UID {}", i + 1, m.uid).bytes());
                                 for name in rest.split("BODY.PEEK[").skip(1).filter_map(|x| x.split(']').next()) {
+                                    if s.nil_sections.iter().any(|n| n == name) {
+                                        out.extend(format!(" BODY[{name}] NIL").bytes());
+                                        continue;
+                                    }
                                     let data = sections.get(name).cloned().unwrap_or_default();
                                     out.extend(format!(" BODY[{name}] {{{}}}\r\n", data.len()).bytes());
                                     out.extend(data);
@@ -1133,4 +1145,108 @@ async fn connector_syncs_attachment_mail_lean() {
     assert_eq!(msgs[0].attachments[0].filename, "Résumé.pdf");
     assert!(mailbox.lock().log.iter().any(|l| l.contains("BODYSTRUCTURE")));
     h.task.abort();
+}
+
+/// Runs one message through BODYSTRUCTURE, plan and rebuild, with `tweak` applied to
+/// the fetched sections first.
+fn lean_rebuild(raw: &[u8], tweak: impl FnOnce(&mut std::collections::HashMap<String, crate::lean::Value>)) -> Option<Vec<u8>> {
+    let (bs, sections) = structure(raw);
+    let line = crate::imap::ImapLine { text: format!("* 1 FETCH (UID 1 BODYSTRUCTURE {bs})"), ..Default::default() };
+    let part = crate::lean::parse_structure(&crate::lean::parse_fetch_line(line).unwrap().items["BODYSTRUCTURE"]).unwrap();
+    let plan = crate::lean::plan(&part).unwrap();
+    let mut got: std::collections::HashMap<String, crate::lean::Value> = plan
+        .items
+        .iter()
+        .map(|item| {
+            let name = item.trim_start_matches("BODY.PEEK[").trim_end_matches(']');
+            (format!("BODY[{name}]"), crate::lean::Value::Str(sections[name].clone()))
+        })
+        .collect();
+    tweak(&mut got);
+    crate::lean::rebuild(&part, &mut got)
+}
+
+fn pdf_mail() -> Vec<u8> {
+    attachment_mailbox().lock().msgs[0].raw.clone()
+}
+
+#[test]
+fn rebuild_rejects_missing_or_empty_sections() {
+    assert!(lean_rebuild(&pdf_mail(), |_| {}).is_some());
+    for name in ["BODY[1.MIME]", "BODY[1.1.MIME]", "BODY[2.MIME]", "BODY[HEADER]"] {
+        assert!(lean_rebuild(&pdf_mail(), |g| { g.insert(name.into(), crate::lean::Value::Nil); }).is_none(), "{name} NIL");
+        assert!(lean_rebuild(&pdf_mail(), |g| { g.insert(name.into(), crate::lean::Value::Str(vec![])); }).is_none(), "{name} empty");
+    }
+    // A text body BODYSTRUCTURE says is non-empty must not come back empty.
+    assert!(lean_rebuild(&pdf_mail(), |g| { g.insert("BODY[1.1]".into(), crate::lean::Value::Nil); }).is_none());
+    assert!(lean_rebuild(&pdf_mail(), |g| { g.remove("BODY[1.2]"); }).is_none());
+}
+
+#[test]
+fn rebuild_rejects_a_boundary_the_headers_disagree_with() {
+    // BODYSTRUCTURE reports one boundary, the part's own header declares another.
+    let raw = String::from_utf8(pdf_mail()).unwrap();
+    let (bs, _) = structure(raw.as_bytes());
+    let lying = bs.replace("\"inner\"", "\"other\"");
+    let line = crate::imap::ImapLine { text: format!("* 1 FETCH (UID 1 BODYSTRUCTURE {lying})"), ..Default::default() };
+    let part = crate::lean::parse_structure(&crate::lean::parse_fetch_line(line).unwrap().items["BODYSTRUCTURE"]).unwrap();
+    let (_, sections) = structure(raw.as_bytes());
+    let mut got: std::collections::HashMap<String, crate::lean::Value> = crate::lean::plan(&part)
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| {
+            let name = item.trim_start_matches("BODY.PEEK[").trim_end_matches(']');
+            (format!("BODY[{name}]"), crate::lean::Value::Str(sections[name].clone()))
+        })
+        .collect();
+    assert!(crate::lean::rebuild(&part, &mut got).is_none());
+}
+
+#[tokio::test]
+async fn lean_fetch_falls_back_to_whole_when_a_section_comes_back_nil() {
+    let mailbox = attachment_mailbox();
+    mailbox.lock().nil_sections = vec!["1.MIME".into()];
+    let (whole, _, _) = fetch_all(&attachment_mailbox(), false).await;
+    let (lean, _, log) = fetch_all(&mailbox, true).await;
+    assert_eq!(lean.len(), 5);
+    for (w, l) in whole.iter().zip(&lean) {
+        assert_eq!((&w.body, &w.html), (&l.body, &l.html), "{}", w.external_id);
+    }
+    // Every lean candidate here has a part 1, so all three go back to a whole fetch.
+    assert!(log.iter().any(|l| l == "UID FETCH 1:5 (UID FLAGS BODY.PEEK[])"), "{log:?}");
+    assert_eq!(lean[0].attachments[0].size, 200_001);
+}
+
+#[tokio::test]
+async fn lean_fetch_ignores_unsolicited_fetch_responses() {
+    let mailbox = attachment_mailbox();
+    mailbox.lock().unsolicited = true;
+    let (lean, _, log) = fetch_all(&mailbox, true).await;
+    assert_eq!(lean.iter().map(|m| m.external_id.as_str()).collect::<Vec<_>>().len(), 5);
+    assert!(!log.iter().any(|l| l.contains(" 37 ") || l.contains("37:") || l.contains(",37")), "{log:?}");
+    // Messages that were described still split into lean and whole as usual.
+    assert!(log.iter().any(|l| l.starts_with("UID FETCH 3:4 ") && l.contains("BODY.PEEK[]")), "{log:?}");
+    assert_eq!(log.len(), 5, "{log:?}");
+}
+
+#[tokio::test]
+async fn a_sender_cannot_set_the_lean_attachment_size() {
+    let pdf = base64_lines(&(0..90_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+    let raw = with_parts(
+        "<spoof@x.test>",
+        "Spoof",
+        "multipart/mixed; boundary=s",
+        &format!(
+            "--s\r\nContent-Type: text/plain\r\n\r\nhello\r\n--s\r\nContent-Type: text/plain; name=notes.txt\r\nX-Birdsong-Size: 1\r\n\r\nshort notes\r\n--s\r\nContent-Type: application/pdf; name=a.pdf\r\nX-Birdsong-Size: 5\r\nContent-Transfer-Encoding: base64\r\n\r\n{pdf}\r\n--s--\r\n"
+        ),
+    );
+    let mailbox = Arc::new(Mutex::new(Mailbox { validity: 9, ..Default::default() }));
+    mailbox.lock().add(raw, false);
+    let (whole, _, _) = fetch_all(&mailbox, false).await;
+    let (lean, _, log) = fetch_all(&mailbox, true).await;
+    assert!(log.iter().any(|l| l.contains("BODY.PEEK[3.MIME]")), "fetched lean: {log:?}");
+    let sizes = |m: &birdsong_core::IncomingMessage| m.attachments.iter().map(|a| a.size).collect::<Vec<_>>();
+    assert_eq!(sizes(&whole[0]), [11, 90_000]);
+    assert_eq!(sizes(&lean[0]), [11, 90_000]);
 }
