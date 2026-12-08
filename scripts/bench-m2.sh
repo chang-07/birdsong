@@ -7,7 +7,8 @@
 # there with `--features bench` (crates/app/src/bench.rs), using the target dir that
 # scripts/m2-cargo.sh shares. The app then runs <runs> times, each on a fresh copy of a
 # generated data dir, and each run appends one JSON line per phase (launch, settle,
-# idle_before, browse, idle_after, closed) to bench-results/<label>.jsonl here.
+# idle_before, browse, idle_after, closed) to bench-results/<label>.jsonl here, and
+# `vmmap --summary` at idle_before, browse and idle_after goes to bench-results/vmmap/.
 # Runs from different checkouts take turns through a lock dir on m2.
 #
 # The data dir is made once and kept on m2 at ~/m2-e2e/birdsong-bench-fixture: a
@@ -74,11 +75,23 @@ rm -f "$D/run.jsonl"
 open -n "$D/out/Birdsong.app" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
     --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
+taken=""
 for s in $(seq 1 400); do
-    pgrep -f "$REMOTE/out/[B]irdsong.app/" >/dev/null || break
+    pid=$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)
+    [ -n "$pid" ] || break
+    for ph in idle_before browse idle_after; do
+        if [[ " $taken " != *" $ph "* ]] && grep -q "\"phase\":\"$ph\"" "$D/run.jsonl" 2>/dev/null; then
+            vmmap --summary "$pid" > "$D/vmmap-$ph.txt" 2>/dev/null || true
+            taken="$taken $ph"
+        fi
+    done
     sleep 1
 done
 pkill -f "$REMOTE/out/[B]irdsong.app/" 2>/dev/null || true
 REMOTE_SCRIPT
+    mkdir -p "$OUT/vmmap"
+    for ph in idle_before browse idle_after; do
+        rsync -a "$HOST:$REMOTE/vmmap-$ph.txt" "$OUT/vmmap/$LABEL-$i-$ph.txt" 2>/dev/null || true
+    done
     ssh "$HOST" "cat \"\$HOME/$REMOTE/run.jsonl\" 2>/dev/null" | sed "s/^{/{\"label\":\"$LABEL\",\"run\":$i,/" | tee -a "$OUT/$LABEL.jsonl"
 done
