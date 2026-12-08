@@ -17,6 +17,7 @@
 # Remove that folder on m2 to regenerate it. BENCH_FIXTURE_REMOTE picks another data dir
 # on m2; BENCH_PROFILE=1 (or BENCH_PROFILE_RUN=<n> for one run) runs with MallocStackLogging and saves `malloc_history -allBySize`
 # next to the vmmap summaries (slow; for finding what holds memory, not for timings).
+# BENCH_ENV="K=V K2=V2" passes extra environment to the app.
 # BENCH_SAMPLE=1 also saves a 10 s `sample` of every thread while the window idles.
 set -euo pipefail
 
@@ -72,7 +73,7 @@ for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
     PROFILE_THIS="${BENCH_PROFILE:-}"
     [ "$i" = "${BENCH_PROFILE_RUN:-0}" ] && PROFILE_THIS=1
-    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' zsh -s" <<'REMOTE_SCRIPT'
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' EXTRA_ENV='${BENCH_ENV:-}' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
@@ -80,6 +81,7 @@ rm -f "$D/run.jsonl"
 (caffeinate -u -t 400 >/dev/null 2>&1 &)
 MSL=()
 [ -n "$PROFILE" ] && MSL=(--env MallocStackLogging=lite)
+for kv in ${=EXTRA_ENV}; do MSL+=(--env "$kv"); done
 open -n "$D/out/Birdsong.app" "${MSL[@]}" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
     --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
