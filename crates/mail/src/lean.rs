@@ -158,6 +158,8 @@ impl<'a> Tokens<'a> {
 /// `.PEEK` dropped (`BODY[1.MIME]`, `BODYSTRUCTURE`, `UID`).
 #[derive(Debug, Default)]
 pub struct FetchItems {
+    /// The message sequence number the response is for.
+    pub seq: u32,
     pub uid: Option<u32>,
     pub flags: Option<Vec<String>>,
     pub items: HashMap<String, Value>,
@@ -166,7 +168,8 @@ pub struct FetchItems {
 /// `None` when the line is not a FETCH response or does not parse.
 pub fn parse_fetch_line(mut line: ImapLine) -> Option<FetchItems> {
     let rest = line.text.strip_prefix("* ")?;
-    let (_, after) = rest.split_once(' ')?;
+    let (seq, after) = rest.split_once(' ')?;
+    let seq: u32 = seq.parse().ok()?;
     if !after.get(..6)?.eq_ignore_ascii_case("FETCH ") {
         return None;
     }
@@ -175,7 +178,7 @@ pub fn parse_fetch_line(mut line: ImapLine) -> Option<FetchItems> {
     let mut tokens = Tokens::new(&line.text, at, literals);
     tokens.pos = start;
     let Value::List(list) = tokens.value(0)? else { return None };
-    let mut out = FetchItems::default();
+    let mut out = FetchItems { seq, ..Default::default() };
     let mut it = list.into_iter();
     while let Some(key) = it.next() {
         let Value::Atom(key) = key else { return None };
@@ -297,31 +300,93 @@ pub fn decoded_size(encoding: &str, octets: u64) -> u64 {
     octets.saturating_sub(2 * (lines - 1)) / 4 * 3
 }
 
-/// Rebuilds the message from the sections a [`plan`] fetched. `None` if any is missing.
+/// Rebuilds the message from the sections a [`plan`] fetched. `None` if any section is
+/// missing or empty where the structure says it has content, or if the result does not
+/// parse back into the shape BODYSTRUCTURE described (say, because a part's own header
+/// declares a different boundary); the caller then fetches the message whole.
 pub fn rebuild(root: &Part, sections: &mut HashMap<String, Value>) -> Option<Vec<u8>> {
     let Part::Multi { children, boundary } = root else { return None };
-    let mut out = header_block(take(sections, "HEADER")?, None);
+    let mut out = header_block(take_header(sections, "HEADER")?, None);
     rebuild_children(children, boundary.as_deref()?, "", sections, &mut out)?;
-    Some(out)
+    same_shape(&out, root).then_some(out)
 }
 
-fn take(sections: &mut HashMap<String, Value>, name: &str) -> Option<Vec<u8>> {
-    sections.remove(&format!("BODY[{name}]"))?.into_bytes()
+/// A header section. NIL or empty counts as missing: every part we rebuild has at least
+/// a Content-Type, and a part without its header would be read as something else.
+fn take_header(sections: &mut HashMap<String, Value>, name: &str) -> Option<Vec<u8>> {
+    let bytes = sections.remove(&format!("BODY[{name}]"))?.into_bytes()?;
+    (!bytes.iter().all(u8::is_ascii_whitespace)).then_some(bytes)
 }
 
-/// A header block ending in exactly one blank line, with the lean size header added.
-fn header_block(mut header: Vec<u8>, size: Option<u64>) -> Vec<u8> {
-    while matches!(header.last(), Some(b'\r' | b'\n')) {
-        header.pop();
+/// A body section; NIL or empty only where BODYSTRUCTURE says the body is empty.
+fn take_body(sections: &mut HashMap<String, Value>, name: &str, size: u64) -> Option<Vec<u8>> {
+    let bytes = sections.remove(&format!("BODY[{name}]"))?.into_bytes()?;
+    (size == 0 || !bytes.is_empty()).then_some(bytes)
+}
+
+/// Whether `data` parses into the tree BODYSTRUCTURE described: the same multipart
+/// nesting and part counts, and the same type for every leaf.
+fn same_shape(data: &[u8], root: &Part) -> bool {
+    let Some(msg) = mail_parser::MessageParser::default().parse(data) else { return false };
+    shape_matches(&msg, 0, root, 0)
+}
+
+fn shape_matches(msg: &mail_parser::Message, id: usize, expected: &Part, depth: usize) -> bool {
+    let Some(part) = msg.parts.get(id) else { return false };
+    if depth > MAX_NESTING {
+        return false;
     }
-    if !header.is_empty() {
-        header.extend_from_slice(b"\r\n");
+    match (expected, &part.body) {
+        (Part::Multi { children, .. }, mail_parser::PartType::Multipart(ids)) => {
+            ids.len() == children.len()
+                && ids.iter().zip(children).all(|(id, child)| shape_matches(msg, *id as usize, child, depth + 1))
+        }
+        (Part::Multi { .. }, _) | (Part::Leaf { .. }, mail_parser::PartType::Multipart(_)) => false,
+        (Part::Leaf { mime, .. }, _) => {
+            use mail_parser::MimeHeaders as _;
+            let found = match part.content_type() {
+                Some(ct) => match ct.subtype() {
+                    Some(sub) => format!("{}/{}", ct.ctype(), sub).to_ascii_lowercase(),
+                    None => ct.ctype().to_ascii_lowercase(),
+                },
+                None => "text/plain".into(),
+            };
+            found == *mime
+        }
+    }
+}
+
+fn is_lean_size_line(line: &[u8]) -> bool {
+    let name = LEAN_SIZE_HEADER.as_bytes();
+    line.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+        && line.get(name.len()..).is_some_and(|rest| rest.trim_ascii_start().starts_with(b":"))
+}
+
+/// A header block ending in exactly one blank line, with any size header the sender
+/// put there removed and ours (for an attachment left on the server) added.
+fn header_block(header: Vec<u8>, size: Option<u64>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(header.len() + 40);
+    let mut skipping = false;
+    for line in header.split_inclusive(|b| *b == b'\n') {
+        let continuation = line.first().is_some_and(|b| *b == b' ' || *b == b'\t');
+        if !continuation {
+            skipping = is_lean_size_line(line);
+        }
+        if !skipping {
+            out.extend_from_slice(line);
+        }
+    }
+    while matches!(out.last(), Some(b'\r' | b'\n')) {
+        out.pop();
+    }
+    if !out.is_empty() {
+        out.extend_from_slice(b"\r\n");
     }
     if let Some(n) = size {
-        header.extend_from_slice(format!("{LEAN_SIZE_HEADER}: {n}\r\n").as_bytes());
+        out.extend_from_slice(format!("{LEAN_SIZE_HEADER}: {n}\r\n").as_bytes());
     }
-    header.extend_from_slice(b"\r\n");
-    header
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 fn rebuild_children(
@@ -334,7 +399,7 @@ fn rebuild_children(
     for (i, child) in children.iter().enumerate() {
         let s = section(prefix, i);
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        let mime = take(sections, &format!("{s}.MIME"))?;
+        let mime = take_header(sections, &format!("{s}.MIME"))?;
         match child {
             Part::Multi { children, boundary } => {
                 out.extend(header_block(mime, None));
@@ -343,7 +408,7 @@ fn rebuild_children(
             Part::Leaf { mime: kind, encoding, size, attachment } => {
                 if keep(kind, *attachment) {
                     out.extend(header_block(mime, None));
-                    out.extend(take(sections, &s)?);
+                    out.extend(take_body(sections, &s, *size)?);
                 } else {
                     out.extend(header_block(mime, Some(decoded_size(encoding, *size))));
                 }

@@ -182,7 +182,8 @@ impl ImapClient {
         if !r.is_ok() {
             return self.fetch(range, by_uid).await;
         }
-        let mut described: BTreeMap<u32, (Vec<String>, Option<lean::Part>)> = BTreeMap::new();
+        // uid -> (flags, whether BODYSTRUCTURE came back, the structure if it parsed).
+        let mut described: BTreeMap<u32, (Vec<String>, bool, Option<lean::Part>)> = BTreeMap::new();
         for line in r.untagged {
             if !line.text.contains("FETCH") {
                 continue;
@@ -192,17 +193,23 @@ impl ImapClient {
                 return self.fetch(range, by_uid).await;
             };
             let Some(uid) = f.uid else { continue };
+            // Unsolicited FETCH responses (flag changes elsewhere in the mailbox) can
+            // arrive mid-command; only messages we asked for count.
+            if !in_set(range, if by_uid { uid } else { f.seq }) {
+                continue;
+            }
             let entry = described.entry(uid).or_default();
             if let Some(flags) = f.flags {
                 entry.0 = flags;
             }
             if let Some(s) = f.items.get("BODYSTRUCTURE") {
-                entry.1 = lean::parse_structure(s);
+                entry.1 = true;
+                entry.2 = lean::parse_structure(s);
             }
         }
         let mut whole: Vec<u32> = Vec::new();
         let mut groups: BTreeMap<String, Vec<(u32, Vec<String>, lean::Part)>> = BTreeMap::new();
-        for (uid, (flags, part)) in described {
+        for (uid, (flags, _, part)) in described.into_iter().filter(|(_, (_, answered, _))| *answered) {
             match part.and_then(|p| lean::plan(&p).filter(|plan| plan.skipped >= LEAN_MIN_SKIP).map(|plan| (p, plan))) {
                 Some((part, plan)) => groups.entry(plan.items.join(" ")).or_default().push((uid, flags, part)),
                 None => whole.push(uid),
@@ -551,6 +558,18 @@ fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
+/// Whether `n` is in an IMAP sequence set such as `1:3,7,9:*`.
+pub fn in_set(spec: &str, n: u32) -> bool {
+    let val = |s: &str| if s == "*" { Some(u32::MAX) } else { s.parse::<u32>().ok() };
+    spec.split(',').any(|part| match part.split_once(':') {
+        Some((a, b)) => match (val(a), val(b)) {
+            (Some(a), Some(b)) => (a.min(b)..=a.max(b)).contains(&n),
+            _ => false,
+        },
+        None => val(part).is_some_and(|v| v == n || v == u32::MAX),
+    })
+}
+
 /// `1,2,3,7,8` → `1:3,7:8`.
 pub fn uid_set(uids: &[u32]) -> String {
     let mut out = String::new();
@@ -602,6 +621,13 @@ mod tests {
     fn quoting() {
         assert_eq!(quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
         assert!(quote("a\r\nb").is_err());
+    }
+
+    #[test]
+    fn sequence_set_membership() {
+        assert!(in_set("1:3,7,9:*", 2) && in_set("1:3,7,9:*", 7) && in_set("1:3,7,9:*", 4000));
+        assert!(!in_set("1:3,7,9:*", 5) && !in_set("1:3,7,9:*", 8));
+        assert!(in_set("5:2", 3) && in_set("*", 12) && !in_set("x", 1));
     }
 
     #[test]

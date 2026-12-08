@@ -121,7 +121,8 @@ struct Walk<'a, 'b> {
 }
 
 fn lean_size(part: &mail_parser::MessagePart) -> Option<i64> {
-    let h = part.headers.iter().find(|h| h.name.as_str().eq_ignore_ascii_case(LEAN_SIZE_HEADER))?;
+    // The rebuild strips any the sender wrote and appends its own; take the last regardless.
+    let h = part.headers.iter().rev().find(|h| h.name.as_str().eq_ignore_ascii_case(LEAN_SIZE_HEADER))?;
     h.value.as_text()?.trim().parse().ok()
 }
 
