@@ -40,7 +40,14 @@ pub struct ImageLru {
     /// Counts frames in which this cache was used; `armed` means a bump is scheduled.
     frame: u64,
     armed: bool,
+    /// When `load` last ran. A gap longer than `FRAME_GAP` also starts a new frame, so
+    /// the count still advances when draws happen without the platform's frame
+    /// callbacks (a window drawn by hand, as the bench and snapshots do).
+    last_load: Option<std::time::Instant>,
 }
+
+/// Loads within one draw run microseconds apart; draws are at least 8 ms apart.
+const FRAME_GAP: std::time::Duration = std::time::Duration::from_millis(16);
 
 pub fn bytes_of(image: &RenderImage) -> usize {
     let frames = image.frame_count().max(1);
@@ -63,6 +70,7 @@ impl ImageLru {
             held: 0,
             frame: 0,
             armed: false,
+            last_load: None,
         });
         cx.observe_release(&cache, |cache, cx| {
             for (_, entry) in cache.items.drain() {
@@ -141,6 +149,11 @@ impl ImageCache for ImageLru {
                 });
             });
         }
+        let now = std::time::Instant::now();
+        if self.last_load.is_some_and(|t| now.duration_since(t) > FRAME_GAP) {
+            self.frame += 1;
+        }
+        self.last_load = Some(now);
         let frame = self.frame;
         let entry = self.items.entry(key(resource)).or_insert_with(|| Entry { item: ImageCacheItem::new(resource, cx), frame, bytes: None });
         entry.frame = frame;
@@ -154,6 +167,7 @@ impl ImageCache for ImageLru {
             if self.held > self.budget {
                 self.evict(window, cx);
             }
+            self.publish();
         }
         result
     }
