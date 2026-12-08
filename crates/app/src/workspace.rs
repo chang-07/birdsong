@@ -97,8 +97,6 @@ pub struct Workspace {
     /// Every image in the window loads through this, so decoded images are bounded.
     images: Entity<crate::image_lru::ImageLru>,
     _subs: Vec<Subscription>,
-    /// Bumped every render; the heap trim skips windows that haven't drawn.
-    renders: u64,
 }
 
 const ROW_HEIGHT: f32 = 58.0;
@@ -128,19 +126,12 @@ impl Workspace {
             .detach()
         })
         .detach();
-        // Launching, browsing and incoming mail allocate and free a lot; every 30 s in
-        // which the window drew, give the freed pages back. A window that hasn't drawn
-        // has freed nothing new, so it costs one timer tick.
-        cx.spawn(async move |this, cx| {
-            let mut seen = 0;
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
-                let Ok(drawn) = this.read_with(cx, |w, _| w.renders) else { break };
-                if drawn != seen {
-                    seen = drawn;
-                    cx.background_spawn(async { crate::background::trim_heap() }).await;
-                }
-            }
+        // Launch allocates and frees a lot (feed, threads, first frames); once it has
+        // settled, give the freed pages back. (A recurring trim was measured too: what
+        // browsing leaves behind is live caches, not freed pages, so it bought nothing.)
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
+            cx.background_spawn(async { crate::background::trim_heap() }).await;
         })
         .detach();
         subs.push(cx.subscribe(&search, |this, s, ev: &InputEvent, cx| {
@@ -269,7 +260,6 @@ impl Workspace {
             drag_origin: None,
             assistant_view,
             _subs: subs,
-            renders: 0,
         }
     }
 
@@ -766,7 +756,6 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.renders = self.renders.wrapping_add(1);
         #[cfg(feature = "bench")]
         crate::bench::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let t = Theme::get(cx);

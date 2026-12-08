@@ -84,20 +84,26 @@ open -n "$D/out/Birdsong.app" "${MSL[@]}" --env BIRDSONG_BENCH_OUT="$D/run.jsonl
     --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
 taken=""
+# Each phase is logged when it ends, so the quiet stretch named here starts when the
+# phase before it is logged: settle -> idle (window open, before browsing),
+# browse -> after_browse (window open), idle_after -> closed (window gone).
+# Snapshots are taken 20 s into the stretch.
 for s in $(seq 1 400); do
     pid=$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)
     [ -n "$pid" ] || break
-    # The 30 s after "settle" are the window-open idle stretch.
-    if [ -n "$SAMPLE" ] && [[ " $taken " != *" settle "* ]] && grep -q '"phase":"settle"' "$D/run.jsonl" 2>/dev/null; then
-        sleep 5
-        sample "$pid" 10 -mayDie -file "$D/sample-settle.txt" >/dev/null 2>&1 || true
-        taken="$taken settle"
-    fi
-    for ph in idle_before browse idle_after; do
-        if [[ " $taken " != *" $ph "* ]] && grep -q "\"phase\":\"$ph\"" "$D/run.jsonl" 2>/dev/null; then
-            vmmap --summary "$pid" > "$D/vmmap-$ph.txt" 2>/dev/null || true
-            [ -n "$PROFILE" ] && malloc_history "$pid" -allBySize > "$D/mh-$ph.txt" 2>/dev/null || true
-            taken="$taken $ph"
+    for pair in settle:idle browse:after_browse idle_after:closed; do
+        ph=${pair%%:*}; name=${pair##*:}
+        if [[ " $taken " != *" $name "* ]] && grep -q "\"phase\":\"$ph\"" "$D/run.jsonl" 2>/dev/null; then
+            taken="$taken $name"
+            if [ "$name" = idle ] && [ -n "$SAMPLE" ]; then
+                sleep 5
+                sample "$pid" 10 -mayDie -file "$D/sample-$name.txt" >/dev/null 2>&1 || true
+                sleep 5
+            else
+                sleep 20
+            fi
+            vmmap --summary "$pid" > "$D/vmmap-$name.txt" 2>/dev/null || true
+            [ -n "$PROFILE" ] && malloc_history "$pid" -allBySize > "$D/mh-$name.txt" 2>/dev/null || true
         fi
     done
     sleep 1
@@ -105,10 +111,10 @@ done
 pkill -f "$REMOTE/out/[B]irdsong.app/" 2>/dev/null || true
 REMOTE_SCRIPT
     mkdir -p "$OUT/vmmap"
-    rsync -a "$HOST:$REMOTE/sample-settle.txt" "$OUT/vmmap/$LABEL-$i-idle.sample.txt" 2>/dev/null || true
-    for ph in idle_before browse idle_after; do
-        rsync -a "$HOST:$REMOTE/vmmap-$ph.txt" "$OUT/vmmap/$LABEL-$i-$ph.txt" 2>/dev/null || true
-        rsync -a "$HOST:$REMOTE/mh-$ph.txt" "$OUT/vmmap/$LABEL-$i-$ph.malloc.txt" 2>/dev/null || true
+    rsync -a "$HOST:$REMOTE/sample-idle.txt" "$OUT/vmmap/$LABEL-$i-idle.sample.txt" 2>/dev/null || true
+    for name in idle after_browse closed; do
+        rsync -a "$HOST:$REMOTE/vmmap-$name.txt" "$OUT/vmmap/$LABEL-$i-$name.txt" 2>/dev/null || true
+        rsync -a "$HOST:$REMOTE/mh-$name.txt" "$OUT/vmmap/$LABEL-$i-$name.malloc.txt" 2>/dev/null || true
     done
     ssh "$HOST" "cat \"\$HOME/$REMOTE/run.jsonl\" 2>/dev/null" | sed "s/^{/{\"label\":\"$LABEL\",\"run\":$i,/" | tee -a "$OUT/$LABEL.jsonl"
 done
