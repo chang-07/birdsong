@@ -68,12 +68,26 @@ impl ParsedEmail {
 }
 
 pub fn parse(data: &[u8]) -> ParsedEmail {
+    parse_with(data, false)
+}
+
+/// Header that carries an attachment's size in a message rebuilt from BODYSTRUCTURE,
+/// where the attachment's own body was left on the server.
+pub const LEAN_SIZE_HEADER: &str = "X-Birdsong-Size";
+
+/// Parses a message rebuilt by the IMAP client from only its text parts. Attachments
+/// there have empty bodies, so their sizes come from [`LEAN_SIZE_HEADER`].
+pub fn parse_lean(data: &[u8]) -> ParsedEmail {
+    parse_with(data, true)
+}
+
+fn parse_with(data: &[u8], lean: bool) -> ParsedEmail {
     let (header_bytes, _) = split_headers_and_body(data);
     let mut email = ParsedEmail { headers: parse_headers(header_bytes), ..Default::default() };
 
     let parsed = MessageParser::default().parse(data);
     if let Some(msg) = &parsed {
-        let mut walk = Walk { msg, attachments: Vec::new(), html: None, depth: 0 };
+        let mut walk = Walk { msg, attachments: Vec::new(), html: None, depth: 0, lean };
         email.text = walk.extract(0);
         email.attachments = walk.attachments;
         email.html = walk.html;
@@ -103,6 +117,13 @@ struct Walk<'a, 'b> {
     attachments: Vec<Attachment>,
     html: Option<String>,
     depth: usize,
+    lean: bool,
+}
+
+fn lean_size(part: &mail_parser::MessagePart) -> Option<i64> {
+    // The rebuild strips any the sender wrote and appends its own; take the last regardless.
+    let h = part.headers.iter().rev().find(|h| h.name.as_str().eq_ignore_ascii_case(LEAN_SIZE_HEADER))?;
+    h.value.as_text()?.trim().parse().ok()
 }
 
 const MAX_DEPTH: usize = 32;
@@ -130,7 +151,11 @@ impl Walk<'_, '_> {
                         self.attachments.push(Attachment {
                             filename: name,
                             mime_type: mime_type(child),
-                            size: i64::try_from(child.contents().len()).unwrap_or(i64::MAX),
+                            size: self
+                                .lean
+                                .then(|| lean_size(child))
+                                .flatten()
+                                .unwrap_or_else(|| i64::try_from(child.contents().len()).unwrap_or(i64::MAX)),
                             ..Default::default()
                         });
                         continue;

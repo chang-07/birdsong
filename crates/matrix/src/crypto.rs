@@ -157,6 +157,12 @@ impl SyncSlice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoomKey {
+    pub room_id: String,
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ImportResult {
     pub imported: usize,
@@ -194,6 +200,15 @@ where
     R::try_from_http_response(http).map_err(|e| anyhow::anyhow!("unexpected response: {e:?}"))
 }
 
+/// The crypto store with the crate's low-memory settings: by default it allows a
+/// pool of four connections per physical core (72 on an 18-core Mac), each with a
+/// 2 MB page cache and a 10 MB WAL limit. This is one account's E2EE keys, read and
+/// written by one sync loop, so one connection per core, a 500 KB cache and a 2 MB
+/// WAL limit are plenty.
+async fn open_store(dir: &Path, passphrase: Option<&str>) -> Result<SqliteCryptoStore, matrix_sdk_sqlite::OpenStoreError> {
+    SqliteCryptoStore::open_with_config(&matrix_sdk_sqlite::SqliteStoreConfig::with_low_memory_config(dir).passphrase(passphrase)).await
+}
+
 pub async fn store_device_id(dir: &Path) -> Option<String> {
     let path = dir.join(STORE_FILE);
     if !path.is_file() {
@@ -202,7 +217,7 @@ pub async fn store_device_id(dir: &Path) -> Option<String> {
     let dir = dir.to_path_buf();
     let opened = guarded("open store", async move {
         let pass = store_passphrase(&dir)?;
-        Ok(SqliteCryptoStore::open(&dir, pass.as_deref()).await?)
+        Ok(open_store(&dir, pass.as_deref()).await?)
     })
     .await
     .ok()?;
@@ -232,7 +247,7 @@ impl Crypto {
         let device = device_id.to_string();
         let machine: OlmMachine = guarded("open", async move {
             let pass = store_passphrase(&d)?;
-            let store = SqliteCryptoStore::open(&d, pass.as_deref()).await?;
+            let store = open_store(&d, pass.as_deref()).await?;
             Ok(OlmMachineBuilder::new(&u, device.as_str().into()).with_crypto_store(store).build().await?)
         })
         .await?;
@@ -257,31 +272,43 @@ impl Crypto {
         self.machine.device_id().to_string()
     }
 
-    pub async fn receive(&self, slice: SyncSlice) {
+    pub async fn receive(&self, slice: SyncSlice) -> HashSet<RoomKey> {
         let count = slice.to_device_events.len();
-        cryptolog::write(&format!(
-            "sync: toDevice={count} changed={} otk={:?}",
-            slice.changed_devices.len(),
-            slice.one_time_key_counts
-        ));
-        if let Err(e) = self.receive_events(&slice, slice.to_device_events.clone(), true).await {
-            cryptolog::write(&format!("receiveSyncChanges failed: {e:#}"));
-            let mut salvaged = 0;
-            for (i, event) in slice.to_device_events.iter().enumerate() {
-                match self.receive_events(&slice, vec![event.clone()], i == 0).await {
-                    Ok(()) => salvaged += 1,
-                    Err(e) => {
-                        let kind = event.get("type").and_then(Value::as_str).unwrap_or("?");
-                        cryptolog::write(&format!("POISON event type={kind}: {e:#}"));
+        // An empty long-poll returns every 30 s; logging those filled crypto.log
+        // (about 1 MB a day) with nothing.
+        if count > 0 || !slice.changed_devices.is_empty() {
+            cryptolog::write(&format!(
+                "sync: toDevice={count} changed={} otk={:?}",
+                slice.changed_devices.len(),
+                slice.one_time_key_counts
+            ));
+        }
+        let mut keys = HashSet::new();
+        match self.receive_events(&slice, slice.to_device_events.clone(), true).await {
+            Ok(k) => keys.extend(k),
+            Err(e) => {
+                cryptolog::write(&format!("receiveSyncChanges failed: {e:#}"));
+                let mut salvaged = 0;
+                for (i, event) in slice.to_device_events.iter().enumerate() {
+                    match self.receive_events(&slice, vec![event.clone()], i == 0).await {
+                        Ok(k) => {
+                            salvaged += 1;
+                            keys.extend(k);
+                        }
+                        Err(e) => {
+                            let kind = event.get("type").and_then(Value::as_str).unwrap_or("?");
+                            cryptolog::write(&format!("POISON event type={kind}: {e:#}"));
+                        }
                     }
                 }
+                cryptolog::write(&format!("salvaged {salvaged} of {count} to-device events"));
             }
-            cryptolog::write(&format!("salvaged {salvaged} of {count} to-device events"));
         }
         self.drain_outgoing().await;
+        keys
     }
 
-    async fn receive_events(&self, slice: &SyncSlice, events: Vec<Value>, with_state: bool) -> anyhow::Result<()> {
+    async fn receive_events(&self, slice: &SyncSlice, events: Vec<Value>, with_state: bool) -> anyhow::Result<Vec<RoomKey>> {
         let mut raw = Vec::with_capacity(events.len());
         for e in events {
             raw.push(Raw::from_json(serde_json::value::to_raw_value(&e)?));
@@ -312,10 +339,18 @@ impl Crypto {
             unused_fallback_keys: fallback.as_deref(),
             next_batch_token: Some(slice.next_batch.clone()),
         };
-        guarded("receive", async { Ok(self.machine.receive_sync_changes(changes, &settings()).await.map(|_| ())?) }).await
+        guarded("receive", async {
+            let (_, keys) = self.machine.receive_sync_changes(changes, &settings()).await?;
+            Ok(keys.into_iter().map(|k| RoomKey { room_id: k.room_id.to_string(), session_id: k.session_id }).collect())
+        })
+        .await
     }
 
     pub async fn decrypt(&self, event: &Value, room_id: &str) -> Option<Value> {
+        self.decrypt_logged(event, room_id, true).await
+    }
+
+    pub async fn decrypt_logged(&self, event: &Value, room_id: &str, log: bool) -> Option<Value> {
         let attempt = guarded("decrypt", async {
             let raw: Raw<EncryptedEvent> = Raw::from_json(serde_json::value::to_raw_value(event)?);
             let room = RoomId::parse(room_id)?;
@@ -332,7 +367,9 @@ impl Crypto {
         match attempt {
             Ok(v) => Some(v),
             Err(e) => {
-                cryptolog::write(&format!("decrypt failed in {room_id}: {e:#}"));
+                if log {
+                    cryptolog::write(&format!("decrypt failed in {room_id}: {e:#}"));
+                }
                 let session = event
                     .get("content")
                     .and_then(|c| c.get("session_id"))
@@ -368,7 +405,9 @@ impl Crypto {
         let _g = self.outgoing.lock().await;
         match guarded("outgoingRequests", async { Ok(self.machine.outgoing_requests().await?) }).await {
             Ok(requests) => {
-                cryptolog::write(&format!("outgoing requests: {}", requests.len()));
+                if !requests.is_empty() {
+                    cryptolog::write(&format!("outgoing requests: {}", requests.len()));
+                }
                 for r in &requests {
                     self.send(r).await;
                 }

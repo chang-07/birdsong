@@ -20,14 +20,18 @@ const LIVE_PASS: i64 = 20;
 const PAGE: i64 = 200;
 const HIGH_WATER: &str = "high_water";
 const DEBOUNCE: Duration = Duration::from_millis(250);
-const SAFETY_POLL: Duration = Duration::from_secs(15);
+/// With the kqueue watch armed, new rows wake the loop within `DEBOUNCE`; this poll
+/// only covers a watch gone stale (Messages recreating chat.db-wal) until the next
+/// re-arm, so it can be slow.
+const SAFETY_POLL: Duration = Duration::from_secs(30);
 const RECEIPT_WINDOW_MS: i64 = 3 * 24 * 3600 * 1000;
 const ATTACH_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct SyncState {
     last_row_id: HashMap<String, i64>,
-    last_tapback: HashMap<String, i64>,
+    tapback_hw: i64,
+    tapback_chats: HashSet<String>,
     reactions: HashMap<String, HashMap<String, BTreeMap<String, String>>>,
     receipts: HashMap<String, (i64, i64)>,
     fingerprint: Option<(i64, i64)>,
@@ -46,6 +50,18 @@ struct Inner {
     backfill_chats: i64,
     state: Mutex<SyncState>,
     avatars: Arc<AvatarDirectory>,
+    db: Mutex<Option<Held>>,
+}
+
+struct Held {
+    conn: Connection,
+    file: (u64, u64),
+    version: Option<i64>,
+}
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 pub struct IMessageConnector {
@@ -68,6 +84,7 @@ impl IMessageConnector {
                 backfill_chats,
                 state: Mutex::new(SyncState::default()),
                 avatars: AvatarDirectory::shared(),
+                db: Mutex::new(None),
             }),
             poll_interval,
             kick: Arc::new(Notify::new()),
@@ -87,6 +104,19 @@ impl IMessageConnector {
 
     pub fn reader(&self) -> &Reader {
         &self.inner.reader
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_backfill(mut self, chats: i64) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.backfill_chats = chats;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_blocking(&self, ctx: &Context, per_chat: i64) -> anyhow::Result<usize> {
+        self.inner.sync(ctx, per_chat)
     }
 
     #[cfg(test)]
@@ -122,25 +152,55 @@ impl IMessageConnector {
 
 impl Inner {
     fn sync(&self, ctx: &Context, per_chat: i64) -> anyhow::Result<usize> {
-        let db = self.reader.open()?;
-        let print = Reader::fingerprint(&db)?;
+        let mut slot = self.db.lock();
+        let file = file_identity(self.reader.path());
+        if slot.as_ref().is_some_and(|h| Some(h.file) != file) {
+            *slot = None;
+            let mut st = self.state.lock();
+            st.fingerprint = None;
+            st.tapback_hw = 0;
+            st.tapback_chats.clear();
+            st.reactions.clear();
+        }
+        let held = match slot.as_mut() {
+            Some(h) => h,
+            None => {
+                let conn = self.reader.open()?;
+                slot.insert(Held { conn, file: file.unwrap_or_default(), version: None })
+            }
+        };
+        let result = self.sync_with(ctx, held, per_chat);
+        if result.is_err() {
+            *slot = None;
+        }
+        result
+    }
+
+    fn sync_with(&self, ctx: &Context, held: &mut Held, per_chat: i64) -> anyhow::Result<usize> {
+        let db = &held.conn;
+        let version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if held.version == Some(version) && self.state.lock().fingerprint.is_some() {
+            return Ok(0);
+        }
+        let print = Reader::fingerprint(db)?;
         let mut delivered = 0;
         let mut failure = None;
         if self.state.lock().fingerprint != Some(print) {
             let names = self.reader.contacts();
             let high_water = ctx.cursor(HIGH_WATER).and_then(|v| v.parse::<i64>().ok());
-            let chats = Reader::chats_in(&db, &names, self.backfill_chats)?;
-            self.register_avatars(&names, &chats);
-            for chat in &chats {
-                match self.sync_chat(ctx, &db, &names, chat, per_chat, high_water) {
+            let chats = Reader::recent_chats(db, &names, None, self.backfill_chats)?;
+            let listed: Vec<Chat> = chats.iter().map(|(c, _)| c.clone()).collect();
+            self.register_avatars(&names, &listed);
+            for (chat, top) in &chats {
+                match self.sync_chat(ctx, db, &names, chat, *top, per_chat, high_water) {
                     Ok(n) => delivered += n,
                     Err(e) => {
                         failure.get_or_insert(e);
                     }
                 }
-                self.apply_tapbacks(ctx, &db, &chat.guid);
             }
-            self.apply_unread(ctx, &chats);
+            self.apply_tapbacks(ctx, db, &listed, print.0);
+            self.apply_unread(ctx, &listed);
             if failure.is_none() {
                 if high_water != Some(print.0) {
                     ctx.set_cursor(HIGH_WATER, &print.0.to_string());
@@ -148,24 +208,30 @@ impl Inner {
                 self.state.lock().fingerprint = Some(print);
             }
         }
-        self.apply_receipts(ctx, &db);
+        self.apply_receipts(ctx, db);
         match failure {
             Some(e) => Err(e),
-            None => Ok(delivered),
+            None => {
+                held.version = Some(version);
+                Ok(delivered)
+            }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_chat(
         &self,
         ctx: &Context,
         db: &Connection,
         names: &ContactBook,
         chat: &Chat,
+        top: i64,
         per_chat: i64,
         high_water: Option<i64>,
     ) -> anyhow::Result<usize> {
         let mut delivered = 0;
         let mut after = match (self.chat_cursor(ctx, &chat.guid), high_water) {
+            (Some(cursor), _) if cursor >= top => return Ok(0),
             (Some(cursor), _) => cursor,
             (None, seen) => {
                 let newest = Reader::page_in(db, names, &chat.guid, 0, per_chat, true)?;
@@ -189,7 +255,7 @@ impl Inner {
                 break;
             }
         }
-        self.save_cursor(ctx, &chat.guid, after);
+        self.save_cursor(ctx, &chat.guid, after.max(top));
         Ok(delivered)
     }
 
@@ -299,16 +365,49 @@ impl Inner {
         ctx.receipts(&fresh);
     }
 
-    fn apply_tapbacks(&self, ctx: &Context, db: &Connection, chat_guid: &str) {
-        let after = self.state.lock().last_tapback.get(chat_guid).copied().unwrap_or(0);
-        let Ok(events) = Reader::tapbacks_in(db, chat_guid, after) else { return };
-        let Some(last) = events.last().map(|e| e.row_id) else { return };
+    fn apply_tapbacks(&self, ctx: &Context, db: &Connection, chats: &[Chat], top: i64) {
+        let (hw, tracking, fresh): (i64, bool, Vec<String>) = {
+            let st = self.state.lock();
+            let fresh = chats.iter().filter(|c| !st.tapback_chats.contains(&c.guid)).map(|c| c.guid.clone()).collect();
+            (st.tapback_hw, !st.tapback_chats.is_empty(), fresh)
+        };
+        if hw < top && !tracking {
+            self.state.lock().tapback_hw = top;
+        } else if hw < top
+            && let Ok(events) = Reader::tapbacks_between(db, hw, top)
+        {
+            let mut by_chat: BTreeMap<String, Vec<super::Tapback>> = BTreeMap::new();
+            {
+                let st = self.state.lock();
+                for (chat, e) in events {
+                    if st.tapback_chats.contains(&chat) {
+                        by_chat.entry(chat).or_default().push(e);
+                    }
+                }
+            }
+            for (chat, events) in by_chat {
+                self.apply_tapback_events(ctx, &chat, &events);
+            }
+            self.state.lock().tapback_hw = top;
+        }
+        for guid in fresh {
+            if let Ok(events) = Reader::tapbacks_in(db, &guid, 0, top) {
+                self.apply_tapback_events(ctx, &guid, &events);
+                self.state.lock().tapback_chats.insert(guid);
+            }
+        }
+    }
+
+    fn apply_tapback_events(&self, ctx: &Context, chat_guid: &str, events: &[super::Tapback]) {
+        if events.is_empty() {
+            return;
+        }
         let mut updates: Vec<(String, Vec<String>)> = Vec::new();
         {
             let mut st = self.state.lock();
             let state = st.reactions.entry(chat_guid.to_string()).or_default();
             let mut touched: HashSet<String> = HashSet::new();
-            for e in &events {
+            for e in events {
                 let slot = format!("{}#{}", e.actor, e.kind.rem_euclid(1000));
                 match tapback_emoji(e.kind, &e.emoji).filter(|_| e.kind < 3000) {
                     Some(emoji) => {
@@ -326,7 +425,6 @@ impl Inner {
                 let emojis = state.get(&target).map(|s| s.values().cloned().collect()).unwrap_or_default();
                 updates.push((target, emojis));
             }
-            st.last_tapback.insert(chat_guid.to_string(), last);
         }
         for (target, emojis) in updates {
             ctx.react(&target, &emojis);

@@ -2,7 +2,10 @@ mod accounts;
 mod assistant;
 mod agent;
 mod avatar;
+mod bubble;
 mod background;
+#[cfg(feature = "bench")]
+mod bench;
 mod calendar;
 mod companion;
 mod components;
@@ -10,6 +13,9 @@ mod embeds;
 #[cfg(feature = "snapshot")]
 mod fixtures;
 mod format;
+#[cfg(test)]
+mod footprint;
+mod image_lru;
 mod keymap;
 mod keys;
 mod media;
@@ -28,6 +34,8 @@ mod shortcuts;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod sources;
+mod spaces;
+mod spaces_ui;
 mod theme;
 mod workspace;
 mod zoom;
@@ -83,7 +91,7 @@ fn alert(title: &str, message: &str) {
 }
 
 fn boot() -> anyhow::Result<Booted> {
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().thread_name("birdsong-sync").build()?;
+    let rt = birdsong_core::runtime::build("birdsong-sync")?;
     let support = paths::support_dir();
     storage::ensure_private_dir(&support)?;
     let store = Arc::new(Store::open(paths::database())?);
@@ -96,7 +104,7 @@ fn boot() -> anyhow::Result<Booted> {
     {
         tracing::warn!("{n} sends were interrupted by the last quit and marked failed");
     }
-    let (engine, events) = Engine::new(store, rt.handle().clone(), Box::new(factory));
+    let (engine, events) = Engine::new(store.clone(), rt.handle().clone(), Box::new(factory));
     for account in &config.accounts {
         if let Err(e) = engine.register(account) {
             tracing::warn!("skipping {}: {e:#}", account.label);
@@ -106,10 +114,18 @@ fn boot() -> anyhow::Result<Booted> {
         tracing::warn!("Birdsong agent chat unavailable: {e:#}");
     }
     engine.start_all();
+    let upkeep = store.clone();
     rt.spawn(async move {
         loop {
             let dir = paths::support_dir();
-            if let Err(e) = tokio::task::spawn_blocking(move || storage::maintain(&dir)).await {
+            let store = upkeep.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                storage::maintain(&dir);
+                if let Err(e) = store.maintain() {
+                    tracing::warn!("database upkeep failed: {e}");
+                }
+            });
+            if let Err(e) = done.await {
                 tracing::warn!("cache cleanup failed: {e}");
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
@@ -192,6 +208,7 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         shortcuts::bind_keys(cx);
+        spaces_ui::bind_keys(cx);
         cx.set_menus(vec![Menu {
             name: "Birdsong".into(),
             items: vec![
@@ -214,6 +231,10 @@ fn main() {
                 MenuItem::action("Zoom In", keymap::ZoomIn),
                 MenuItem::action("Zoom Out", keymap::ZoomOut),
                 MenuItem::action("Actual Size", keymap::ActualSize),
+                MenuItem::separator(),
+                MenuItem::action("Next Workspace", keymap::NextSpace),
+                MenuItem::action("Previous Workspace", keymap::PrevSpace),
+                MenuItem::action("Edit Workspaces…", keymap::EditSpaces),
             ],
             disabled: false,
         }]);
@@ -261,6 +282,10 @@ fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
         #[cfg(feature = "snapshot")]
         if first && let Ok(dir) = std::env::var("BIRDSONG_SNAPSHOT_DIR") {
             snapshot::run(dir.into(), window.window_handle(), view.clone(), model.clone(), cx);
+        }
+        #[cfg(feature = "bench")]
+        if first && let Ok(out) = std::env::var("BIRDSONG_BENCH_OUT") {
+            bench::run(out.into(), window.window_handle(), model.clone(), cx);
         }
         let _ = first;
         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))

@@ -7,7 +7,7 @@ use crate::zoom::px;
 use gpui_kit::prelude::*;
 
 use crate::keymap::{KeyBindings, ShortcutAction};
-use crate::model::{Mode, Model, Tab};
+use crate::model::{Mode, Model};
 use crate::sources::SourceInfo;
 use crate::theme::Theme;
 
@@ -36,7 +36,9 @@ pub enum Command {
     Open(String),
     OpenChat(String),
     OpenSession(String),
-    Tab(Tab),
+    Space(String),
+    EditSpaces,
+    NewSpace,
     Filter(FeedFilter),
     Approvals,
     ToggleSidebar,
@@ -101,9 +103,14 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
     let pending = m.pending_outbox().count();
     out.extend([
         e("New ask".into(), hint(cx, S::NewAsk), Command::NewAsk),
-        e("Go to Inbox".into(), hint(cx, S::Inbox), Command::Tab(Tab::Inbox)),
-        e("Go to Chats".into(), String::new(), Command::Tab(Tab::Chats)),
-        e("Go to Mail".into(), String::new(), Command::Tab(Tab::Mail)),
+    ]);
+    out.extend(m.spaces.list().iter().enumerate().map(|(i, s)| {
+        let keys = ShortcutAction::workspace(i).map(|a| hint(cx, a)).unwrap_or_default();
+        e(format!("Go to {}", s.name), keys, Command::Space(s.id.clone()))
+    }));
+    out.extend([
+        e("Edit workspaces".into(), String::new(), Command::EditSpaces),
+        e("New workspace".into(), String::new(), Command::NewSpace),
         e("Go to Calendar".into(), hint(cx, S::Calendar), Command::Calendar),
         e(
             "Drafts to approve".into(),

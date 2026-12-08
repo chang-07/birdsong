@@ -1,27 +1,22 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use birdsong_core::{
     AccountKind, AccountStatus, Conversation, ConnectorState, Engine, EngineEvent, FeedFilter, FeedItem, FeedQuery,
-    Message, OutboxItem, OutboxStatus, SearchHit, Store, now_millis,
+    Message, OutboxItem, OutboxStatus, SearchHit, Store, ThreadPage, now_millis,
 };
 use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::sources::SourceInfo;
+use crate::spaces::{Members, Spaces};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     Inbox,
     Assistant,
     Calendar,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab {
-    Inbox,
-    Chats,
-    Mail,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +48,11 @@ pub struct PendingSend {
 const PENDING_ECHO_SLACK: i64 = 5_000;
 const PENDING_LINGER: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Messages loaded when a conversation opens, and per step when the reader
+/// scrolls back past them. A long chat holds thousands; one screen shows a few
+/// dozen.
+pub const THREAD_PAGE: usize = 200;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Swipe {
     pub id: String,
@@ -61,12 +61,10 @@ pub struct Swipe {
 }
 
 #[derive(Default)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     items: Vec<FeedItem>,
     companion: Option<(String, i64)>,
-    inbox_count: usize,
-    chats_unread: usize,
-    mail_unread: usize,
+    badges: Vec<(String, usize)>,
     unread_total: i64,
 }
 
@@ -74,16 +72,20 @@ pub struct Model {
     pub engine: Arc<Engine>,
     pub store: Arc<Store>,
     pub mode: Mode,
-    pub tab: Tab,
+    pub spaces: Spaces,
     pub filter: FeedFilter,
     pub account_filter: Option<String>,
     pub items: Vec<FeedItem>,
-    pub inbox_count: usize,
-    pub chats_unread: usize,
-    pub mail_unread: usize,
+    pub badges: Vec<(String, usize)>,
     pub unread_total: i64,
     pub selected: Option<String>,
+    /// The open conversation and the newest of its messages, oldest first. Older
+    /// ones load a page at a time as the reader scrolls up (`load_older`).
     pub thread: Option<(Conversation, Vec<Message>)>,
+    /// How many messages the open conversation holds, loaded or not.
+    pub thread_total: usize,
+    older_gen: u64,
+    older_loading: bool,
     pub search: String,
     pub hits: Vec<SearchHit>,
     pub statuses: Vec<AccountStatus>,
@@ -100,9 +102,12 @@ pub struct Model {
     pub swipe: Option<Swipe>,
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
+    engine_reload: EngineReload,
     selection_gen: u64,
     search_gen: u64,
     loaded: bool,
+    space_selection: std::collections::HashMap<String, String>,
+    reselect: bool,
 }
 
 impl EventEmitter<ModelEvent> for Model {}
@@ -154,16 +159,17 @@ impl Model {
             engine,
             store,
             mode: Mode::Inbox,
-            tab: Tab::Inbox,
+            spaces: crate::spaces::load(),
             filter: FeedFilter::All,
             account_filter: None,
             items: vec![],
-            inbox_count: 0,
-            chats_unread: 0,
-            mail_unread: 0,
+            badges: vec![],
             unread_total: 0,
             selected: None,
             thread: None,
+            thread_total: 0,
+            older_gen: 0,
+            older_loading: false,
             search: String::new(),
             hits: vec![],
             outbox: vec![],
@@ -179,9 +185,12 @@ impl Model {
             pending_seq: 0,
             swipe: None,
             reload_gen: 0,
+            engine_reload: EngineReload::Idle,
             selection_gen: 0,
             search_gen: 0,
             loaded: false,
+            space_selection: std::collections::HashMap::new(),
+            reselect: false,
         };
         m.reload(cx);
         m.load_outbox(cx);
@@ -193,45 +202,92 @@ impl Model {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.engine_reload = EngineReload::Idle;
+        self.start_reload(true, false, cx);
+    }
+
+    fn reload_for_engine(&mut self, thread: bool, cx: &mut Context<Self>) {
+        match self.engine_reload {
+            EngineReload::Idle => self.start_reload(thread, true, cx),
+            EngineReload::Running { queued } => {
+                self.engine_reload = EngineReload::Running { queued: Some(queued.unwrap_or(false) || thread) };
+            }
+        }
+    }
+
+    fn start_reload(&mut self, thread: bool, from_engine: bool, cx: &mut Context<Self>) {
+        if from_engine {
+            self.engine_reload = EngineReload::Running { queued: None };
+        }
         self.reload_gen += 1;
         let generation = self.reload_gen;
         let store = self.store.clone();
-        let (filter, account, tab, selected) = (self.filter, self.account_filter.clone(), self.tab, self.selected.clone());
-        let task = cx.background_executor().spawn(async move { compute(&store, filter, account, tab, selected) });
+        let (filter, account, spaces, selected) = (self.filter, self.account_filter.clone(), self.spaces.clone(), self.selected.clone());
+        let task = cx.background_executor().spawn(async move { compute(&store, filter, account, &spaces, selected) });
         cx.spawn(async move |this, cx| {
             let snap = task.await;
             let _ = this.update(cx, |m, cx| {
                 if m.reload_gen != generation {
                     return;
                 }
-                match snap {
-                    Ok(s) => m.apply(s, cx),
-                    Err(e) => m.error = Some(e.to_string()),
+                let changed = match snap {
+                    Ok(s) => m.apply(s, thread, cx),
+                    Err(e) => {
+                        m.error = Some(e.to_string());
+                        true
+                    }
+                };
+                // Most engine events touch nothing on screen; redraw only when
+                // the snapshot differs (thread loads notify for themselves).
+                if changed {
+                    cx.notify();
                 }
-                cx.notify();
+                if from_engine
+                    && let EngineReload::Running { queued } = std::mem::replace(&mut m.engine_reload, EngineReload::Idle)
+                    && let Some(thread) = queued
+                {
+                    m.start_reload(thread, true, cx);
+                }
             });
         })
         .detach();
     }
 
-    fn apply(&mut self, s: Snapshot, cx: &mut Context<Self>) {
+    /// Take a fresh feed snapshot; whether anything it shows changed.
+    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) -> bool {
         let first_load = !self.loaded;
         self.loaded = true;
-        if self.items != s.items {
+        let fresh_items = self.items != s.items;
+        let changed = first_load
+            || fresh_items
+            || self.badges != s.badges
+            || self.unread_total != s.unread_total
+            || self.companion != s.companion;
+        if fresh_items {
             self.items = s.items;
         }
-        self.inbox_count = s.inbox_count;
-        self.chats_unread = s.chats_unread;
-        self.mail_unread = s.mail_unread;
+        self.badges = s.badges;
         self.unread_total = s.unread_total;
         self.companion = s.companion;
-        if first_load && self.selected.is_none()
+        if std::mem::take(&mut self.reselect) {
+            let keep = self.selected.take().filter(|id| self.items.iter().any(|i| &i.conversation.id == id));
+            match keep.or_else(|| self.items.first().map(|i| i.conversation.id.clone())) {
+                Some(id) => self.select_with(&id, true, cx),
+                None => {
+                    self.selected = None;
+                    self.thread = None;
+                    cx.emit(ModelEvent::SelectionChanged { auto: true });
+                    return true;
+                }
+            }
+        } else if first_load && self.selected.is_none()
             && let Some(id) = self.items.first().map(|i| i.conversation.id.clone())
         {
             self.select_with(&id, true, cx);
-        } else if self.selected.is_some() {
+        } else if self.selected.is_some() && (thread || self.thread.is_none()) {
             self.load_selection(cx);
         }
+        changed
     }
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -249,27 +305,42 @@ impl Model {
         self.reply_to = None;
         self.attachments.clear();
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
+        self.forget_older();
         self.load_selection(cx);
         cx.emit(ModelEvent::SelectionChanged { auto });
         cx.notify();
     }
 
+    /// Drop any in-flight page of older messages, for when the thread it was
+    /// meant for is going away.
+    fn forget_older(&mut self) {
+        self.older_gen += 1;
+        self.older_loading = false;
+    }
+
+    /// (Re)load the open conversation: everything from the oldest message already
+    /// shown on, or its newest page when nothing is shown yet. Reloads for engine
+    /// events read a few hundred rows, however long the chat.
     fn load_selection(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             self.thread = None;
+            self.thread_total = 0;
             return;
         };
         self.selection_gen += 1;
         let generation = self.selection_gen;
         let store = self.store.clone();
-        let task = cx.background_executor().spawn(async move { store.conversation(&id) });
+        let from = self.thread.as_ref().filter(|(c, _)| c.id == id).and_then(|(_, msgs)| msgs.first()).map(|m| m.id.clone());
+        let task = cx.background_executor().spawn(async move { store.conversation_window(&id, from.as_deref(), THREAD_PAGE) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |m, cx| {
                 if m.selection_gen != generation {
                     return;
                 }
-                let next = result.ok().flatten();
+                let page = result.ok().flatten();
+                m.thread_total = page.as_ref().map_or(0, |p| p.total);
+                let next = page.map(|p| with_older(m.thread.as_ref(), p));
                 if m.thread != next {
                     m.thread = next;
                     cx.notify();
@@ -277,6 +348,53 @@ impl Model {
                 if m.reconcile_pending() {
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether the open conversation has messages older than those loaded.
+    pub fn has_older(&self) -> bool {
+        self.thread.as_ref().is_some_and(|(_, msgs)| self.thread_total > msgs.len())
+    }
+
+    /// Load the page of messages just before the oldest one shown, and put it in
+    /// front of the thread. Does nothing while a page is already on its way.
+    pub fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.older_loading || !self.has_older() {
+            return;
+        }
+        let Some((conv, Some(first))) = self.thread.as_ref().map(|(c, msgs)| (c.id.clone(), msgs.first().map(|m| m.id.clone()))) else {
+            return;
+        };
+        self.older_gen += 1;
+        self.older_loading = true;
+        let generation = self.older_gen;
+        let store = self.store.clone();
+        let (id, before) = (conv.clone(), first.clone());
+        let task = cx.background_executor().spawn(async move { store.messages_before(&id, &before, THREAD_PAGE) });
+        cx.spawn(async move |this, cx| {
+            let older = task.await;
+            let _ = this.update(cx, |m, cx| {
+                if m.older_gen != generation {
+                    return;
+                }
+                m.older_loading = false;
+                let Some((c, msgs)) = m.thread.as_mut() else { return };
+                // A reload may have replaced the thread meanwhile; the page only
+                // fits in front of the message it was fetched against.
+                if c.id != conv || msgs.first().map(|x| &x.id) != Some(&first) {
+                    return;
+                }
+                match older {
+                    Ok(older) if !older.is_empty() => {
+                        msgs.splice(0..0, older);
+                    }
+                    // Nothing older after all (deleted meanwhile): stop asking.
+                    Ok(_) => m.thread_total = msgs.len(),
+                    Err(e) => m.error = Some(format!("Couldn't load older messages: {e}")),
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -335,12 +453,91 @@ impl Model {
         .detach();
     }
 
-    pub fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub fn badge(&self, space_id: &str) -> usize {
+        self.badges.iter().find(|(id, _)| id == space_id).map_or(0, |(_, n)| *n)
+    }
+
+    pub fn show_space(&mut self, id: &str, cx: &mut Context<Self>) {
+        let switching = self.spaces.active_id() != id && self.spaces.get(id).is_some();
+        let reset = self.mode != Mode::Inbox || self.filter != FeedFilter::All || self.account_filter.is_some();
+        if !switching && !reset {
+            return;
+        }
         self.mode = Mode::Inbox;
-        self.tab = tab;
+        self.filter = FeedFilter::All;
         self.account_filter = None;
+        if switching {
+            let previous = self.spaces.active_id().to_string();
+            match self.selected.take() {
+                Some(sel) => self.space_selection.insert(previous, sel),
+                None => self.space_selection.remove(&previous),
+            };
+            self.spaces.activate(id);
+            crate::spaces::save(&self.spaces);
+            self.selected = self.space_selection.get(id).cloned();
+            self.reselect = true;
+        }
         self.reload(cx);
         cx.notify();
+    }
+
+    pub fn show_feed(&mut self, cx: &mut Context<Self>) {
+        let id = self.spaces.active_id().to_string();
+        self.show_space(&id, cx);
+    }
+
+    pub fn show_space_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(id) = self.spaces.nth(index).map(str::to_string) {
+            self.show_space(&id, cx);
+        }
+    }
+
+    pub fn step_space(&mut self, offset: isize, cx: &mut Context<Self>) {
+        if let Some(id) = self.spaces.step(offset).map(str::to_string) {
+            self.show_space(&id, cx);
+        }
+    }
+
+    pub fn edit_spaces(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Spaces) -> bool) {
+        let shape = |s: &Spaces| s.list().iter().map(|x| (x.id.clone(), x.members.clone(), x.needs_you)).collect::<Vec<_>>();
+        let (before, old_shape) = (self.spaces.active_id().to_string(), shape(&self.spaces));
+        if !f(&mut self.spaces) {
+            return;
+        }
+        crate::spaces::save(&self.spaces);
+        self.badges.retain(|(id, _)| self.spaces.get(id).is_some());
+        if self.spaces.active_id() != before {
+            self.space_selection.remove(&before);
+            self.selected = self.space_selection.get(self.spaces.active_id()).cloned();
+            self.reselect = true;
+        }
+        if self.reselect || shape(&self.spaces) != old_shape {
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn account_kinds(&self) -> Vec<(String, AccountKind)> {
+        self.statuses.iter().map(|s| (s.account.id.clone(), s.account.kind)).collect()
+    }
+
+    pub fn open_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        let listed = self.items.iter().any(|i| i.conversation.id == id);
+        if !listed && let Ok(Some(c)) = self.store.conversation_meta(id) {
+            match self.spaces.find_containing(&c.account_id, c.kind).map(str::to_string) {
+                Some(target) => self.show_space(&target, cx),
+                None => {
+                    self.filter = FeedFilter::All;
+                    self.account_filter = None;
+                }
+            }
+            self.reselect = false;
+        }
+        self.mode = Mode::Inbox;
+        self.select(id, cx);
+        if !listed {
+            self.reload(cx);
+        }
     }
 
     pub fn set_filter(&mut self, filter: FeedFilter, cx: &mut Context<Self>) {
@@ -628,7 +825,7 @@ impl Model {
         let store = self.store.clone();
         let task = cx.background_executor().spawn(async move {
             let _ = store.delete_stale_auto_drafts();
-            store.outbox(None)
+            store.outbox(Some(OutboxStatus::Pending))
         });
         cx.spawn(async move |this, cx| {
             let items = task.await.unwrap_or_default();
@@ -723,12 +920,7 @@ impl Model {
             FeedFilter::Unread => return "Unread".into(),
             FeedFilter::All => {}
         }
-        match self.tab {
-            Tab::Inbox => "Inbox",
-            Tab::Chats => "Chats",
-            Tab::Mail => "Mail",
-        }
-        .into()
+        self.spaces.current().map_or_else(|| "Inbox".into(), |s| s.name.clone())
     }
 
     pub fn live_summary(&self) -> (usize, usize) {
@@ -737,14 +929,15 @@ impl Model {
         (live, failing)
     }
 
-    fn on_engine(&mut self, changed: bool, cx: &mut Context<Self>) {
+    fn on_engine(&mut self, changed: Option<ChangedSet>, cx: &mut Context<Self>) {
         let statuses = crate::companion::statuses(&self.engine);
         if statuses != self.statuses {
             self.statuses = statuses;
             cx.notify();
         }
-        if changed {
-            self.reload(cx);
+        if let Some(set) = changed {
+            let thread = set.unscoped || self.selected.as_ref().is_some_and(|id| set.ids.contains(id));
+            self.reload_for_engine(thread, cx);
             self.load_outbox(cx);
             if self.is_searching() {
                 let q = std::mem::take(&mut self.search);
@@ -754,15 +947,47 @@ impl Model {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineReload {
+    Idle,
+    Running { queued: Option<bool> },
+}
+
+/// A freshly loaded window of a thread, keeping the older messages that were
+/// shown in front of it. A reload asked for everything from the oldest message
+/// shown at the time; a page of older messages that arrived since then would
+/// otherwise vanish again, and the reader's place with it.
+pub(crate) fn with_older(current: Option<&(Conversation, Vec<Message>)>, page: ThreadPage) -> (Conversation, Vec<Message>) {
+    let ThreadPage { conversation, mut messages, .. } = page;
+    if let Some((c, shown)) = current
+        && c.id == conversation.id
+        && let Some(first) = messages.first()
+        && let Some(k) = shown.iter().position(|m| m.id == first.id)
+        && let Some(older) = shown.get(..k)
+    {
+        messages.splice(0..0, older.iter().cloned());
+    }
+    (conversation, messages)
+}
+
+struct ChangedSet {
+    ids: HashSet<String>,
+    unscoped: bool,
+}
+
 async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent>, cx: &mut AsyncApp) {
     while let Some(first) = events.recv().await {
         let mut changed = false;
+        let mut unscoped = false;
         let mut statuses = Vec::new();
         let mut delivered = Vec::new();
         let mut take = |ev: EngineEvent, changed: &mut bool| match ev {
             EngineEvent::Changed(id) => {
                 *changed = true;
-                delivered.extend(id);
+                match id {
+                    Some(id) => delivered.push(id),
+                    None => unscoped = true,
+                }
             }
             EngineEvent::Status { account_id, state, detail } => statuses.push((account_id, state, detail)),
         };
@@ -775,8 +1000,9 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
             for (id, state, detail) in statuses.drain(..) {
                 m.engine.apply_status(&id, state, detail);
             }
-            m.on_engine(changed, cx);
             let ids = std::mem::take(&mut delivered);
+            let set = changed.then(|| ChangedSet { ids: ids.iter().cloned().collect(), unscoped });
+            m.on_engine(set, cx);
             crate::agent::delivered(&m.store, ids.clone(), cx);
             crate::notify::delivered(&m.store, ids, cx);
         });
@@ -786,55 +1012,63 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     }
 }
 
-fn compute(
+/// Conversations read for badges and the needs-you view, and the most a list shows.
+const FEED_SCAN: usize = 600;
+const FEED_SHOWN: usize = 400;
+
+pub(crate) fn compute(
     store: &Store,
     filter: FeedFilter,
     account: Option<String>,
-    tab: Tab,
+    spaces: &Spaces,
     selected: Option<String>,
 ) -> Result<Snapshot, birdsong_core::StoreError> {
     let now = now_millis();
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, limit: 600 })?;
-    let feed = if filter == FeedFilter::All && account.is_none() {
-        everything.clone()
-    } else {
-        store.feed(&FeedQuery { filter, account_id: account.clone(), limit: 600 })?
+    let (members, needs) = spaces.current().map_or((Members::All, false), |s| (s.members.clone(), s.needs_you));
+    let scope = match (&account, &members) {
+        (Some(_), _) | (None, Members::All) => None,
+        (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
     };
+    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?;
+    let badges = badges(spaces, &everything, now);
     let plain = filter == FeedFilter::All && account.is_none();
-    let mut shown: Vec<FeedItem> = match (tab, plain) {
-        (Tab::Inbox, true) => {
-            let mut v: Vec<FeedItem> = feed.iter().filter(|i| needs_you(i, now)).cloned().collect();
-            if let Some(sel) = &selected
-                && !v.iter().any(|i| &i.conversation.id == sel)
-                && let Some(kept) = feed.iter().find(|i| &i.conversation.id == sel)
-            {
-                v.push(kept.clone());
-                v.sort_by_key(|i| std::cmp::Reverse(i.conversation.last_activity));
-            }
-            v
-        }
-        (Tab::Chats, _) => feed.iter().filter(|i| i.conversation.kind != AccountKind::Email).cloned().collect(),
-        (Tab::Mail, _) => feed.iter().filter(|i| i.conversation.kind == AccountKind::Email).cloned().collect(),
-        (Tab::Inbox, false) => feed,
+    // Only the needs-you view filters after the query and so needs the longer
+    // scan; every other view shows the first FEED_SHOWN rows as they come.
+    let limit = if needs && plain { FEED_SCAN } else { FEED_SHOWN };
+    let feed = if plain && scope.is_none() {
+        everything
+    } else {
+        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: limit as i64 })?
     };
-    shown.truncate(400);
+    let mut shown: Vec<FeedItem> = if needs && plain {
+        // The selected conversation stays listed after it stops needing you, in
+        // its place by activity (the feed is already in that order).
+        feed.into_iter().filter(|i| needs_you(i, now) || selected.as_ref() == Some(&i.conversation.id)).collect()
+    } else {
+        feed
+    };
+    shown.truncate(FEED_SHOWN);
+    // Filtering in place keeps the buffer the whole scan was read into.
+    shown.shrink_to_fit();
     let companion = store
         .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
         .map(|c| (c.id, c.unread_count));
-    Ok(Snapshot {
-        companion,
-        inbox_count: everything.iter().filter(|i| needs_you(i, now)).count(),
-        chats_unread: everything
-            .iter()
-            .filter(|i| i.conversation.kind != AccountKind::Email && i.conversation.unread_count > 0)
-            .count(),
-        mail_unread: everything
-            .iter()
-            .filter(|i| i.conversation.kind == AccountKind::Email && i.conversation.unread_count > 0)
-            .count(),
-        unread_total: store.counts()?.unread,
-        items: shown,
-    })
+    Ok(Snapshot { companion, badges, unread_total: store.counts()?.unread, items: shown })
+}
+
+fn badges(spaces: &Spaces, items: &[FeedItem], now: i64) -> Vec<(String, usize)> {
+    spaces
+        .list()
+        .iter()
+        .map(|s| {
+            let n = items
+                .iter()
+                .filter(|i| s.members.contains(&i.conversation.account_id, i.conversation.kind))
+                .filter(|i| if s.needs_you { needs_you(i, now) } else { i.conversation.unread_count > 0 })
+                .count();
+            (s.id.clone(), n)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -882,6 +1116,85 @@ mod tests {
         );
         let later = [pending(2, "c", 10_100, PendingState::Sending)];
         assert!(echoed(&later, "c", &[message("m1", 10_050, true)], &["m1".into()]).is_empty());
+    }
+
+    fn seeded_store() -> Store {
+        let s = Store::in_memory().unwrap_or_else(|e| unreachable!("{e}"));
+        for (id, kind) in [("mail", AccountKind::Email), ("chat", AccountKind::Matrix), ("work", AccountKind::Matrix)] {
+            let a = birdsong_core::Account { id: id.into(), kind, label: id.into(), self_handle: "me".into(), color_hex: "#000000".into() };
+            assert!(s.upsert_account(&a).is_ok());
+        }
+        let now = now_millis();
+        let incoming = |n: i64, thread: &str, read: bool| birdsong_core::IncomingMessage {
+            external_id: format!("{thread}-{n}"),
+            thread_key: thread.into(),
+            thread_title: thread.into(),
+            sender_handle: "them".into(),
+            sent_at: now - 30 * 86_400_000 + n,
+            body: "hi".into(),
+            read,
+            ..Default::default()
+        };
+        let chats: Vec<_> = (0..650).map(|n| incoming(1_000 + n, &format!("chat{n}"), true)).collect();
+        assert!(s.ingest_batch("chat", AccountKind::Matrix, &chats).is_ok());
+        assert!(s.ingest_batch("mail", AccountKind::Email, &[incoming(1, "old-mail", false)]).is_ok());
+        assert!(s.ingest_batch("work", AccountKind::Matrix, &[incoming(2, "work-chat", false)]).is_ok());
+        s
+    }
+
+    fn shown(s: &Store, spaces: &Spaces) -> Vec<String> {
+        let snap = compute(s, FeedFilter::All, None, spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
+        snap.items.iter().map(|i| i.conversation.account_id.clone()).collect()
+    }
+
+    #[test]
+    fn workspaces_filter_by_account_set_before_the_cap() {
+        let s = seeded_store();
+        let mut spaces = Spaces::seeded();
+        assert!(spaces.activate("mail"));
+        assert_eq!(shown(&s, &spaces), ["mail"]);
+        assert!(spaces.activate("chats"));
+        let chats = shown(&s, &spaces);
+        assert_eq!(chats.len(), 400);
+        assert!(chats.iter().all(|a| a == "chat"));
+        let work = spaces.add("Work", Members::Accounts { ids: vec!["work".into(), "mail".into()] });
+        assert!(spaces.activate(&work));
+        assert_eq!(shown(&s, &spaces), ["work", "mail"]);
+        let snap = compute(&s, FeedFilter::All, None, &spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids: Vec<&str> = snap.badges.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids, ["inbox", "chats", "mail", work.as_str()]);
+        assert_eq!(snap.badges.iter().find(|(i, _)| i == "chats").map(|(_, n)| *n), Some(0));
+    }
+
+    fn conversation(id: &str) -> Conversation {
+        Conversation {
+            id: id.into(),
+            account_id: "a".into(),
+            kind: AccountKind::Matrix,
+            external_id: id.into(),
+            title: id.into(),
+            participants: vec![],
+            last_activity: 0,
+            unread_count: 0,
+            archived: false,
+            muted: false,
+        }
+    }
+
+    fn ids(t: &(Conversation, Vec<Message>)) -> Vec<&str> {
+        t.1.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_reload_keeps_older_pages_loaded_while_it_ran() {
+        let shown = (conversation("c"), vec![message("m1", 1, false), message("m2", 2, false), message("m3", 3, false)]);
+        // Asked for everything from m2 on, before m1 was paged in; m4 arrived.
+        let page = |c: &str| ThreadPage { conversation: conversation(c), messages: vec![message("m2", 2, false), message("m3", 3, true), message("m4", 4, false)], total: 4 };
+        let next = with_older(Some(&shown), page("c"));
+        assert_eq!(ids(&next), ["m1", "m2", "m3", "m4"]);
+        assert!(next.1.get(2).is_some_and(|m| m.outbound), "the reloaded copy wins");
+        assert_eq!(ids(&with_older(None, page("c"))), ["m2", "m3", "m4"]);
+        assert_eq!(ids(&with_older(Some(&shown), page("other"))), ["m2", "m3", "m4"]);
     }
 
     #[test]

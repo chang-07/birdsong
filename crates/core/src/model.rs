@@ -88,9 +88,26 @@ pub struct Message {
     pub outbound: bool,
     pub read: bool,
     pub attachments: Vec<Attachment>,
+    /// Filled only on the newest message of a thread load; `Store::message_html` has the rest.
     pub html: Option<String>,
     pub reactions: Vec<String>,
     pub receipt: Receipt,
+}
+
+/// Part of a conversation: a run of its newest messages, oldest first, and how
+/// many messages the conversation holds in all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadPage {
+    pub conversation: Conversation,
+    pub messages: Vec<Message>,
+    pub total: usize,
+}
+
+impl ThreadPage {
+    /// Whether the conversation has messages older than the ones loaded.
+    pub fn has_older(&self) -> bool {
+        self.total > self.messages.len()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
@@ -170,12 +187,13 @@ pub enum FeedFilter {
 pub struct FeedQuery {
     pub filter: FeedFilter,
     pub account_id: Option<String>,
+    pub account_ids: Option<Vec<String>>,
     pub limit: i64,
 }
 
 impl Default for FeedQuery {
     fn default() -> Self {
-        Self { filter: FeedFilter::All, account_id: None, limit: 200 }
+        Self { filter: FeedFilter::All, account_id: None, account_ids: None, limit: 200 }
     }
 }
 

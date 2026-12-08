@@ -23,6 +23,7 @@ const ZOOM_MAX: f32 = 8.;
 pub struct Media {
     pub original: PathBuf,
     pub path: PathBuf,
+    pub thumb: PathBuf,
     pub width: u32,
     pub height: u32,
 }
@@ -37,6 +38,11 @@ enum State {
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 static STATES: LazyLock<Mutex<HashMap<String, State>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Signalled whenever an attachment, link preview or avatar finishes loading, so the
+/// redraw loop below sleeps until there is something new to show.
+static REDRAW: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Loads that finish within this window share one redraw.
+const REDRAW_COALESCE: Duration = Duration::from_millis(100);
 static FAILED_AT: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -50,6 +56,13 @@ pub fn runtime() -> Option<&'static tokio::runtime::Handle> {
 
 fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    request_redraw();
+}
+
+/// Ask for the windows to be redrawn because cached media (attachments, link
+/// previews, avatars) changed. Cheap and callable from any thread.
+pub fn request_redraw() {
+    REDRAW.notify_one();
 }
 
 pub fn install(rt: tokio::runtime::Handle, cx: &mut App) {
@@ -61,15 +74,15 @@ pub fn install(rt: tokio::runtime::Handle, cx: &mut App) {
         KeyBinding::new("-", ViewerZoomOut, Some("ImageViewer")),
         KeyBinding::new("0", ViewerActualSize, Some("ImageViewer")),
     ]);
+    birdsong_local::AvatarDirectory::shared().set_listener(request_redraw);
+    // Event-driven: this used to wake every 250 ms for the life of the app, window or
+    // not. Now it sleeps until a load finishes, then waits briefly so a burst of loads
+    // costs one redraw.
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut last = (0, 0);
-        let mut ticks: u64 = 0;
         loop {
-            cx.background_executor().timer(Duration::from_millis(250)).await;
-            ticks += 1;
-            if ticks.is_multiple_of(20) {
-                crate::avatar::expire_misses();
-            }
+            REDRAW.notified().await;
+            cx.background_executor().timer(REDRAW_COALESCE).await;
             let now = (GENERATION.load(Ordering::Relaxed) ^ crate::embeds::generation().rotate_left(32), crate::avatar::generation());
             if now != last {
                 last = now;
@@ -168,11 +181,79 @@ fn prepare(original: PathBuf) -> anyhow::Result<Media> {
         }
         out
     };
-    let (width, height) = image::ImageReader::open(&path)?.with_guessed_format()?.into_dimensions()?;
+    let (width, height, _) = probe(&path).ok_or_else(|| anyhow::anyhow!("unreadable image"))?;
     if width == 0 || height == 0 {
         anyhow::bail!("empty image");
     }
-    Ok(Media { original, path, width, height })
+    let (bw, bh) = inline_box();
+    let thumb = thumbnail(&path, &thumbs_dir(), bw, bh, false).unwrap_or_else(|| path.clone());
+    Ok(Media { original, path, thumb, width, height })
+}
+
+fn inline_box() -> (u32, u32) {
+    ((INLINE_MAX.0 * 2.) as u32, (INLINE_MAX.1 * 2.) as u32)
+}
+
+fn thumbs_dir() -> PathBuf {
+    birdsong_matrix::media::cache_dir().join("thumbs")
+}
+
+fn probe(path: &Path) -> Option<(u32, u32, image::ImageFormat)> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let format = reader.format()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(
+        decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms),
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    );
+    Some(if turned { (h, w, format) } else { (w, h, format) })
+}
+
+pub fn thumb_size(w: u32, h: u32, max_w: u32, max_h: u32, cover: bool) -> Option<(u32, u32)> {
+    let (sw, sh) = (max_w as f64 / w.max(1) as f64, max_h as f64 / h.max(1) as f64);
+    let scale = if cover { sw.max(sh) } else { sw.min(sh) };
+    (scale < 0.75).then(|| (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1)))
+}
+
+fn decode_oriented(path: &Path) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+    img.apply_orientation(orientation);
+    Some(img)
+}
+
+pub fn thumbnail(src: &Path, dir: &Path, max_w: u32, max_h: u32, cover: bool) -> Option<PathBuf> {
+    let (w, h, format) = probe(src)?;
+    if format == image::ImageFormat::Gif {
+        return None;
+    }
+    let (tw, th) = thumb_size(w, h, max_w, max_h, cover)?;
+    let meta = std::fs::metadata(src).ok()?;
+    let stamp = format!("{}|{}|{:?}|{tw}x{th}", src.display(), meta.len(), meta.modified().ok());
+    let key = hex::encode(sha1::Digest::finalize(<sha1::Sha1 as sha1::Digest>::new_with_prefix(stamp.as_bytes())));
+    let (jpg, png) = (dir.join(format!("{key}.jpg")), dir.join(format!("{key}.png")));
+    if let Some(hit) = [&jpg, &png].into_iter().find(|p| p.is_file()) {
+        return Some(hit.clone());
+    }
+    let small = decode_oriented(src)?.thumbnail_exact(tw, th);
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let out = if small.color().has_alpha() {
+        small.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
+        png
+    } else {
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 88).encode_image(&small.to_rgb8()).ok()?;
+        jpg
+    };
+    birdsong_core::storage::ensure_private_dir(dir).ok()?;
+    birdsong_core::storage::write_private(&out, bytes.get_ref()).ok()?;
+    Some(out)
 }
 
 pub fn fit(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
@@ -216,7 +297,7 @@ fn inline_image(t: &Theme, id: SharedString, att: &Attachment) -> AnyElement {
                 .border_1()
                 .border_color(t.divider)
                 .cursor_pointer()
-                .child(img(m.path).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover))
+                .child(img(m.thumb).size_full().rounded(px(10.)).object_fit(ObjectFit::Cover))
                 .on_click(move |_, window, cx| open_viewer(att.clone(), media.clone(), window, cx))
                 .into_any_element()
         }
@@ -476,9 +557,61 @@ impl Render for ImageViewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, shows_body, suggested_filename};
+    #![allow(clippy::unwrap_used)]
+    use super::{decode_oriented, fit, probe, shows_body, suggested_filename, thumb_size, thumbnail};
     use birdsong_core::Attachment;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    fn photo(dir: &Path, w: u32, h: u32) -> PathBuf {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            let n = ((x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)) >> 13) as u8 & 15;
+            image::Rgb([(x * 255 / w) as u8 ^ n, (y * 255 / h) as u8, 128 + n])
+        });
+        let path = dir.join(format!("photo-{w}x{h}.jpg"));
+        img.save(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn thumbs_only_when_meaningfully_smaller() {
+        assert_eq!(thumb_size(4032, 3024, 920, 760, false), Some((920, 690)));
+        assert_eq!(thumb_size(800, 600, 920, 760, false), None);
+        assert_eq!(thumb_size(4000, 500, 640, 336, true), Some((2688, 336)));
+        assert_eq!(thumb_size(4000, 500, 640, 336, false), Some((640, 80)));
+    }
+
+    #[test]
+    fn writes_a_cached_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = photo(dir.path(), 2400, 1600);
+        let out = thumbnail(&src, &dir.path().join("thumbs"), 920, 760, false).unwrap();
+        assert!(out.extension().is_some_and(|e| e == "jpg"));
+        assert_eq!(probe(&out).map(|(w, h, _)| (w, h)), Some((920, 613)));
+        assert_eq!(thumbnail(&src, &dir.path().join("thumbs"), 920, 760, false), Some(out));
+        let small = photo(dir.path(), 600, 400);
+        assert_eq!(thumbnail(&small, &dir.path().join("thumbs"), 920, 760, false), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_inline_image_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = photo(dir.path(), 4032, 3024);
+        let t = std::time::Instant::now();
+        let full = decode_oriented(&src).unwrap().to_rgba8();
+        let full_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let thumb = thumbnail(&src, &dir.path().join("thumbs"), 920, 760, false).unwrap();
+        let make_ms = t.elapsed().as_secs_f64() * 1e3;
+        let t = std::time::Instant::now();
+        let small = decode_oriented(&thumb).unwrap().to_rgba8();
+        let small_ms = t.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "inline image 4032x3024: full decode {full_ms:.1} ms, {:.1} MB RGBA; thumbnail decode {small_ms:.1} ms, {:.1} MB RGBA; one-off thumbnail write {make_ms:.1} ms",
+            full.len() as f64 / 1_048_576.,
+            small.len() as f64 / 1_048_576.,
+        );
+    }
 
     #[test]
     fn fits_inside_box() {

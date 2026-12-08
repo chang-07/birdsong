@@ -3,6 +3,7 @@ pub mod autodiscovery;
 pub mod connector;
 pub mod credentials;
 pub mod imap;
+pub mod lean;
 pub mod mime;
 pub mod net;
 pub mod oauth;

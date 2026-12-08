@@ -17,6 +17,13 @@ pub fn model(cx: &App) -> Option<Entity<Model>> {
     cx.try_global::<Resident>().map(|r| r.model.clone())
 }
 
+/// Hands freed heap pages back to the system. The allocator keeps pages it has freed
+/// for reuse, so after a burst (launch, browsing, closing the window) the footprint
+/// stays at its high-water mark; this returns the pages nothing uses any more.
+pub fn trim_heap() {
+    platform::trim_heap();
+}
+
 pub fn open_at_login() -> bool {
     platform::login_enabled()
 }
@@ -47,6 +54,15 @@ mod platform {
         });
     }
 
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+
+    pub fn trim_heap() {
+        // A null zone means every zone; a goal of 0 means release all it can.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    }
+
     pub fn login_enabled() -> bool {
         unsafe { SMAppService::mainAppService().status() == SMAppServiceStatus::Enabled }
     }
@@ -61,6 +77,8 @@ mod platform {
 #[cfg(not(target_os = "macos"))]
 mod platform {
     pub fn stay_awake() {}
+
+    pub fn trim_heap() {}
 
     pub fn login_enabled() -> bool {
         false

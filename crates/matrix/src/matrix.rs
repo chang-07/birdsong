@@ -40,6 +40,7 @@ pub mod keys {
     pub const BACKUP_VERSION: &str = "backup_version";
     pub const BACKUP_CREDENTIALS_FILE: &str = "backup-credentials.json";
     pub const DEVICE_ID_FILE: &str = "device-id";
+    pub const ROOM_NAME_BACKOFF: &str = "roomname.backoff";
     /// Where the Swift app (bundle id com.omnibox.app) saved each Matrix account's device id. Read-only fallback;
     /// the Rust app keeps device ids in files, so this domain never follows the bundle id.
     pub const LEGACY_PREFS_DOMAIN: &str = "com.omnibox.app";
@@ -92,7 +93,7 @@ struct Reaction {
 struct State {
     rooms: HashMap<String, RoomState>,
     dir: Directory,
-    room_name_attempted: HashMap<String, Instant>,
+    room_name_backoff: Option<HashMap<String, (u32, i64)>>,
     backup_fetch_attempted: HashMap<String, Instant>,
     reactions: HashMap<String, Vec<Reaction>>,
     reaction_targets: HashMap<String, (String, String)>,
@@ -271,6 +272,8 @@ struct Inner {
     ctx: Mutex<Option<Context>>,
     device_id: Mutex<Option<String>>,
     resyncs: AtomicU64,
+    last_full_retry: Mutex<Option<Instant>>,
+    retry_passes: AtomicU64,
 }
 
 impl MatrixConnector {
@@ -291,8 +294,27 @@ impl MatrixConnector {
                 ctx: Mutex::new(None),
                 device_id: Mutex::new(None),
                 resyncs: AtomicU64::new(0),
+                last_full_retry: Mutex::new(None),
+                retry_passes: AtomicU64::new(0),
             }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_passes(&self) -> u64 {
+        self.inner.retry_passes.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn sync_for_tests(&self, ctx: &Context) -> anyhow::Result<()> {
+        self.inner.set_ctx(ctx);
+        self.inner.sync_once(ctx).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resolve_room_names_for_tests(&self, ctx: &Context) {
+        self.inner.set_ctx(ctx);
+        self.inner.resolve_room_names(ctx).await;
     }
 
     #[cfg(test)]
@@ -644,9 +666,11 @@ impl Inner {
         if let Some(crypto) = self.crypto() {
             let slice = SyncSlice::from_sync(&json);
             let to_device = slice.to_device_events.len();
-            crypto.receive(slice).await;
-            if to_device > 0 {
-                self.retry_pending_decryption().await;
+            let keys = crypto.receive(slice).await;
+            if !keys.is_empty() {
+                self.retry_pending(Some(&keys)).await;
+            } else if to_device > 0 && self.full_retry_due() {
+                self.retry_pending(None).await;
             }
         }
         self.process_inner(ctx, &json, since.is_some()).await?;
@@ -803,7 +827,7 @@ impl Inner {
             }
             Some("m.room.encrypted") => self.handle_encrypted(sink, event, room_id).await,
             Some("m.room.message") => self.handle_message(sink, event, room_id),
-            Some("m.reaction") => self.handle_reaction(sink, event, room_id),
+            Some("m.reaction") => self.handle_reaction(sink, event),
             _ => {}
         }
     }
@@ -861,7 +885,7 @@ impl Inner {
         }
         match str_field(&decrypted, "type") {
             Some("m.room.message") => self.handle_message(sink, &decrypted, room_id),
-            Some("m.reaction") => self.handle_reaction(sink, &decrypted, room_id),
+            Some("m.reaction") => self.handle_reaction(sink, &decrypted),
             _ => {}
         }
     }
@@ -943,18 +967,15 @@ impl Inner {
         })
     }
 
-    fn stored_reactions(&self, room_id: &str, target: &str) -> Vec<Reaction> {
+    fn stored_reactions(&self, target: &str) -> Vec<Reaction> {
         let Some(ctx) = self.ctx() else { return Vec::new() };
-        let Ok(Some(conv)) = ctx.store.conversation_by_external(&self.account_id, room_id) else { return Vec::new() };
-        let Ok(Some((_, messages))) = ctx.store.conversation(&conv.id) else { return Vec::new() };
-        messages
-            .into_iter()
-            .find(|m| m.external_id == target)
-            .map(|m| m.reactions.into_iter().map(|key| Reaction { event_id: None, key }).collect())
-            .unwrap_or_default()
+        let Ok(Some(m)) = ctx.store.message(&birdsong_core::Store::identifier(&[&self.account_id, target])) else {
+            return Vec::new();
+        };
+        m.reactions.into_iter().map(|key| Reaction { event_id: None, key }).collect()
     }
 
-    fn handle_reaction(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {
+    fn handle_reaction(&self, sink: &mut Sink<'_>, event: &Value) {
         if event.get("unsigned").and_then(|u| u.get("redacted_because")).is_some() {
             return;
         }
@@ -970,7 +991,7 @@ impl Inner {
         let sender = str_field(event, "sender").unwrap_or_default().to_string();
         sink.flush();
         let seeded = !self.state.lock().reactions.contains_key(target);
-        let seed = if seeded { self.stored_reactions(room_id, target) } else { Vec::new() };
+        let seed = if seeded { self.stored_reactions(target) } else { Vec::new() };
         let keys = {
             let mut st = self.state.lock();
             let list = st.reactions.entry(target.to_string()).or_insert(seed);
@@ -1107,6 +1128,17 @@ impl Inner {
 
     async fn resolve_room_names(&self, ctx: &Context) {
         let Ok(rooms) = ctx.store.conversations_needing_title(&self.account_id, 500) else { return };
+        let now = birdsong_core::now_millis();
+        let mut dirty = {
+            let mut st = self.state.lock();
+            let backoff = st.room_name_backoff.get_or_insert_with(|| {
+                ctx.cursor(keys::ROOM_NAME_BACKOFF).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+            });
+            let before = backoff.len();
+            let live: HashSet<&str> = rooms.iter().map(|(r, _)| r.as_str()).collect();
+            backoff.retain(|r, _| live.contains(r.as_str()));
+            before != backoff.len()
+        };
         let mut attempted = 0;
         for (room_id, current) in rooms {
             if attempted >= 12 {
@@ -1114,10 +1146,14 @@ impl Inner {
             }
             {
                 let mut st = self.state.lock();
-                if st.room_name_attempted.get(&room_id).is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
-                    continue;
-                }
-                st.room_name_attempted.insert(room_id.clone(), Instant::now());
+                let backoff = st.room_name_backoff.get_or_insert_with(HashMap::new);
+                let tries = match backoff.get(&room_id) {
+                    Some((_, next)) if *next > now => continue,
+                    Some((tries, _)) => *tries,
+                    None => 0,
+                };
+                backoff.insert(room_id.clone(), (tries.saturating_add(1), now.saturating_add(room_name_delay(tries))));
+                dirty = true;
             }
             attempted += 1;
             let path = format!("/_matrix/client/v3/rooms/{}/state/m.room.name", escape(&room_id));
@@ -1143,6 +1179,12 @@ impl Inner {
             };
             if title != room_id && !title.is_empty() {
                 ctx.rename(&room_id, &title);
+            }
+        }
+        if dirty {
+            let saved = self.state.lock().room_name_backoff.as_ref().and_then(|b| serde_json::to_string(b).ok());
+            if let Some(v) = saved {
+                ctx.set_cursor(keys::ROOM_NAME_BACKOFF, &v);
             }
         }
     }
@@ -1204,9 +1246,12 @@ impl Inner {
         let creds = self.load_backup_credentials()?;
         {
             let mut st = self.state.lock();
-            if st.backup_fetch_attempted.get(&session).is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            if st.backup_fetch_attempted.get(&session).is_some_and(|t| t.elapsed() < BACKUP_RETRY) {
                 return None;
             }
+            // Only entries inside the retry window matter; drop the rest so the map
+            // doesn't grow with every undecryptable session over a long run.
+            st.backup_fetch_attempted.retain(|_, t| t.elapsed() < BACKUP_RETRY);
             st.backup_fetch_attempted.insert(session.clone(), Instant::now());
         }
         let path = format!("/_matrix/client/v3/room_keys/keys/{}/{}", escape(room_id), escape(&session));
@@ -1329,12 +1374,29 @@ impl Inner {
         }
     }
 
+    fn full_retry_due(&self) -> bool {
+        let mut last = self.last_full_retry.lock();
+        if last.is_some_and(|t| t.elapsed() < FULL_RETRY_EVERY) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
     async fn retry_pending_decryption(&self) -> usize {
+        self.retry_pending(None).await
+    }
+
+    async fn retry_pending(&self, only: Option<&HashSet<crypto::RoomKey>>) -> usize {
         let (Some(crypto), Some(ctx)) = (self.crypto(), self.ctx()) else { return 0 };
-        let Ok(pending) = ctx.store.pending_decryption(&self.account_id, 2_000) else { return 0 };
+        let Ok(mut pending) = ctx.store.pending_decryption(&self.account_id, 2_000) else { return 0 };
+        if let Some(keys) = only {
+            pending.retain(|(_, room_id, json)| unlocked_by(keys, room_id, json));
+        }
         if pending.is_empty() {
             return 0;
         }
+        self.retry_passes.fetch_add(1, Ordering::SeqCst);
         cryptolog::write(&format!("retrying {} locked messages", pending.len()));
         let mut unlocked = 0;
         for (external_id, room_id, event_json) in &pending {
@@ -1342,9 +1404,9 @@ impl Inner {
                 let _ = ctx.store.clear_pending_decryption(&self.account_id, external_id);
                 continue;
             };
-            let mut attempt = crypto.decrypt(&event, room_id).await;
+            let mut attempt = crypto.decrypt_logged(&event, room_id, false).await;
             if attempt.is_none() && self.fetch_session_from_backup(&event, room_id).await == Some(true) {
-                attempt = crypto.decrypt(&event, room_id).await;
+                attempt = crypto.decrypt_logged(&event, room_id, false).await;
             }
             let Some(clear) = attempt else { continue };
             if str_field(&clear, "type") != Some("m.room.message") {
@@ -1368,6 +1430,19 @@ impl Inner {
         cryptolog::write(&format!("unlocked {unlocked} of {}", pending.len()));
         unlocked
     }
+}
+
+const BACKUP_RETRY: Duration = Duration::from_secs(90);
+const FULL_RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
+
+pub(crate) fn unlocked_by(keys: &HashSet<crypto::RoomKey>, room_id: &str, event_json: &str) -> bool {
+    let Ok(event) = serde_json::from_str::<Value>(event_json) else { return true };
+    let Some(session_id) = event.get("content").and_then(|c| str_field(c, "session_id")) else { return true };
+    keys.iter().any(|k| k.session_id == session_id && k.room_id == room_id)
+}
+
+fn room_name_delay(tries: u32) -> i64 {
+    ((10 * 60 * 1000_i64) << tries.min(7)).min(24 * 3600 * 1000)
 }
 
 fn reaction_keys(list: &[Reaction]) -> Vec<String> {

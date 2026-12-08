@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::rc::Rc;
+
 const MAX_QUERY: usize = 30;
 const MAX_SHOWN: usize = 6;
 
@@ -25,16 +28,42 @@ pub struct Person {
     pub handle: String,
 }
 
-pub fn people<'a>(senders: impl DoubleEndedIterator<Item = (&'a str, &'a str, bool)>) -> Vec<Person> {
+/// The distinct people who wrote in a thread, most recent first, stopping at `limit`.
+pub fn people<'a>(senders: impl DoubleEndedIterator<Item = (&'a str, &'a str, bool)>, limit: usize) -> Vec<Person> {
     let mut out: Vec<Person> = Vec::new();
+    let mut names: HashSet<String> = HashSet::new();
+    let mut handles: HashSet<&str> = HashSet::new();
     for (name, handle, _) in senders.rev().filter(|(_, _, outbound)| !outbound) {
         let name = name.trim();
-        if name.is_empty() || name == "Unknown" || out.iter().any(|p| p.name.eq_ignore_ascii_case(name) || (!handle.is_empty() && p.handle == handle)) {
+        if name.is_empty() || name == "Unknown" || (!handle.is_empty() && handles.contains(handle)) || !names.insert(name.to_ascii_lowercase()) {
             continue;
         }
+        if !handle.is_empty() {
+            handles.insert(handle);
+        }
         out.push(Person { name: name.to_string(), handle: handle.to_string() });
+        if out.len() >= limit {
+            break;
+        }
     }
     out
+}
+
+#[derive(Default)]
+pub struct Roster(Option<(String, usize, Rc<Vec<Person>>)>);
+
+impl Roster {
+    pub fn get(&mut self, conv: &str, len: usize, build: impl FnOnce() -> Vec<Person>) -> Rc<Vec<Person>> {
+        if let Some((id, n, people)) = &self.0
+            && id == conv
+            && *n == len
+        {
+            return people.clone();
+        }
+        let people = Rc::new(build());
+        self.0 = Some((conv.to_string(), len, people.clone()));
+        people
+    }
 }
 
 pub fn matching(people: &[Person], query: &str) -> Vec<Person> {
@@ -72,7 +101,7 @@ mod tests {
     #[test]
     fn people_are_recent_senders_without_me() {
         let msgs = [("Sam Lee", "s", false), ("me", "me", true), ("Pat", "p", false), ("sam lee", "s", false), ("Pat P.", "p", false), ("Unknown", "u", false)];
-        let names: Vec<String> = people(msgs.into_iter()).into_iter().map(|p| p.name).collect();
+        let names: Vec<String> = people(msgs.into_iter(), usize::MAX).into_iter().map(|p| p.name).collect();
         assert_eq!(names, vec!["Pat P.".to_string(), "sam lee".to_string()]);
     }
 
@@ -85,5 +114,43 @@ mod tests {
         assert_eq!(matching(&people, "").len(), 3);
         assert!(matching(&people, "zz").is_empty());
         assert_eq!(inserted("Pat"), "@Pat ");
+    }
+
+    #[test]
+    fn roster_rebuilds_only_when_the_thread_changes() {
+        let mut roster = Roster::default();
+        let mut builds = 0;
+        let mut get = |conv: &str, len: usize| {
+            roster.get(conv, len, || {
+                builds += 1;
+                vec![Person { name: "Sam".into(), handle: "s".into() }]
+            })
+        };
+        let a = get("c1", 10);
+        assert!(Rc::ptr_eq(&a, &get("c1", 10)));
+        get("c1", 11);
+        get("c2", 11);
+        drop(get);
+        assert_eq!(builds, 3);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_mention_people() {
+        let msgs = crate::bubble::sample_thread(20_000);
+        let n = 20;
+        let t = std::time::Instant::now();
+        let mut found = 0;
+        for _ in 0..n {
+            found += people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), usize::MAX).len();
+        }
+        let build = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+        let mut roster = Roster::default();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            found += roster.get("c1", msgs.len(), || people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), usize::MAX)).len();
+        }
+        let cached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+        eprintln!("mention people over 20k messages: build {build:.3} ms, per keystroke with roster {cached:.4} ms ({found})");
     }
 }

@@ -82,8 +82,10 @@ const BAYER: [f32; 16] = [0., 8., 2., 10., 12., 4., 14., 6., 3., 11., 1., 9., 15
 
 type Key = (Pattern, Variant, usize, usize, usize, [u8; 3], [u8; 3]);
 
+const WIDTH_STEP: usize = 64;
+
 thread_local! {
-    static CACHE: RefCell<Vec<(Key, Arc<RenderImage>)>> = const { RefCell::new(vec![]) };
+    static CACHE: RefCell<Vec<(Key, std::rc::Rc<Backdrop>)>> = const { RefCell::new(vec![]) };
 }
 
 fn hash(x: f32, y: f32) -> f32 {
@@ -201,30 +203,75 @@ fn rgb(c: Hsla, over: [f32; 3]) -> [f32; 3] {
     [c.r * 255. * a + over[0] * (1. - a), c.g * 255. * a + over[1] * (1. - a), c.b * 255. * a + over[2] * (1. - a)]
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render(v: Variant, p: Pattern, w: usize, h: usize, k: usize, pt: f32, bg: [f32; 3], ink: [f32; 3]) -> Option<Arc<RenderImage>> {
-    let cols = w.div_ceil(k);
-    let rows = h.div_ceil(k);
-    let stride = w * 4;
-    let mut pixels = vec![0u8; stride * h];
-    let mut line = vec![0u8; stride];
-    let bg_px = [bg[2] as u8, bg[1] as u8, bg[0] as u8, 255];
-    let ink_px = [ink[2] as u8, ink[1] as u8, ink[0] as u8, 255];
+/// Side of a backdrop tile, in device pixels. Most of a backdrop is plain background
+/// (the glow sits along the bottom, the moon in a corner), so only tiles with some ink
+/// are kept as images and the rest is one background-coloured quad. At 256 a 2x window
+/// keeps about a third of the pixels; the CPU copy and the GPU atlas copy both shrink.
+const TILE: usize = 256;
+
+pub struct Backdrop {
+    width: usize,
+    bg: [u8; 3],
+    tiles: Vec<(usize, usize, Arc<RenderImage>)>,
+}
+
+/// Which cells are ink, row-major, `cols` wide.
+fn ink_cells(v: Variant, p: Pattern, cols: usize, rows: usize, pt: f32) -> Vec<bool> {
+    let mut ink = Vec::with_capacity(cols * rows);
     for cy in 0..rows {
-        for (cx, chunk) in line.chunks_mut(k * 4).enumerate() {
+        for cx in 0..cols {
             let value = field(v, p, &Cell { x: cx, y: cy, cols, rows, pt });
             let threshold = (BAYER.get((cy & 3) * 4 + (cx & 3)).copied().unwrap_or(8.) + 0.5) / 16.;
-            let px = if value > threshold { ink_px } else { bg_px };
-            for dst in chunk.as_chunks_mut::<4>().0 {
-                *dst = px;
-            }
-        }
-        for row in pixels.chunks_exact_mut(stride).skip(cy * k).take(k) {
-            row.copy_from_slice(&line);
+            ink.push(value > threshold);
         }
     }
-    let buffer = image::RgbaImage::from_raw(w as u32, h as u32, pixels)?;
-    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+    ink
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render(v: Variant, p: Pattern, w: usize, h: usize, k: usize, pt: f32, bg: [f32; 3], ink: [f32; 3]) -> Option<Backdrop> {
+    if w == 0 || h == 0 || k == 0 {
+        return None;
+    }
+    let cols = w.div_ceil(k);
+    let rows = h.div_ceil(k);
+    let cells = ink_cells(v, p, cols, rows, pt);
+    let lit = |cx: usize, cy: usize| cells.get(cy * cols + cx).copied().unwrap_or(false);
+    let bg_px = [bg[2] as u8, bg[1] as u8, bg[0] as u8, 255];
+    let ink_px = [ink[2] as u8, ink[1] as u8, ink[0] as u8, 255];
+    let mut tiles = vec![];
+    for ty in (0..h).step_by(TILE) {
+        let th = TILE.min(h - ty);
+        let (cy0, cy1) = (ty / k, (ty + th - 1) / k);
+        for tx in (0..w).step_by(TILE) {
+            let tw = TILE.min(w - tx);
+            let (cx0, cx1) = (tx / k, (tx + tw - 1) / k);
+            if !(cy0..=cy1).any(|cy| (cx0..=cx1).any(|cx| lit(cx, cy))) {
+                continue;
+            }
+            let stride = tw * 4;
+            let mut pixels = vec![0u8; stride * th];
+            let mut last = None;
+            for y in 0..th {
+                let cy = (ty + y) / k;
+                let (done, row) = pixels.split_at_mut(y * stride);
+                let Some(row) = row.get_mut(..stride) else { break };
+                if last == Some(cy)
+                    && let Some(prev) = done.get(done.len() - stride..)
+                {
+                    row.copy_from_slice(prev);
+                    continue;
+                }
+                last = Some(cy);
+                for (x, dst) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *dst = if lit((tx + x) / k, cy) { ink_px } else { bg_px };
+                }
+            }
+            let buffer = image::RgbaImage::from_raw(tw as u32, th as u32, pixels)?;
+            tiles.push((tx, ty, Arc::new(RenderImage::new([image::Frame::new(buffer)]))));
+        }
+    }
+    Some(Backdrop { width: w, bg: bg.map(|c| c as u8), tiles })
 }
 
 pub fn backdrop(p: Pattern, bg: Hsla, ink: Hsla, strength: f32) -> impl IntoElement {
@@ -236,7 +283,7 @@ pub fn backdrop(p: Pattern, bg: Hsla, ink: Hsla, strength: f32) -> impl IntoElem
                 return;
             }
             let scale = window.scale_factor();
-            let w = (bounds.size.width.to_f64() as f32 * scale).round() as usize;
+            let w = ((bounds.size.width.to_f64() as f32 * scale).round() as usize).next_multiple_of(WIDTH_STEP);
             let h = (bounds.size.height.to_f64() as f32 * scale).round() as usize;
             if w < 4 || h < 4 || w > 16_384 || h > 16_384 {
                 return;
@@ -252,23 +299,37 @@ pub fn backdrop(p: Pattern, bg: Hsla, ink: Hsla, strength: f32) -> impl IntoElem
                 b + (full.get(i).copied().unwrap_or(0.) - b) * s
             });
             let key: Key = (p, v, w, h, k, base.map(|c| c as u8), mixed.map(|c| c as u8));
-            let cached = CACHE.with_borrow(|c| c.iter().find(|(k, _)| *k == key).map(|(_, i)| i.clone()));
-            let image = match cached {
-                Some(i) => i,
+            let cached = CACHE.with_borrow(|c| c.iter().find(|(k, _)| *k == key).map(|(_, b)| b.clone()));
+            let backdrop = match cached {
+                Some(b) => b,
                 None => {
-                    let Some(i) = render(v, p, w, h, k, pt, base, mixed) else { return };
+                    let Some(b) = render(v, p, w, h, k, pt, base, mixed).map(std::rc::Rc::new) else { return };
                     let old = CACHE.with_borrow_mut(|c| {
                         let old = c.iter().position(|(k, _)| k.0 == p).map(|ix| c.remove(ix).1);
-                        c.push((key, i.clone()));
+                        c.push((key, b.clone()));
                         old
                     });
-                    if let Some(old) = old {
-                        let _ = window.drop_image(old);
+                    for (_, _, image) in old.iter().flat_map(|o| o.tiles.iter()) {
+                        let _ = window.drop_image(image.clone());
                     }
-                    i
+                    b
                 }
             };
-            let _ = window.paint_image(bounds, bounds, Corners::default(), image, 0, false);
+            // The same 8-bit colour the tiles carry, so the fill and the tiles' background match.
+            let [r, g, b] = backdrop.bg.map(|c| c as f32 / 255.);
+            window.paint_quad(fill(bounds, Rgba { r, g, b, a: 1. }));
+            // Whole device pixels, so tile edges land on pixel boundaries and never blend.
+            let right = (bounds.right().to_f64() as f32 * scale).round();
+            let top = (bounds.origin.y.to_f64() as f32 * scale).round();
+            let left = right - backdrop.width as f32;
+            for (tx, ty, image) in &backdrop.tiles {
+                let dim = image.size(0);
+                let tile = Bounds::new(
+                    point(px((left + *tx as f32) / scale), px((top + *ty as f32) / scale)),
+                    size(px(dim.width.0 as f32 / scale), px(dim.height.0 as f32 / scale)),
+                );
+                let _ = window.paint_image(bounds, tile, Corners::default(), image.clone(), 0, false);
+            }
         },
     )
     .absolute()
@@ -276,9 +337,70 @@ pub fn backdrop(p: Pattern, bg: Hsla, ink: Hsla, strength: f32) -> impl IntoElem
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_flat(v: Variant, p: Pattern, w: usize, h: usize, k: usize, pt: f32, bg: [f32; 3], ink: [f32; 3]) -> Vec<u8> {
+        let cols = w.div_ceil(k);
+        let rows = h.div_ceil(k);
+        let stride = w * 4;
+        let mut pixels = vec![0u8; stride * h];
+        let mut line = vec![0u8; stride];
+        let bg_px = [bg[2] as u8, bg[1] as u8, bg[0] as u8, 255];
+        let ink_px = [ink[2] as u8, ink[1] as u8, ink[0] as u8, 255];
+        for cy in 0..rows {
+            for (cx, chunk) in line.chunks_mut(k * 4).enumerate() {
+                let value = field(v, p, &Cell { x: cx, y: cy, cols, rows, pt });
+                let threshold = (BAYER.get((cy & 3) * 4 + (cx & 3)).copied().unwrap_or(8.) + 0.5) / 16.;
+                let px = if value > threshold { ink_px } else { bg_px };
+                for dst in chunk.as_chunks_mut::<4>().0 {
+                    *dst = px;
+                }
+            }
+            for row in pixels.chunks_exact_mut(stride).skip(cy * k).take(k) {
+                row.copy_from_slice(&line);
+            }
+        }
+        pixels
+    }
+
+    /// Lays the kept tiles over a background fill, the way `backdrop` paints them.
+    fn compose(b: &Backdrop, height: usize) -> Vec<u8> {
+        let bg = [b.bg[2], b.bg[1], b.bg[0], 255];
+        let mut out: Vec<u8> = std::iter::repeat_n(bg, b.width * height).flatten().collect();
+        for (tx, ty, image) in &b.tiles {
+            let bytes = image.as_bytes(0).unwrap();
+            let size = image.size(0);
+            let (tw, th) = (size.width.0 as usize, size.height.0 as usize);
+            for y in 0..th {
+                let src = &bytes[y * tw * 4..(y + 1) * tw * 4];
+                let at = ((ty + y) * b.width + tx) * 4;
+                out[at..at + tw * 4].copy_from_slice(src);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tiles_reproduce_the_full_backdrop() {
+        let (bg, ink) = ([20., 22., 30.], [90., 100., 140.]);
+        for v in VARIANTS {
+            for p in [Pattern::Chat, Pattern::Agent, Pattern::Sidebar] {
+                for (w, h, k) in [(2048, 1300, 6), (640, 1800, 6), (1152, 777, 16), (64, 5, 4)] {
+                    let pt = k as f32 / 2.;
+                    let b = render(v, p, w, h, k, pt, bg, ink).unwrap();
+                    assert!(compose(&b, h) == render_flat(v, p, w, h, k, pt, bg, ink), "{v:?} {p:?} {w}x{h}");
+                }
+            }
+        }
+        let b = render(Variant::GlowMoon, Pattern::Chat, 3200, 2000, 6, 3., bg, ink).unwrap();
+        let kept: usize = b.tiles.iter().map(|(_, _, i)| i.as_bytes(0).unwrap().len()).sum();
+        assert!(kept * 2 < 3200 * 2000 * 4, "kept {kept} bytes");
+        assert!(render(Variant::Off, Pattern::Chat, 640, 480, 6, 3., bg, ink).unwrap().tiles.is_empty());
+    }
 
     fn cell(x: usize, y: usize) -> Cell {
         Cell { x, y, cols: 300, rows: 200, pt: 3. }
@@ -310,6 +432,36 @@ mod tests {
         });
         let n = lit.count();
         assert!(n > 0 && n < 600, "{n}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_backdrop_drag() {
+        let (h, k) = (1800, 6);
+        let widths: Vec<usize> = (0..240).map(|i| 1600 + i * 3).collect();
+        let t = std::time::Instant::now();
+        let mut renders = 0;
+        let mut last = None;
+        for w in &widths {
+            let q = w.next_multiple_of(WIDTH_STEP);
+            if last != Some(q) {
+                last = Some(q);
+                renders += usize::from(render(Variant::GlowMoon, Pattern::Chat, q, h, k, 3., [250.; 3], [200.; 3]).is_some());
+            }
+        }
+        let quantized = t.elapsed();
+        let t = std::time::Instant::now();
+        for w in &widths {
+            let _ = render(Variant::GlowMoon, Pattern::Chat, *w, h, k, 3., [250.; 3], [200.; 3]);
+        }
+        let every = t.elapsed();
+        eprintln!(
+            "backdrop drag over 240 frames ({}x{h} device px, 3 px/frame): every width {:.0} ms ({:.2} ms/frame), {WIDTH_STEP}px steps {:.0} ms ({renders} renders)",
+            widths.first().copied().unwrap_or(0),
+            every.as_secs_f64() * 1e3,
+            every.as_secs_f64() * 1e3 / widths.len() as f64,
+            quantized.as_secs_f64() * 1e3,
+        );
     }
 
     #[test]

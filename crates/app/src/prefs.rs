@@ -7,7 +7,7 @@ use plist::{Dictionary, Value};
 
 /// Every key the app stores in `NSUserDefaults`. Add new keys here too, or they
 /// are not carried over.
-pub const KEYS: [&str; 4] = ["agent.autoDraft", "embeds.linkPreviews", "uiZoom", "birdsong.keyBindings"];
+pub const KEYS: [&str; 5] = ["agent.autoDraft", "embeds.linkPreviews", "uiZoom", "birdsong.keyBindings", "birdsong.workspaces"];
 
 pub trait Sink {
     fn has(&self, key: &str) -> bool;

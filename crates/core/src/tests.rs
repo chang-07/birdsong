@@ -49,6 +49,25 @@ fn ingest_is_idempotent_and_feeds() {
 }
 
 #[test]
+fn feed_filters_by_account_set_before_the_limit() {
+    let s = store();
+    for (id, kind) in [("b", AccountKind::Matrix), ("c", AccountKind::Email)] {
+        s.upsert_account(&Account { id: id.into(), kind, label: id.into(), self_handle: "me".into(), color_hex: "#000000".into() }).unwrap();
+    }
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "old mail")).unwrap();
+    for i in 0..5 {
+        s.ingest("b", AccountKind::Matrix, &msg(&format!("chat{i}"), &format!("c{i}"), 10 + i, "chat")).unwrap();
+    }
+    s.ingest("c", AccountKind::Email, &msg("m2", "t2", 3, "other mail")).unwrap();
+    let ids = |q: FeedQuery| s.feed(&q).unwrap().into_iter().map(|i| i.conversation.account_id).collect::<Vec<_>>();
+    assert_eq!(ids(FeedQuery { limit: 2, ..Default::default() }), ["b", "b"]);
+    let mail = Some(vec!["a".to_string(), "c".to_string()]);
+    assert_eq!(ids(FeedQuery { account_ids: mail.clone(), limit: 2, ..Default::default() }), ["c", "a"]);
+    assert_eq!(ids(FeedQuery { account_ids: Some(vec![]), ..Default::default() }), Vec::<String>::new());
+    assert_eq!(ids(FeedQuery { account_id: Some("a".into()), account_ids: mail, ..Default::default() }), ["a"]);
+}
+
+#[test]
 fn search_prefix_and_hostile_input() {
     let s = store();
     s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "your invoice is ready")).unwrap();
@@ -272,6 +291,9 @@ fn mark_unread_flags_only_the_latest_inbound_message() {
 fn punctuation_only_terms_are_ignored_in_search() {
     assert_eq!(crate::store::match_query("q3 - budget"), "\"q3\" AND \"budget\"*");
     assert_eq!(crate::store::match_query("--"), "");
+    assert_eq!(crate::store::match_query("a"), "\"a\"");
+    assert_eq!(crate::store::match_query("lunch j"), "\"lunch\" AND \"j\"");
+    assert_eq!(crate::store::match_query("jo"), "\"jo\"*");
 }
 
 #[test]
@@ -337,4 +359,256 @@ fn outbox_reads_do_not_need_the_writer_lock() {
     assert!(s.outbox(None).unwrap().is_empty());
     assert_eq!(s.pending_outbox_count().unwrap(), 0);
     assert!(s.outbox_item("nope").unwrap().is_none());
+}
+
+#[test]
+fn conversation_window_keeps_its_start_and_pages_back() {
+    let s = store();
+    // Two messages share a timestamp, so order falls back to arrival.
+    for (i, at) in [(1, 10), (2, 30), (3, 20), (4, 30), (5, 40), (6, 50), (7, 60)] {
+        s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), "t1", at, &format!("b{i}"))).unwrap();
+    }
+    let id = Store::identifier(&["a", "t1"]);
+    let (_, full) = s.conversation(&id).unwrap().unwrap();
+    let page = s.conversation_window(&id, None, 3).unwrap().unwrap();
+    assert_eq!(page.messages, full[4..].to_vec());
+    assert_eq!(page.total, 7);
+    assert!(page.has_older());
+
+    // New arrivals extend the window instead of sliding its start forward.
+    s.ingest("a", AccountKind::Email, &msg("m8", "t1", 70, "b8")).unwrap();
+    let from = page.messages[0].id.clone();
+    let grown = s.conversation_window(&id, Some(&from), 3).unwrap().unwrap();
+    assert_eq!(grown.messages.first().map(|m| m.id.as_str()), Some(from.as_str()));
+    assert_eq!(grown.messages.len(), 4);
+    assert_eq!(grown.total, 8);
+
+    // Paging back walks the rest of the conversation without gaps or repeats,
+    // including across the tie at 30.
+    let mut loaded = grown.messages.clone();
+    while let Some(first) = loaded.first().map(|m| m.id.clone()) {
+        let older = s.messages_before(&id, &first, 2).unwrap();
+        if older.is_empty() {
+            break;
+        }
+        loaded.splice(0..0, older);
+    }
+    let (_, everything) = s.conversation(&id).unwrap().unwrap();
+    assert_eq!(loaded, everything);
+
+    // A window start that no longer exists falls back to the newest page.
+    assert_eq!(s.conversation_window(&id, Some("gone"), 2).unwrap().unwrap().messages.len(), 2);
+    assert!(s.messages_before(&id, "gone", 5).unwrap().is_empty());
+    assert!(s.conversation_window("missing", None, 1).unwrap().is_none());
+}
+
+#[test]
+fn conversation_tail_returns_newest_in_order() {
+    let s = store();
+    for (i, at) in [(1, 10), (2, 30), (3, 20), (4, 30), (5, 40)] {
+        s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), "t1", at, &format!("b{i}"))).unwrap();
+    }
+    let id = Store::identifier(&["a", "t1"]);
+    let (_, full) = s.conversation(&id).unwrap().unwrap();
+    let (conv, tail) = s.conversation_tail(&id, 3).unwrap().unwrap();
+    assert_eq!(conv.id, id);
+    assert_eq!(tail, full[full.len() - 3..].to_vec());
+    let (_, last) = s.conversation_tail(&id, 1).unwrap().unwrap();
+    assert_eq!(last.last().map(|m| m.body.as_str()), Some("b5"));
+    assert!(s.conversation_tail("missing", 1).unwrap().is_none());
+}
+
+#[test]
+fn concurrent_reads_on_a_file_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = std::sync::Arc::new(Store::open(dir.path().join("db.sqlite")).unwrap());
+    s.upsert_account(&Account {
+        id: "a".into(),
+        kind: AccountKind::Email,
+        label: "A".into(),
+        self_handle: "me@x.test".into(),
+        color_hex: "#2383E2".into(),
+    })
+    .unwrap();
+    for i in 0..50 {
+        s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), &format!("t{}", i % 5), i, "hello")).unwrap();
+    }
+    let threads: Vec<_> = (0..6)
+        .map(|n| {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    assert_eq!(s.feed(&FeedQuery::default()).unwrap().len(), 5);
+                    if n == 0 {
+                        s.ingest("a", AccountKind::Email, &msg(&format!("x{i}"), "t0", 1_000 + i, "more")).unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(s.conversation(&Store::identifier(&["a", "t0"])).unwrap().unwrap().1.len(), 210);
+}
+
+fn html_msg(id: &str, thread: &str, at: i64, body: &str, html: &str) -> IncomingMessage {
+    IncomingMessage { html: Some(html.into()), ..msg(id, thread, at, body) }
+}
+
+#[test]
+fn thread_loads_carry_html_only_on_the_newest_message() {
+    let s = store();
+    s.ingest("a", AccountKind::Email, &html_msg("m1", "t1", 1, "first", "<p>first</p>")).unwrap();
+    s.ingest("a", AccountKind::Email, &html_msg("m2", "t1", 2, "second", "<p>second</p>")).unwrap();
+    let conv = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let (_, msgs) = s.conversation(&conv.id).unwrap().unwrap();
+    assert_eq!(msgs.iter().map(|m| m.html.as_deref()).collect::<Vec<_>>(), [None, Some("<p>second</p>")]);
+    let (_, tail) = s.conversation_tail(&conv.id, 1).unwrap().unwrap();
+    assert_eq!(tail[0].html.as_deref(), Some("<p>second</p>"));
+    assert_eq!(s.message(&msgs[0].id).unwrap().unwrap().html, None);
+    assert_eq!(s.message_html(&msgs[0].id).unwrap().as_deref(), Some("<p>first</p>"));
+    assert!(s.search("second", 10).unwrap().iter().all(|h| h.message.html.is_none()));
+
+    // The HTML backfill fills in HTML once, for a message stored without it.
+    s.ingest("a", AccountKind::Email, &msg("m3", "t1", 3, "plain only")).unwrap();
+    s.ingest("a", AccountKind::Email, &html_msg("m3", "t1", 3, "from html", "<p>late</p>")).unwrap();
+    s.ingest("a", AccountKind::Email, &html_msg("m3", "t1", 3, "again", "<p>ignored</p>")).unwrap();
+    let (_, msgs) = s.conversation(&conv.id).unwrap().unwrap();
+    assert_eq!((msgs[2].body.as_str(), msgs[2].html.as_deref()), ("from html", Some("<p>late</p>")));
+    assert_eq!(s.search("html", 10).unwrap().len(), 1);
+
+    s.remove_message("a", "m2").unwrap();
+    s.delete_messages("a").unwrap();
+    let left: i64 = s.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM message_html", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn html_moves_out_of_messages_in_an_old_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.sqlite");
+    {
+        // The layout before message_html: HTML in a column added to messages.
+        let c = rusqlite::Connection::open(&path).unwrap();
+        let schema = include_str!("schema.sql");
+        let old = schema.get(..schema.find("CREATE TABLE IF NOT EXISTS message_html").unwrap()).unwrap().to_string()
+            + schema.get(schema.find("-- Search index").unwrap()..).unwrap();
+        c.execute_batch(&old).unwrap();
+        c.execute_batch(
+            "ALTER TABLE messages ADD COLUMN html TEXT;
+             ALTER TABLE messages ADD COLUMN reactions TEXT;
+             ALTER TABLE messages ADD COLUMN delivered_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE outbox ADD COLUMN envelope TEXT;
+             ALTER TABLE outbox ADD COLUMN edited_at INTEGER;
+             INSERT INTO accounts VALUES ('a', 'email', 'Work', 'me@x.test', '#000');
+             INSERT INTO conversations (id, account_id, kind, external_id, title) VALUES ('c1', 'a', 'email', 't1', 'T');
+             INSERT INTO messages (id, conversation_id, account_id, external_id, sender_name, sender_handle, sent_at, body, html)
+               VALUES ('x1', 'c1', 'a', 'm1', 'Sam', 'sam@x.test', 1, 'quarterly numbers', '<b>quarterly</b>'),
+                      ('x2', 'c1', 'a', 'm2', 'Sam', 'sam@x.test', 2, 'lunch plans', NULL),
+                      ('x3', 'c1', 'a', 'm3', 'Sam', 'sam@x.test', 3, 'invoice attached', '<i>invoice</i>');
+             DELETE FROM messages WHERE id = 'x2';
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    let (inline, version): (i64, i64) = s
+        .read(|c| {
+            Ok((
+                c.query_row("SELECT COUNT(*) FROM messages WHERE html IS NOT NULL", [], |r| r.get(0))?,
+                c.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((inline, version), (0, 2));
+    assert_eq!(s.message_html("x1").unwrap().as_deref(), Some("<b>quarterly</b>"));
+    let (_, msgs) = s.conversation("c1").unwrap().unwrap();
+    assert_eq!(msgs.iter().map(|m| m.html.as_deref()).collect::<Vec<_>>(), [None, Some("<i>invoice</i>")]);
+    // Search still points at the right rows after the compaction.
+    let hit = s.search("invoice", 5).unwrap();
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].message.id, "x3");
+    assert_eq!(s.search("quarterly", 5).unwrap()[0].message.id, "x1");
+    assert!(s.search("lunch", 5).unwrap().is_empty());
+    drop(s);
+    // An older build sharing the database writes HTML inline again; the next open moves it.
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "INSERT INTO messages (id, conversation_id, account_id, external_id, sender_name, sender_handle, sent_at, body, html)
+               VALUES ('x4', 'c1', 'a', 'm4', 'Sam', 'sam@x.test', 4, 'newer', '<u>newer</u>');",
+        )
+        .unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.message_html("x3").unwrap().as_deref(), Some("<i>invoice</i>"));
+    let (_, msgs) = s.conversation("c1").unwrap().unwrap();
+    assert_eq!(msgs.last().unwrap().html.as_deref(), Some("<u>newer</u>"));
+    let long = "<p>long</p>".repeat(200);
+    s.ingest("a", AccountKind::Email, &html_msg("m5", "t9", 5, "long", &long)).unwrap();
+    let id = Store::identifier(&["a", "m5"]);
+    let stored: String =
+        s.read(|c| Ok(c.query_row("SELECT typeof(html) FROM message_html WHERE message_id = ?1", [&id], |r| r.get(0))?)).unwrap();
+    assert_eq!(stored, "blob");
+    assert_eq!(s.message_html(&id).unwrap().as_deref(), Some(long.as_str()));
+}
+
+fn acct() -> Account {
+    Account { id: "a".into(), kind: AccountKind::Email, label: "A".into(), self_handle: "me@x.test".into(), color_hex: "#000000".into() }
+}
+
+fn data_version(c: &rusqlite::Connection) -> i64 {
+    c.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn rewriting_a_cursor_with_its_value_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sqlite");
+    let s = Store::open(&path).unwrap();
+    s.upsert_account(&acct()).unwrap();
+    let watcher = rusqlite::Connection::open(&path).unwrap();
+    s.set_sync_state("a", "since", "s1").unwrap();
+    let before = data_version(&watcher);
+    s.set_sync_state("a", "since", "s1").unwrap();
+    assert_eq!(data_version(&watcher), before, "an unchanged cursor must not commit a write");
+    s.set_sync_state("a", "since", "s2").unwrap();
+    assert_ne!(data_version(&watcher), before);
+    assert_eq!(s.sync_state("a", "since").unwrap().as_deref(), Some("s2"));
+}
+
+#[test]
+fn single_connection_store_reads_and_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open_single(dir.path().join("s.sqlite")).unwrap();
+    s.upsert_account(&acct()).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "hello")).unwrap();
+    assert_eq!(s.feed(&FeedQuery { limit: 10, ..Default::default() }).unwrap().len(), 1);
+    assert_eq!(s.search("hello", 10).unwrap().len(), 1);
+    assert_eq!(s.accounts().unwrap().len(), 1);
+}
+
+#[test]
+fn maintenance_truncates_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sqlite");
+    let s = Store::open(&path).unwrap();
+    s.upsert_account(&acct()).unwrap();
+    let batch: Vec<IncomingMessage> = (0..300).map(|i| msg(&format!("m{i}"), "t", i, &"word ".repeat(200))).collect();
+    s.ingest_batch("a", AccountKind::Email, &batch).unwrap();
+    let wal = path.with_extension("sqlite-wal");
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+    assert!(s.maintain().unwrap());
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    assert_eq!(s.feed(&FeedQuery { limit: 10, ..Default::default() }).unwrap().len(), 1);
+}
+
+#[test]
+fn release_memory_leaves_the_store_usable() {
+    let s = Store::in_memory().unwrap();
+    s.upsert_account(&acct()).unwrap();
+    s.release_memory();
+    assert!(s.maintain().is_ok());
 }

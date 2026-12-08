@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, params_from_iter, types::Value};
 use sha1::{Digest, Sha1};
@@ -7,6 +9,15 @@ use sha1::{Digest, Sha1};
 use crate::model::*;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Every `messages` column `message_row` reads, for a table aliased `m`. HTML lives in
+/// `message_html` and is loaded only where it is shown.
+macro_rules! message_columns {
+    () => {
+        "m.id, m.conversation_id, m.account_id, m.external_id, m.sender_name, m.sender_handle, m.sent_at,
+         m.subject, m.body, m.outbound, m.read, m.attachments, m.reactions, m.delivered_at, m.read_at"
+    };
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -20,23 +31,43 @@ pub enum StoreError {
 
 pub struct Store {
     pub(crate) writer: Mutex<Connection>,
-    reader: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
 }
+
+const READERS: usize = 3;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_with(path.as_ref(), READERS)
+    }
+
+    /// One connection and no reader pool, for short-lived or mostly idle processes
+    /// such as the CLI and `birdsong mcp`, which run one query at a time. Every
+    /// connection holds its own page cache, so the pool cost memory without
+    /// buying them anything.
+    pub fn open_single(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), 0)
+    }
+
+    fn open_with(path: &Path, readers: usize) -> Result<Self> {
         let writer = Connection::open(path)?;
         Self::configure(&writer)?;
+        Self::configure_writer(&writer)?;
         Self::migrate(&writer)?;
-        let reader = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        Self::configure(&reader)?;
-        Ok(Self { writer: Mutex::new(writer), reader: Mutex::new(reader) })
+        let readers = (0..readers)
+            .map(|_| {
+                let r = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+                )?;
+                Self::configure(&r)?;
+                Ok(Mutex::new(r))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { writer: Mutex::new(writer), readers, next_reader: AtomicUsize::new(0) })
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -48,9 +79,14 @@ impl Store {
         let writer = Connection::open_with_flags(&name, flags)?;
         Self::configure(&writer)?;
         Self::migrate(&writer)?;
-        let reader = Connection::open_with_flags(&name, flags)?;
-        Self::configure(&reader)?;
-        Ok(Self { writer: Mutex::new(writer), reader: Mutex::new(reader) })
+        let readers = (0..READERS)
+            .map(|_| {
+                let r = Connection::open_with_flags(&name, flags)?;
+                Self::configure(&r)?;
+                Ok(Mutex::new(r))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { writer: Mutex::new(writer), readers, next_reader: AtomicUsize::new(0) })
     }
 
     fn migrate(c: &Connection) -> Result<()> {
@@ -59,6 +95,7 @@ impl Store {
         for (table, column, def) in [
             ("outbox", "envelope", "TEXT"),
             ("outbox", "edited_at", "INTEGER"),
+            // Legacy: HTML now lives in message_html; see move_html_out.
             ("messages", "html", "TEXT"),
             ("messages", "reactions", "TEXT"),
             ("messages", "delivered_at", "INTEGER NOT NULL DEFAULT 0"),
@@ -82,20 +119,124 @@ impl Store {
                  PRAGMA user_version = 1;",
             )?;
         }
+        Self::move_html_out(c)?;
         Ok(())
     }
 
+    /// Moves email HTML out of the legacy `messages.html` column into `message_html`.
+    /// The column stays (always NULL) so an older build sharing the database keeps
+    /// working; HTML such a build writes there is picked up at the next open, found
+    /// through a partial index that is empty in normal use. The first move, from a
+    /// database that kept all its HTML inline, also compacts the file once.
+    fn move_html_out(c: &Connection) -> Result<()> {
+        c.execute_batch("CREATE INDEX IF NOT EXISTS idx_msg_legacy_html ON messages(id) WHERE html IS NOT NULL;")?;
+        let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if !Self::has_legacy_html(c)? {
+            if version < 2 {
+                c.execute_batch("PRAGMA user_version = 2;")?;
+            }
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let tx = rusqlite::Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+        let mut moved = 0usize;
+        {
+            let mut read =
+                tx.prepare("SELECT id, html FROM messages INDEXED BY idx_msg_legacy_html WHERE html IS NOT NULL")?;
+            let mut write = tx.prepare("INSERT OR IGNORE INTO message_html (message_id, html) VALUES (?1, ?2)")?;
+            let mut rows = read.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let html: String = row.get(1)?;
+                write.execute(params![id, pack_html(&html)])?;
+                moved += 1;
+            }
+        }
+        tx.execute_batch("UPDATE messages SET html = NULL WHERE html IS NOT NULL; PRAGMA user_version = 2;")?;
+        tx.commit()?;
+        if version < 2 {
+            Self::compact(c);
+        }
+        tracing::info!("moved HTML of {moved} emails to its own table in {:?}", started.elapsed());
+        Ok(())
+    }
+
+    fn has_legacy_html(c: &Connection) -> Result<bool> {
+        Ok(c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM messages INDEXED BY idx_msg_legacy_html WHERE html IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// One-time VACUUM after the first HTML move, which frees most of the file. VACUUM
+    /// may renumber the rowids the search index points at, so the index is rebuilt
+    /// afterwards. Best effort: if another connection keeps the database busy it stays
+    /// uncompacted and works the same.
+    fn compact(c: &Connection) {
+        let result = c.execute_batch(
+            "VACUUM;
+             INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        );
+        if let Err(e) = result {
+            // A failed VACUUM changes nothing, so search still matches the rows.
+            tracing::warn!("could not compact the database after moving email HTML: {e}");
+        }
+    }
+
+    /// Reads mostly come straight from the memory-mapped file, so a reader's page cache
+    /// only holds pages still in the WAL; 8 MB covers that. The writer keeps a bigger
+    /// cache for ingest bursts (FTS updates touch many pages).
     fn configure(c: &Connection) -> Result<()> {
         c.busy_timeout(std::time::Duration::from_millis(2_000))?;
         c.pragma_update(None, "foreign_keys", "ON")?;
-        c.pragma_update(None, "cache_size", -32_000)?;
+        c.pragma_update(None, "cache_size", -8_000)?;
         c.pragma_update(None, "mmap_size", 268_435_456)?;
         c.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(())
     }
 
+    /// The writer runs every connector's ingest, cursor and receipt statements; the
+    /// default cache of 16 prepared statements is smaller than that set, so they were
+    /// re-prepared as connectors took turns. `journal_size_limit` truncates the WAL
+    /// back to 4 MB after a checkpoint instead of leaving it at its high-water mark.
+    fn configure_writer(c: &Connection) -> Result<()> {
+        c.set_prepared_statement_cache_capacity(64);
+        c.pragma_update(None, "cache_size", -16_000)?;
+        c.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
+        Ok(())
+    }
+
+    /// Periodic upkeep for a long-running process: fold the WAL back into the
+    /// database and truncate it. Returns whether the checkpoint completed (it
+    /// doesn't while a reader holds an old snapshot; the next run retries).
+    /// Hands every idle connection's page cache back to the allocator, for when the app
+    /// goes to the background. Connections busy with a query are skipped.
+    pub fn release_memory(&self) {
+        for c in self.readers.iter().filter_map(|r| r.try_lock()).chain(self.writer.try_lock()) {
+            let _ = c.execute_batch("PRAGMA shrink_memory");
+        }
+    }
+
+    pub fn maintain(&self) -> Result<bool> {
+        self.write(|c| {
+            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            Ok(busy == 0)
+        })
+    }
+
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        f(&self.reader.lock())
+        for r in &self.readers {
+            if let Some(c) = r.try_lock() {
+                return f(&c);
+            }
+        }
+        let i = self.next_reader.fetch_add(1, Ordering::Relaxed).checked_rem(self.readers.len()).unwrap_or(0);
+        match self.readers.get(i) {
+            Some(r) => f(&r.lock()),
+            None => f(&self.writer.lock()),
+        }
     }
 
     pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
@@ -161,9 +302,10 @@ impl Store {
     fn ingest_one(c: &Connection, account_id: &str, kind: AccountKind, m: &IncomingMessage) -> Result<Option<String>> {
         let conversation_id = Self::identifier(&[account_id, &m.thread_key]);
         let message_id = Self::identifier(&[account_id, &m.external_id]);
-        let exists = c
-            .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND external_id = ?2")?
-            .exists(params![account_id, m.external_id])?;
+        let existing: Option<String> = c
+            .prepare_cached("SELECT id FROM messages WHERE account_id = ?1 AND external_id = ?2")?
+            .query_row(params![account_id, m.external_id], |r| r.get(0))
+            .optional()?;
 
         let current_title: Option<String> = c
             .prepare_cached("SELECT title FROM conversations WHERE account_id = ?1 AND external_id = ?2")?
@@ -189,20 +331,21 @@ impl Store {
             refresh_title
         ])?;
 
-        if exists {
-            if let Some(html) = &m.html {
-                c.prepare_cached(
-                    "UPDATE messages SET html = ?1, body = ?2 WHERE account_id = ?3 AND external_id = ?4 AND html IS NULL",
-                )?
-                .execute(params![html, m.body, account_id, m.external_id])?;
+        if let Some(id) = existing {
+            // A re-delivery that now carries HTML (the HTML backfill) fills it in once.
+            if let Some(html) = &m.html
+                && !c.prepare_cached("SELECT 1 FROM message_html WHERE message_id = ?1")?.exists([&id])?
+            {
+                c.prepare_cached("INSERT INTO message_html (message_id, html) VALUES (?1, ?2)")?.execute(params![id, pack_html(html)])?;
+                c.prepare_cached("UPDATE messages SET body = ?1 WHERE id = ?2")?.execute(params![m.body, id])?;
             }
             return Ok(None);
         }
 
         c.prepare_cached(
             "INSERT INTO messages (id, conversation_id, account_id, external_id, sender_name,
-               sender_handle, sent_at, subject, body, outbound, read, attachments, html)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+               sender_handle, sent_at, subject, body, outbound, read, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?
         .execute(params![
             message_id,
@@ -217,8 +360,11 @@ impl Store {
             m.outbound,
             m.read || m.outbound,
             serde_json::to_string(&m.attachments)?,
-            m.html
         ])?;
+        if let Some(html) = &m.html {
+            c.prepare_cached("INSERT INTO message_html (message_id, html) VALUES (?1, ?2)")?
+                .execute(params![message_id, pack_html(html)])?;
+        }
 
         if m.outbound {
             c.prepare_cached("UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0 AND outbound = 0 AND sent_at <= ?2")?
@@ -259,6 +405,14 @@ impl Store {
         if let Some(id) = &q.account_id {
             clauses.push("c.account_id = ?");
             values.push(Value::Text(id.clone()));
+        }
+        let account_set = q.account_ids.as_ref().map(|ids| match ids.len() {
+            0 => "0".to_string(),
+            n => format!("c.account_id IN ({})", vec!["?"; n].join(", ")),
+        });
+        if let (Some(clause), Some(ids)) = (&account_set, &q.account_ids) {
+            clauses.push(clause);
+            values.extend(ids.iter().map(|id| Value::Text(id.clone())));
         }
         values.push(Value::Integer(q.limit.max(1)));
         let sql = format!(
@@ -322,9 +476,99 @@ impl Store {
                 .query_row([id], conversation_row)
                 .optional()?;
             let Some(conv) = conv else { return Ok(None) };
-            let mut s = c.prepare_cached("SELECT * FROM messages WHERE conversation_id = ?1 ORDER BY sent_at ASC")?;
-            let msgs = s.query_map([id], message_row)?.collect::<rusqlite::Result<_>>()?;
+            let mut s = c.prepare_cached(concat!(
+                "SELECT ",
+                message_columns!(),
+                " FROM messages m WHERE conversation_id = ?1 ORDER BY sent_at ASC"
+            ))?;
+            let mut msgs: Vec<Message> = s.query_map([id], message_row)?.collect::<rusqlite::Result<_>>()?;
+            attach_newest_html(c, &mut msgs)?;
             Ok(Some((conv, msgs)))
+        })
+    }
+
+    pub fn conversation_tail(&self, id: &str, limit: i64) -> Result<Option<(Conversation, Vec<Message>)>> {
+        self.read(|c| {
+            let conv = c
+                .prepare_cached(
+                    "SELECT c.*, (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0)
+                       AS unread_count FROM conversations c WHERE c.id = ?1",
+                )?
+                .query_row([id], conversation_row)
+                .optional()?;
+            let Some(conv) = conv else { return Ok(None) };
+            let mut s = c.prepare_cached(concat!(
+                "SELECT * FROM (SELECT m.rowid AS rid, ",
+                message_columns!(),
+                " FROM messages m WHERE conversation_id = ?1
+                                ORDER BY sent_at DESC, m.rowid DESC LIMIT ?2)
+                 ORDER BY sent_at ASC, rid ASC"
+            ))?;
+            let mut msgs: Vec<Message> =
+                s.query_map(params![id, limit.max(1)], message_row)?.collect::<rusqlite::Result<_>>()?;
+            attach_newest_html(c, &mut msgs)?;
+            Ok(Some((conv, msgs)))
+        })
+    }
+
+    /// The newest messages of a conversation, oldest first: every message from
+    /// `from` (a message id) on, and never fewer than the newest `min`. Keeping
+    /// `from` fixed lets a reload pick up new messages without the start of the
+    /// window sliding forward under the reader. A `from` that is gone counts for
+    /// nothing.
+    pub fn conversation_window(&self, id: &str, from: Option<&str>, min: usize) -> Result<Option<ThreadPage>> {
+        self.read(|c| {
+            let conv = c
+                .prepare_cached(
+                    "SELECT c.*, (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0)
+                       AS unread_count FROM conversations c WHERE c.id = ?1",
+                )?
+                .query_row([id], conversation_row)
+                .optional()?;
+            let Some(conv) = conv else { return Ok(None) };
+            let total: i64 =
+                c.prepare_cached("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1")?.query_row([id], |r| r.get(0))?;
+            let since: i64 = match from {
+                Some(from) => c
+                    .prepare_cached(
+                        "SELECT COUNT(*) FROM messages m,
+                           (SELECT sent_at AS a, rowid AS r FROM messages WHERE id = ?2 AND conversation_id = ?1) k
+                         WHERE m.conversation_id = ?1 AND m.sent_at >= k.a AND NOT (m.sent_at = k.a AND m.rowid < k.r)",
+                    )?
+                    .query_row([id, from], |r| r.get(0))?,
+                None => 0,
+            };
+            let limit = since.max(i64::try_from(min).unwrap_or(i64::MAX)).max(1);
+            let mut s = c.prepare_cached(concat!(
+                "SELECT * FROM (SELECT m.rowid AS rid, ",
+                message_columns!(),
+                " FROM messages m WHERE conversation_id = ?1
+                                ORDER BY sent_at DESC, m.rowid DESC LIMIT ?2)
+                 ORDER BY sent_at ASC, rid ASC"
+            ))?;
+            let mut messages: Vec<Message> = s.query_map(params![id, limit], message_row)?.collect::<rusqlite::Result<_>>()?;
+            attach_newest_html(c, &mut messages)?;
+            Ok(Some(ThreadPage { conversation: conv, messages, total: usize::try_from(total).unwrap_or(0) }))
+        })
+    }
+
+    /// Up to `limit` messages of a conversation sent just before message
+    /// `before`, oldest first. Empty when `before` is not in that conversation.
+    pub fn messages_before(&self, id: &str, before: &str, limit: usize) -> Result<Vec<Message>> {
+        self.read(|c| {
+            // Older pages never hold the newest message, so they never need HTML.
+            let mut s = c.prepare_cached(concat!(
+                "SELECT * FROM (SELECT m.rowid AS rid, ",
+                message_columns!(),
+                " FROM messages m,
+                                  (SELECT sent_at AS a, rowid AS r FROM messages WHERE id = ?2 AND conversation_id = ?1) k
+                                WHERE m.conversation_id = ?1 AND m.sent_at <= k.a AND NOT (m.sent_at = k.a AND m.rowid >= k.r)
+                                ORDER BY m.sent_at DESC, m.rowid DESC LIMIT ?3)
+                 ORDER BY sent_at ASC, rid ASC"
+            ))?;
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            let rows = s.query_map(params![id, before, limit], message_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -345,17 +589,21 @@ impl Store {
             return Ok(vec![]);
         }
         self.read(|c| {
-            let mut s = c.prepare_cached(
-                "SELECT m.*, c.title AS conversation_title, a.label AS account_label, a.color AS account_color,
+            let mut s = c.prepare_cached(concat!(
+                "SELECT ",
+                message_columns!(),
+                ", c.title AS conversation_title, a.label AS account_label, a.color AS account_color,
                    c.external_id AS conversation_external_id, c.kind AS conversation_kind
-                 FROM messages_fts f
-                 JOIN messages m ON m.rowid = f.rowid
+                 FROM (SELECT f.rowid AS rid, bm25(messages_fts, 4.0, 1.0, 2.0, 2.0) AS rank, s.sent_at AS at
+                       FROM messages_fts f JOIN messages s ON s.rowid = f.rowid
+                       WHERE messages_fts MATCH ?1
+                       ORDER BY rank, at DESC
+                       LIMIT ?2) hit
+                 JOIN messages m ON m.rowid = hit.rid
                  JOIN conversations c ON c.id = m.conversation_id
                  JOIN accounts a ON a.id = m.account_id
-                 WHERE messages_fts MATCH ?1
-                 ORDER BY bm25(messages_fts, 4.0, 1.0, 2.0, 2.0), m.sent_at DESC
-                 LIMIT ?2",
-            )?;
+                 ORDER BY hit.rank, hit.at DESC"
+            ))?;
             let rows = s.query_map(params![m, limit.max(1)], |r| {
                 Ok(SearchHit {
                     message: message_row(r)?,
@@ -451,7 +699,8 @@ impl Store {
     pub fn set_sync_state(&self, account_id: &str, key: &str, value: &str) -> Result<()> {
         self.exec(
             "INSERT INTO sync_state (account_id, key, value) VALUES (?1, ?2, ?3)
-             ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value",
+             ON CONFLICT(account_id, key) DO UPDATE SET value = excluded.value
+             WHERE value IS NOT excluded.value",
             params![account_id, key, value],
         )
     }
@@ -522,8 +771,18 @@ impl Store {
         })
     }
 
+    /// One message, without its HTML (see [`Store::message_html`]).
     pub fn message(&self, id: &str) -> Result<Option<Message>> {
-        self.read(|c| Ok(c.prepare_cached("SELECT * FROM messages WHERE id = ?1")?.query_row([id], message_row).optional()?))
+        self.read(|c| {
+            Ok(c.prepare_cached(concat!("SELECT ", message_columns!(), " FROM messages m WHERE id = ?1"))?
+                .query_row([id], message_row)
+                .optional()?)
+        })
+    }
+
+    /// The HTML body of an email, if it has one.
+    pub fn message_html(&self, id: &str) -> Result<Option<String>> {
+        self.read(|c| html_of(c, id))
     }
 
     /// External ids and read flags of the newest inbound messages of an account, for
@@ -724,6 +983,54 @@ fn conversation_row(r: &Row) -> rusqlite::Result<Conversation> {
     })
 }
 
+
+fn html_of(c: &Connection, id: &str) -> Result<Option<String>> {
+    let stored: Option<Value> =
+        c.prepare_cached("SELECT html FROM message_html WHERE message_id = ?1")?.query_row([id], |r| r.get(0)).optional()?;
+    Ok(stored.and_then(unpack_html))
+}
+
+/// Email HTML is stored deflated (it shrinks several times over); short HTML stays text.
+const PACK_HTML_OVER: usize = 512;
+
+fn pack_html(html: &str) -> Value {
+    use std::io::Write as _;
+    if html.len() <= PACK_HTML_OVER {
+        return Value::Text(html.to_string());
+    }
+    let mut z = flate2::write::DeflateEncoder::new(Vec::with_capacity(html.len() / 4), flate2::Compression::fast());
+    match z.write_all(html.as_bytes()).and_then(|()| z.finish()) {
+        Ok(packed) => Value::Blob(packed),
+        Err(_) => Value::Text(html.to_string()),
+    }
+}
+
+fn unpack_html(stored: Value) -> Option<String> {
+    use std::io::Read as _;
+    match stored {
+        Value::Text(s) => Some(s),
+        Value::Blob(b) => {
+            let mut out = Vec::with_capacity(b.len().saturating_mul(4));
+            flate2::read::DeflateDecoder::new(b.as_slice()).read_to_end(&mut out).ok()?;
+            Some(String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// Thread loads carry HTML only on the newest message: it is the only one the thread
+/// view renders as HTML, and HTML is most of an email's size.
+fn attach_newest_html(c: &Connection, msgs: &mut [Message]) -> Result<()> {
+    if let Some(last) = msgs.last_mut() {
+        last.html = html_of(c, &last.id)?;
+    }
+    Ok(())
+}
+
+fn decode_attachments(json: &str) -> Vec<Attachment> {
+    if json == "[]" { Vec::new() } else { serde_json::from_str(json).unwrap_or_default() }
+}
+
 fn message_row(r: &Row) -> rusqlite::Result<Message> {
     let attachments: String = r.get("attachments")?;
     let reactions: Option<String> = r.get("reactions")?;
@@ -739,8 +1046,8 @@ fn message_row(r: &Row) -> rusqlite::Result<Message> {
         body: r.get("body")?,
         outbound: r.get::<_, i64>("outbound")? != 0,
         read: r.get::<_, i64>("read")? != 0,
-        attachments: serde_json::from_str(&attachments).unwrap_or_default(),
-        html: r.get("html")?,
+        attachments: decode_attachments(&attachments),
+        html: None,
         reactions: reactions.map(|s| decode_list(&s)).unwrap_or_default(),
         receipt: Receipt::from_times(r.get("delivered_at")?, r.get("read_at")?),
     })
@@ -754,13 +1061,13 @@ pub fn one_line(text: &str) -> String {
 
 pub fn match_query(raw: &str) -> String {
     let lower = raw.to_lowercase();
-    let terms: Vec<String> = lower
+    let terms: Vec<&str> = lower
         .split(|ch: char| !(ch.is_alphanumeric() || "@._-".contains(ch)))
         .filter(|t| t.chars().any(char::is_alphanumeric))
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
+    let quote = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     let Some((last, rest)) = terms.split_last() else { return String::new() };
-    let mut out: Vec<String> = rest.to_vec();
-    out.push(format!("{last}*"));
+    let mut out: Vec<String> = rest.iter().map(|t| quote(t)).collect();
+    out.push(if last.chars().count() >= 2 { format!("{}*", quote(last)) } else { quote(last) });
     out.join(" AND ")
 }

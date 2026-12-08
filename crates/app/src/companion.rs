@@ -137,7 +137,7 @@ fn cursor_ms(ctx: &Context, key: &str) -> Option<Millis> {
 
 impl Companion {
     async fn tick(&self, ctx: &Context) {
-        if !checkins_enabled(&ctx.store) || std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some() {
+        if !checkins_enabled(&ctx.store) || std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some() || std::env::var_os("BIRDSONG_BENCH_OUT").is_some() {
             return;
         }
         let local = Local::now();

@@ -10,9 +10,11 @@ use crate::beeper::BeeperClient;
 use crate::calendar::{self, Access};
 use crate::error::{CliError, Res, fail};
 use crate::format::{self, describe, parse_iso, snippet, when};
-use crate::imap::{FetchedMessage, ImapClient};
+use crate::imap::{FetchedMessage, ImapClient, Peeked};
 use crate::imessage::{IMessageReader, is_imessage_chat};
 use crate::matcher::{self, ChatCandidate, ChatMatch, DISTANT_PAST};
+use birdsong_mail::CredentialResolver;
+use birdsong_mail::imap::uid_set;
 use birdsong_mail::mime::{self, EmailAddress};
 use crate::oauth::{self, Secret};
 use crate::read_requests;
@@ -29,6 +31,15 @@ pub struct Commands {
     store: OnceCell<Store>,
     beeper: OnceCell<Res<BeeperClient>>,
     pub imessage: IMessageReader,
+    creds: oauth::Resolvers,
+    calendar_tokens: oauth::TokenCache,
+}
+
+const FULL_FETCH_CAP: usize = 2 << 20;
+
+fn unclosed_html(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    ["style", "script"].iter().any(|t| lower.rfind(&format!("<{t}")) > lower.rfind(&format!("</{t}")))
 }
 
 fn usize_of(n: i64) -> usize {
@@ -57,7 +68,7 @@ impl Commands {
             return Ok(s);
         }
         std::fs::create_dir_all(paths::support_dir())?;
-        let s = Store::open(paths::database())?;
+        let s = Store::open_single(paths::database())?;
         let _ = self.store.set(s);
         self.store.get().ok_or_else(|| CliError::new("store unavailable"))
     }
@@ -182,12 +193,12 @@ impl Commands {
                 previews.insert(f.conversation.external_id.clone(), text);
             }
         }
+        let guids: Vec<String> = rows.iter().filter(|r| is_imessage_chat(&r.candidate.id)).map(|r| r.candidate.id.clone()).collect();
+        let latest = self.imessage.latest_snippets(&guids).unwrap_or_default();
         rows.into_iter()
             .map(|mut r| {
                 if is_imessage_chat(&r.candidate.id) {
-                    if let Some(m) = self.imessage.messages(&r.candidate.id, 1, 0).ok().and_then(|v| v.into_iter().last()) {
-                        r.snippet = Some(format!("{}: {}", m.sender_name, if m.text.is_empty() { "[attachment]" } else { &m.text }));
-                    }
+                    r.snippet = latest.get(&r.candidate.id).cloned();
                 } else {
                     r.snippet = previews.get(&r.candidate.id).cloned();
                 }
@@ -565,8 +576,12 @@ impl Commands {
             .and_then(|d| start_day?.checked_add_days(Days::new(d)))
             .and_then(crate::tz::midnight)
             .unwrap_or(start);
-        let mut events = if access == Access::Granted { calendar::local_events(start, end) } else { vec![] };
-        let (remote, errors) = calendar::remote_events(&links, start, end);
+        let tokens = &self.calendar_tokens;
+        let (mut events, (remote, errors)) = std::thread::scope(|s| {
+            let remote = s.spawn(|| calendar::remote_events(&links, start, end, tokens));
+            let local = calendar::local_events(access, start, end);
+            (local, remote.join().unwrap_or_else(|_| (vec![], vec!["calendars: read failed".into()])))
+        });
         let key = |e: &calendar::CalendarEvent| format!("{}|{}", e.title.to_lowercase(), e.start / 60_000);
         let mut seen: HashSet<String> = events.iter().map(key).collect();
         events.extend(remote.into_iter().filter(|e| seen.insert(key(e))));
@@ -624,9 +639,13 @@ impl Commands {
         Ok(hit)
     }
 
-    fn open(acct: &AccountConfig) -> Res<ImapClient> {
+    fn open(&self, acct: &AccountConfig) -> Res<ImapClient> {
+        Self::open_with(acct, &self.creds.resolver(acct))
+    }
+
+    fn open_with(acct: &AccountConfig, creds: &CredentialResolver) -> Res<ImapClient> {
         let Some(imap) = acct.imap.as_ref() else { return fail(format!("{} has no IMAP settings", acct.address)) };
-        let auth = oauth::imap_auth(acct)?;
+        let auth = oauth::imap_auth(creds)?;
         let local = matches!(imap.host.as_str(), "127.0.0.1" | "localhost" | "::1");
         let tls = !(local && std::env::var("BIRDSONG_IMAP_INSECURE_LOCAL").is_ok_and(|v| v == "1"));
         let mut c = ImapClient::connect(&imap.host, imap.port_or(993), tls)?;
@@ -706,60 +725,87 @@ impl Commands {
             out.extend(Self::apple_mail_block(limit, unread_only));
         }
         let imap = if only_apple { vec![] } else if apple == Some(true) { self.mail_accounts(account).unwrap_or_default() } else { self.mail_accounts(account)? };
-        for acct in imap {
-            let header = format!("## account={}  {}", acct.id, acct.address);
-            let r = (|| -> Res<Vec<String>> {
-                let mut c = Self::open(&acct)?;
-                let total = c.exists;
-                if total <= 0 {
-                    c.logout();
-                    return Ok(vec![format!("{header}\n(empty)")]);
-                }
-                let span = if unread_only { limit.saturating_mul(3).clamp(30, 60) } else { limit };
-                let first = total.saturating_sub(span).saturating_add(1).max(1);
-                let mut msgs = c.fetch(&format!("{first}:{total}"), false)?;
-                c.logout();
-                let mut block = vec![header.clone()];
-                msgs.sort_by_key(|m| std::cmp::Reverse(m.uid));
-                let mut shown = 0;
-                for m in &msgs {
-                    let seen = m.flags.iter().any(|f| f == "\\Seen");
-                    if unread_only && seen {
-                        continue;
-                    }
-                    if shown >= limit {
-                        break;
-                    }
-                    shown += 1;
-                    let e = mime::parse(&m.source);
-                    let from = e
-                        .from()
-                        .map(|a| match &a.name {
-                            Some(n) => format!("{n} <{}>", a.address),
-                            None => a.address.clone(),
-                        })
-                        .unwrap_or_else(|| "?".into());
-                    let date = e.date_millis.map(when).unwrap_or_default();
-                    let subject = e.subject().unwrap_or_else(|| "(no subject)".into());
-                    let mut line = format!("{}uid {} · {date} · {from} — {subject}", if seen { "" } else { "● " }, m.uid);
-                    let preview = snippet(&Self::clean_mail_text(&e.text), &[], 110);
-                    if !preview.is_empty() {
-                        line.push_str("\n    ");
-                        line.push_str(&preview);
-                    }
-                    block.push(line);
-                }
-                if shown == 0 {
-                    block.push(if unread_only { format!("(no unread in the newest {span})") } else { "(empty)".into() });
-                }
-                Ok(block)
-            })();
-            match r {
-                Ok(block) => out.extend(block),
-                Err(e) => out.push(format!("{header}\nerror: {e}")),
-            }
-        }
+        let jobs: Vec<(std::sync::Arc<CredentialResolver>, AccountConfig)> = imap.into_iter().map(|a| (self.creds.resolver(&a), a)).collect();
+        let blocks: Vec<Vec<String>> = std::thread::scope(|s| {
+            let running: Vec<_> = jobs.iter().map(|(creds, acct)| s.spawn(move || Self::mail_block(acct, creds, limit, unread_only))).collect();
+            running.into_iter().map(|h| h.join().unwrap_or_else(|_| vec!["error: mail read failed".into()])).collect()
+        });
+        out.extend(blocks.into_iter().flatten());
         Ok(if out.is_empty() { "(no mail accounts set up)".into() } else { out.join("\n") })
+    }
+
+    fn mail_block(acct: &AccountConfig, creds: &CredentialResolver, limit: i64, unread_only: bool) -> Vec<String> {
+        let header = format!("## account={}  {}", acct.id, acct.address);
+        let r = (|| -> Res<Vec<String>> {
+            let mut c = Self::open_with(acct, creds)?;
+            let total = c.exists;
+            if total <= 0 {
+                c.logout();
+                return Ok(vec![format!("{header}\n(empty)")]);
+            }
+            let mut msgs = if unread_only {
+                let mut uids = c.uid_search("UNSEEN")?;
+                uids.sort_unstable();
+                let newest: Vec<u32> = uids.iter().rev().take(usize_of(limit)).filter_map(|u| u32::try_from(*u).ok()).rev().collect();
+                if newest.is_empty() { vec![] } else { c.peek(&uid_set(&newest), true)? }
+            } else {
+                let first = total.saturating_sub(limit).saturating_add(1).max(1);
+                c.peek(&format!("{first}:{total}"), false)?
+            };
+            msgs.sort_by_key(|m| std::cmp::Reverse(m.uid));
+            msgs.truncate(usize_of(limit));
+            let mut parsed: Vec<(Peeked, mime::ParsedEmail)> = msgs
+                .into_iter()
+                .map(|m| {
+                    let e = mime::parse(&m.source());
+                    (m, e)
+                })
+                .collect();
+            let refetch: Vec<u32> = parsed
+                .iter()
+                .filter(|(m, _)| m.truncated() && m.size.is_none_or(|s| s <= FULL_FETCH_CAP))
+                .filter(|(_, e)| Self::clean_mail_text(&e.text).is_empty() || e.html.as_deref().is_some_and(unclosed_html))
+                .filter_map(|(m, _)| u32::try_from(m.uid).ok())
+                .collect();
+            if !refetch.is_empty() {
+                let mut sorted = refetch;
+                sorted.sort_unstable();
+                for full in c.fetch(&uid_set(&sorted), true)? {
+                    if let Some(slot) = parsed.iter_mut().find(|(m, _)| m.uid == full.uid) {
+                        slot.1 = mime::parse(&full.source);
+                    }
+                }
+            }
+            c.logout();
+            let mut block = vec![header.clone()];
+            for (m, e) in &parsed {
+                let seen = m.flags.iter().any(|f| f == "\\Seen");
+                if unread_only && seen {
+                    continue;
+                }
+                let from = e
+                    .from()
+                    .map(|a| match &a.name {
+                        Some(n) => format!("{n} <{}>", a.address),
+                        None => a.address.clone(),
+                    })
+                    .unwrap_or_else(|| "?".into());
+                let date = e.date_millis.map(when).unwrap_or_default();
+                let subject = e.subject().unwrap_or_else(|| "(no subject)".into());
+                let mut line = format!("{}uid {} · {date} · {from} — {subject}", if seen { "" } else { "● " }, m.uid);
+                let preview = snippet(&Self::clean_mail_text(&e.text), &[], 110);
+                if !preview.is_empty() {
+                    line.push_str("\n    ");
+                    line.push_str(&preview);
+                }
+                block.push(line);
+            }
+            if block.len() == 1 {
+                block.push(if unread_only { "(no unread)".into() } else { "(empty)".into() });
+            }
+            Ok(block)
+        })();
+        r.unwrap_or_else(|e| vec![format!("{header}\nerror: {e}")])
     }
 
     pub fn fetch_one(&self, account: Option<&str>, uid: Option<i64>, message_id: Option<&str>) -> Res<(AccountConfig, i64, FetchedMessage)> {
@@ -777,7 +823,7 @@ impl Commands {
                 ));
             }
             if let [acct] = accounts.as_slice() {
-                let mut c = Self::open(acct)?;
+                let mut c = self.open(acct)?;
                 let msgs = c.fetch(&uid.to_string(), true)?;
                 c.logout();
                 let Some(m) = msgs.into_iter().next() else {
@@ -792,8 +838,12 @@ impl Commands {
         if mid.is_empty() {
             return fail("pass account + uid (from list_mail) or message_id (from search)");
         }
-        for acct in &accounts {
-            let Ok(mut c) = Self::open(acct) else { continue };
+        let mut order: Vec<&AccountConfig> = accounts.iter().collect();
+        if let Ok(store) = self.store() {
+            order.sort_by_key(|a| !matches!(store.message(&Store::identifier(&[&a.id, mid])), Ok(Some(_))));
+        }
+        for acct in order {
+            let Ok(mut c) = self.open(acct) else { continue };
             let found = c.search_message_id(mid).ok().and_then(|v| v.into_iter().max());
             if let Some(found) = found
                 && let Some(m) = c.fetch(&found.to_string(), true).ok().and_then(|v| v.into_iter().next()) {
@@ -933,14 +983,10 @@ impl Commands {
             match self.imessage.search(q, limit) {
                 Ok(found) => {
                     if !found.is_empty() {
-                        let titles: HashMap<String, String> = self
-                            .imessage
-                            .chats(1000)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .rev()
-                            .map(|c| (c.guid, c.title))
-                            .collect();
+                        let mut guids: Vec<String> = found.iter().map(|m| m.chat_guid.clone()).collect();
+                        guids.sort_unstable();
+                        guids.dedup();
+                        let titles = self.imessage.titles(&guids).unwrap_or_default();
                         for m in found {
                             let title = titles.get(&m.chat_guid).cloned().unwrap_or_else(|| m.chat_guid.clone());
                             hits.push((
