@@ -553,6 +553,8 @@ fn html_moves_out_of_messages_in_an_old_database() {
         s.read(|c| Ok(c.query_row("SELECT typeof(html) FROM message_html WHERE message_id = ?1", [&id], |r| r.get(0))?)).unwrap();
     assert_eq!(stored, "blob");
     assert_eq!(s.message_html(&id).unwrap().as_deref(), Some(long.as_str()));
+}
+
 fn acct() -> Account {
     Account { id: "a".into(), kind: AccountKind::Email, label: "A".into(), self_handle: "me@x.test".into(), color_hex: "#000000".into() }
 }
