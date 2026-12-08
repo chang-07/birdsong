@@ -169,10 +169,11 @@ impl Store {
         )?)
     }
 
-    /// One-time VACUUM after the first HTML move, which frees most of the file. VACUUM
-    /// may renumber the rowids the search index points at, so the index is rebuilt
-    /// afterwards. Best effort: if another connection keeps the database busy it stays
-    /// uncompacted and works the same.
+    /// VACUUM after the first HTML move, which frees most of the file, and from
+    /// `maintain` when free pages pile up. VACUUM may renumber the rowids the search
+    /// index points at, so the index is rebuilt afterwards. Best effort: if another
+    /// connection keeps the database busy it stays uncompacted, works the same, and
+    /// the next upkeep tries again.
     fn compact(c: &Connection) {
         let result = c.execute_batch(
             "VACUUM;
@@ -181,7 +182,7 @@ impl Store {
         );
         if let Err(e) = result {
             // A failed VACUUM changes nothing, so search still matches the rows.
-            tracing::warn!("could not compact the database after moving email HTML: {e}");
+            tracing::warn!("could not compact the database: {e}");
         }
     }
 
@@ -221,9 +222,20 @@ impl Store {
 
     pub fn maintain(&self) -> Result<bool> {
         self.write(|c| {
+            if Self::mostly_free(c)? {
+                Self::compact(c);
+            }
             let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
             Ok(busy == 0)
         })
+    }
+
+    /// Whether at least a quarter of the file, and 8 MB, is free pages: what a VACUUM
+    /// that never ran (busy during the HTML move) or large deletions leave behind.
+    fn mostly_free(c: &Connection) -> Result<bool> {
+        let page = |name: &str| c.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0));
+        let (free, total, size) = (page("freelist_count")?, page("page_count")?, page("page_size")?);
+        Ok(free.saturating_mul(size) >= 8 << 20 && free.saturating_mul(4) >= total)
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
