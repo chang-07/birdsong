@@ -204,7 +204,8 @@ impl Workspace {
             cx.notify();
         }));
         subs.push(cx.observe_window_activation(window, |this, window, cx| this.mark_read_if_intended(window, cx)));
-        subs.push(cx.observe_window_activation(window, |_, window, cx| steady_caret_while_inactive(window, cx)));
+        caret_policy(window, cx);
+        subs.push(cx.observe_window_activation(window, |_, window, cx| caret_policy(window, cx)));
         subs.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
         subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
@@ -1953,15 +1954,27 @@ fn pill_button(
         .on_click(on_click)
 }
 
-/// gpui-component restarts the caret blink when a window becomes active but never stops
-/// it when the window goes inactive: the caret is hidden then, yet its 500 ms timer
-/// keeps notifying the focused input, and each tick redraws the whole window, twice a
-/// second for as long as Birdsong sits in the background with the composer or search
-/// field focused. A steady caret has no timer, so hold it steady while inactive.
-fn steady_caret_while_inactive(window: &Window, cx: &mut App) {
+/// How long the caret keeps blinking after the last keystroke, click or focus. Each
+/// blink redraws the whole window, so a caret left blinking in an idle window costs
+/// two full redraws a second, most of the app's idle CPU. After this it stays
+/// visible and steady, as GNOME does by default.
+const CARET_BLINK_FOR: Duration = Duration::from_secs(10);
+
+/// Sets the caret blink for the window's state. gpui-component restarts the blink
+/// when a window becomes active but never stops it when the window goes inactive: the
+/// caret is hidden then, yet its 500 ms timer keeps notifying the focused input, and
+/// each tick redraws the whole window, twice a second for as long as Birdsong sits in
+/// the background with the composer or search field focused. A steady caret has no
+/// timer, so hold it steady while inactive; while active, blink for a while after
+/// each activity.
+fn caret_policy(window: &Window, cx: &mut App) {
     use gpui_kit::component::input::CursorBlink;
     use gpui_kit::component::theme::Theme as Kit;
-    let blink = if window.is_window_active() { CursorBlink::default() } else { CursorBlink::steady() };
+    let blink = if window.is_window_active() {
+        CursorBlink::default().with_idle_timeout(CARET_BLINK_FOR)
+    } else {
+        CursorBlink::steady()
+    };
     if Kit::global(cx).cursor_blink != blink {
         Kit::global_mut(cx).cursor_blink = blink;
         // The inputs read the policy from the Base theme, and re-time their blink
