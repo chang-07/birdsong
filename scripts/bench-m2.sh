@@ -17,7 +17,14 @@
 # Remove that folder on m2 to regenerate it. BENCH_FIXTURE_REMOTE picks another data dir
 # on m2; BENCH_PROFILE=1 (or BENCH_PROFILE_RUN=<n> for one run) runs with MallocStackLogging and saves `malloc_history -allBySize`
 # next to the vmmap summaries (slow; for finding what holds memory, not for timings).
-# BENCH_SAMPLE=1 also saves a 10 s `sample` of every thread while the window idles.
+# BENCH_ENV="K=V K2=V2" passes extra environment to the app, e.g.
+# BIRDSONG_BENCH_SCROLL_MS=8000 to add a scrolling stretch after browsing that logs
+# frame intervals (a "scroll" phase), or the GPUI_* switches in vendor/README.md.
+# vmmap suspends the app for ~0.5 s, so keep the scroll clear of the captures: with the
+# default 30 s idle stretches it runs well before the after_browse capture.
+# BENCH_SAMPLE=1 also saves `sample`s of every thread while the window idles (10 s)
+# while it browses (6 s), and while it scrolls (8 s, with BIRDSONG_BENCH_SCROLL_MS);
+# BENCH_SAMPLE=scroll samples only the scroll.
 set -euo pipefail
 
 LABEL="${1:?usage: bench-m2.sh <label> [runs]}"
@@ -72,18 +79,43 @@ for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
     PROFILE_THIS="${BENCH_PROFILE:-}"
     [ "$i" = "${BENCH_PROFILE_RUN:-0}" ] && PROFILE_THIS=1
-    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' zsh -s" <<'REMOTE_SCRIPT'
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' SAMPLE_AT='${BENCH_SAMPLE_AT:-}' EXTRA_ENV='${BENCH_ENV:-}' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
-rm -f "$D/run.jsonl"
+rm -f "$D/run.jsonl" "$D/sample-at.txt" "$D/sample-idle.txt" "$D/sample-browsing.txt" "$D/sample-scrolling.txt"
 (caffeinate -u -t 400 >/dev/null 2>&1 &)
 MSL=()
 [ -n "$PROFILE" ] && MSL=(--env MallocStackLogging=lite)
+for kv in ${=EXTRA_ENV}; do MSL+=(--env "$kv"); done
 open -n "$D/out/Birdsong.app" "${MSL[@]}" --env BIRDSONG_BENCH_OUT="$D/run.jsonl" --env BIRDSONG_HOME="$D/home" \
     --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
 taken=""
+# BENCH_SAMPLE_AT=<s> samples every thread for 1.5 s starting <s> seconds after the
+# window opens, for catching a stall that the frame log timed.
+if [ -n "$SAMPLE_AT" ]; then
+    (for s in $(seq 1 600); do
+        if grep -q '"phase":"launch"' "$D/run.jsonl" 2>/dev/null; then
+            sleep "$SAMPLE_AT"
+            sample "$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)" 1.5 -mayDie -file "$D/sample-at.txt" >/dev/null 2>&1
+            break
+        fi
+        sleep 0.1
+    done) &
+fi
+# The scroll stretch starts when pre_scroll is logged, while the loop below may be
+# sleeping toward a vmmap capture, so a separate watcher samples it.
+if [ -n "$SAMPLE" ]; then
+    (for s in $(seq 1 2400); do
+        if grep -q '"phase":"pre_scroll"' "$D/run.jsonl" 2>/dev/null; then
+            sample "$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)" 8 -mayDie -file "$D/sample-scrolling.txt" >/dev/null 2>&1
+            break
+        fi
+        grep -q '"phase":"idle_after"' "$D/run.jsonl" 2>/dev/null && break
+        sleep 0.2
+    done) &
+fi
 # Each phase is logged when it ends, so the quiet stretch named here starts when the
 # phase before it is logged: settle -> idle (window open, before browsing),
 # browse -> after_browse (window open), idle_after -> closed (window gone).
@@ -91,11 +123,17 @@ taken=""
 for s in $(seq 1 400); do
     pid=$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)
     [ -n "$pid" ] || break
+    # Browsing starts when idle_before is logged and lasts about 10 s.
+    if [ "$SAMPLE" = 1 ] && [[ " $taken " != *" browsing "* ]] && grep -q '"phase":"idle_before"' "$D/run.jsonl" 2>/dev/null; then
+        taken="$taken browsing"
+        sleep 1
+        sample "$pid" 6 -mayDie -file "$D/sample-browsing.txt" >/dev/null 2>&1 || true
+    fi
     for pair in settle:idle browse:after_browse idle_after:closed; do
         ph=${pair%%:*}; name=${pair##*:}
         if [[ " $taken " != *" $name "* ]] && grep -q "\"phase\":\"$ph\"" "$D/run.jsonl" 2>/dev/null; then
             taken="$taken $name"
-            if [ "$name" = idle ] && [ -n "$SAMPLE" ]; then
+            if [ "$name" = idle ] && [ "$SAMPLE" = 1 ]; then
                 sleep 5
                 sample "$pid" 10 -mayDie -file "$D/sample-$name.txt" >/dev/null 2>&1 || true
                 sleep 5
@@ -112,6 +150,9 @@ pkill -f "$REMOTE/out/[B]irdsong.app/" 2>/dev/null || true
 REMOTE_SCRIPT
     mkdir -p "$OUT/vmmap"
     rsync -a "$HOST:$REMOTE/sample-idle.txt" "$OUT/vmmap/$LABEL-$i-idle.sample.txt" 2>/dev/null || true
+    rsync -a "$HOST:$REMOTE/sample-browsing.txt" "$OUT/vmmap/$LABEL-$i-browsing.sample.txt" 2>/dev/null || true
+    rsync -a "$HOST:$REMOTE/sample-at.txt" "$OUT/vmmap/$LABEL-$i-at.sample.txt" 2>/dev/null || true
+    rsync -a "$HOST:$REMOTE/sample-scrolling.txt" "$OUT/vmmap/$LABEL-$i-scrolling.sample.txt" 2>/dev/null || true
     for name in idle after_browse closed; do
         rsync -a "$HOST:$REMOTE/vmmap-$name.txt" "$OUT/vmmap/$LABEL-$i-$name.txt" 2>/dev/null || true
         rsync -a "$HOST:$REMOTE/mh-$name.txt" "$OUT/vmmap/$LABEL-$i-$name.malloc.txt" 2>/dev/null || true

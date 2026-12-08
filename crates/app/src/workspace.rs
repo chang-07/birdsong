@@ -754,10 +754,19 @@ impl Workspace {
     }
 }
 
+#[cfg(feature = "bench")]
+impl Workspace {
+    /// Scrolls the open thread as a scroll-wheel event would.
+    pub(crate) fn bench_scroll(&mut self, dy: Pixels, cx: &mut Context<Self>) {
+        self.thread_list.scroll_by(dy);
+        cx.notify();
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "bench")]
-        crate::bench::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::bench::mark_frame();
         let t = Theme::get(cx);
         let m = self.model.read(cx);
         let sidebar_hidden = m.sidebar_hidden;
