@@ -332,6 +332,8 @@ impl Sky {
         let mut stale = None;
         if self.painted.as_ref().is_none_or(|p| p.key != key) {
             let frame = self.render(width_px, height_px, scale, t, target, dark)?;
+            #[cfg(feature = "bench")]
+            crate::bench::SKY_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let buffer = image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, frame.pixels)?;
             let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
             stale = self.painted.replace(Painted { key, image, width: frame.width, height: frame.height }).map(|p| p.image);

@@ -40,20 +40,26 @@ fn sample() -> Sample {
     s
 }
 
+/// Workspace renders and new sky frames, so a phase shows what keeps the app drawing.
+pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SKY_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Log {
     out: PathBuf,
     start: Instant,
     last: Sample,
     last_at: Instant,
+    frames: (u64, u64),
 }
 
 impl Log {
     fn phase(&mut self, name: &str, extra: &str) {
         let now = sample();
+        let frames = (FRAMES.load(std::sync::atomic::Ordering::Relaxed), SKY_FRAMES.load(std::sync::atomic::Ordering::Relaxed));
         let wall = self.last_at.elapsed().as_secs_f64();
         let cpu_ms = now.cpu_us.saturating_sub(self.last.cpu_us) as f64 / 1e3;
         let line = format!(
-            "{{\"phase\":\"{name}\",\"t\":{:.2},\"footprint_mb\":{:.1},\"peak_mb\":{:.1},\"cpu_ms\":{cpu_ms:.1},\"cpu_pct\":{:.2},\"wakeups_per_s\":{:.1},\"images_mb\":{:.1},\"images\":{}{extra}}}\n",
+            "{{\"phase\":\"{name}\",\"t\":{:.2},\"footprint_mb\":{:.1},\"peak_mb\":{:.1},\"cpu_ms\":{cpu_ms:.1},\"cpu_pct\":{:.2},\"wakeups_per_s\":{:.1},\"images_mb\":{:.1},\"images\":{},\"renders_per_s\":{:.1},\"sky_per_s\":{:.1}{extra}}}\n",
             self.start.elapsed().as_secs_f64(),
             now.footprint as f64 / 1048576.0,
             now.peak as f64 / 1048576.0,
@@ -61,6 +67,8 @@ impl Log {
             now.wakeups.saturating_sub(self.last.wakeups) as f64 / wall.max(1e-3),
             crate::image_lru::HELD.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
             crate::image_lru::COUNT.load(std::sync::atomic::Ordering::Relaxed),
+            frames.0.saturating_sub(self.frames.0) as f64 / wall.max(1e-3),
+            frames.1.saturating_sub(self.frames.1) as f64 / wall.max(1e-3),
         );
         eprint!("bench {line}");
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.out) {
@@ -68,6 +76,7 @@ impl Log {
         }
         self.last = now;
         self.last_at = Instant::now();
+        self.frames = frames;
     }
 }
 
@@ -77,7 +86,7 @@ fn env_ms(key: &str, default: u64) -> u64 {
 
 pub fn run(out: PathBuf, window: AnyWindowHandle, model: Entity<Model>, cx: &mut App) {
     let launched = Instant::now();
-    let mut log = Log { out, start: launched, last: sample(), last_at: launched };
+    let mut log = Log { out, start: launched, last: sample(), last_at: launched, frames: (0, 0) };
     let visits = env_ms("BIRDSONG_BENCH_VISITS", 300) as usize;
     let idle = env_ms("BIRDSONG_BENCH_IDLE_MS", 30_000);
     cx.spawn(async move |cx| {
