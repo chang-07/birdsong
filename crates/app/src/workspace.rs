@@ -764,10 +764,23 @@ impl Workspace {
     }
 }
 
+#[cfg(feature = "bench")]
+impl Workspace {
+    pub(crate) fn bench_focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Scrolls the open thread as a scroll-wheel event would.
+    pub(crate) fn bench_scroll(&mut self, dy: Pixels, cx: &mut Context<Self>) {
+        self.thread_list.scroll_by(dy);
+        cx.notify();
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "bench")]
-        crate::bench::FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::bench::mark_frame();
         let t = Theme::get(cx);
         let m = self.model.read(cx);
         let sidebar_hidden = m.sidebar_hidden;
@@ -1982,6 +1995,8 @@ pub struct ConversationList {
 
 impl Render for ConversationList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "bench")]
+        crate::bench::LIST_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let theme = Theme::get(cx);
         let m = self.model.read(cx);
         let count = if m.is_searching() { m.hits.len() } else { m.items.len() };

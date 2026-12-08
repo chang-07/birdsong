@@ -285,7 +285,7 @@ fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
         }
         #[cfg(feature = "bench")]
         if first && let Ok(out) = std::env::var("BIRDSONG_BENCH_OUT") {
-            bench::run(out.into(), window.window_handle(), model.clone(), cx);
+            bench::run(out.into(), window.window_handle(), model.clone(), view.clone(), cx);
         }
         let _ = first;
         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
