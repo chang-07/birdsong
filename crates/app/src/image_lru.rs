@@ -44,6 +44,8 @@ pub struct ImageLru {
     /// the count still advances when draws happen without the platform's frame
     /// callbacks (a window drawn by hand, as the bench and snapshots do).
     last_load: Option<std::time::Instant>,
+    /// Set by the next-frame callback; the first load after it starts the new frame.
+    frame_pending: bool,
 }
 
 /// Loads within one draw run microseconds apart; draws are at least 8 ms apart.
@@ -71,6 +73,7 @@ impl ImageLru {
             frame: 0,
             armed: false,
             last_load: None,
+            frame_pending: false,
         });
         cx.observe_release(&cache, |cache, cx| {
             for (_, entry) in cache.items.drain() {
@@ -142,7 +145,7 @@ impl ImageCache for ImageLru {
             let this = self.this.clone();
             window.on_next_frame(move |window, cx| {
                 let _ = this.update(cx, |c, cx| {
-                    c.frame += 1;
+                    c.frame_pending = true;
                     c.armed = false;
                     c.drop_large(window, cx);
                     c.publish();
@@ -150,7 +153,8 @@ impl ImageCache for ImageLru {
             });
         }
         let now = std::time::Instant::now();
-        if self.last_load.is_some_and(|t| now.duration_since(t) > FRAME_GAP) {
+        // One step per frame, whichever signal comes first.
+        if std::mem::take(&mut self.frame_pending) || self.last_load.is_some_and(|t| now.duration_since(t) > FRAME_GAP) {
             self.frame += 1;
         }
         self.last_load = Some(now);
