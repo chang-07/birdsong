@@ -344,6 +344,12 @@ impl Sky {
 
 #[cfg(target_os = "macos")]
 pub fn reduce_motion() -> bool {
+    // chang-m2, where benches run, has Reduce Motion on; BIRDSONG_BENCH_MOTION=1 lets
+    // a bench measure the moving sky anyway.
+    #[cfg(feature = "bench")]
+    if std::env::var_os("BIRDSONG_BENCH_MOTION").is_some() {
+        return false;
+    }
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 

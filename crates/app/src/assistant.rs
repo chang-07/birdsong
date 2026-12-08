@@ -600,6 +600,11 @@ pub struct Assistant {
 }
 
 const SKY_FRAME: Duration = Duration::from_millis(66);
+/// How long the sky moves after you arrive on the home screen, bring the window back
+/// to the front, or start or stop typing; it also moves throughout an assistant run.
+/// Otherwise it holds its last frame: each sky frame redraws the whole window, 15
+/// times a second for as long as the home screen was in front.
+const SKY_MOVES_FOR: Duration = Duration::from_secs(5);
 const SKY_START: f64 = 14.;
 
 fn snapshotting() -> bool {
@@ -1294,8 +1299,13 @@ pub struct AssistantView {
     followup: Entity<TextareaState>,
     scroll: ScrollHandle,
     sky: Rc<RefCell<Sky>>,
-    started: Instant,
+    /// The sky's clock, which only runs while it moves, so it resumes where it held.
     sky_time: f64,
+    /// When the sky last advanced, while it is moving.
+    sky_last: Option<Instant>,
+    /// The sky moves until then (and while the assistant runs).
+    sky_until: Option<Instant>,
+    sky_energy: f64,
     ticking: bool,
     home_rendered: Option<Instant>,
     expanded: HashSet<String>,
@@ -1333,11 +1343,15 @@ impl AssistantView {
             if mode != this.mode {
                 this.mode = mode;
                 if mode == Mode::Assistant {
+                    this.wake_sky();
                     this.focus_input(window, cx);
                 }
             }
         }));
-        subs.push(cx.observe_window_activation(window, |this, _, cx| {
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.wake_sky();
+            }
             if this.home_rendered.is_some() {
                 cx.notify();
             }
@@ -1349,8 +1363,10 @@ impl AssistantView {
             followup,
             scroll: ScrollHandle::new(),
             sky: Rc::new(RefCell::new(Sky::new())),
-            started: Instant::now(),
             sky_time: SKY_START,
+            sky_last: None,
+            sky_until: None,
+            sky_energy: 0.,
             ticking: false,
             home_rendered: None,
             expanded: HashSet::new(),
@@ -1490,6 +1506,14 @@ impl AssistantView {
             .collect()
     }
 
+    fn wake_sky(&mut self) {
+        self.sky_until = Some(Instant::now() + SKY_MOVES_FOR);
+    }
+
+    fn sky_moving(&self, cx: &App) -> bool {
+        self.sky_until.is_some_and(|until| Instant::now() < until) || self.assistant(cx).read(cx).running
+    }
+
     fn animate_sky(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ticking {
             return;
@@ -1499,7 +1523,10 @@ impl AssistantView {
             loop {
                 cx.background_executor().timer(SKY_FRAME).await;
                 let go = this.update_in(cx, |v, window, cx| {
-                    let go = v.home_rendered.is_some_and(|t| t.elapsed() < SKY_FRAME * 3) && window.is_window_active() && !moonrise::reduce_motion();
+                    let go = v.home_rendered.is_some_and(|t| t.elapsed() < SKY_FRAME * 3)
+                        && window.is_window_active()
+                        && !moonrise::reduce_motion()
+                        && v.sky_moving(cx);
                     if go {
                         cx.notify();
                     } else {
@@ -1516,15 +1543,30 @@ impl AssistantView {
     }
 
     fn render_home(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        self.home_rendered = Some(Instant::now());
+        let now = Instant::now();
+        if self.home_rendered.is_none() {
+            self.wake_sky();
+        }
+        self.home_rendered = Some(now);
         let running = self.assistant(cx).read(cx).running;
         let has_text = !self.home_input.read(cx).value().trim().is_empty();
         let calm = moonrise::reduce_motion();
         let still = calm || snapshotting();
         let energy = if calm { 0. } else if running { 1. } else if has_text { 0.5 } else { 0. };
-        if !still && window.is_window_active() {
-            self.sky_time = SKY_START + self.started.elapsed().as_secs_f64();
+        if energy != self.sky_energy {
+            self.sky_energy = energy;
+            self.wake_sky();
+        }
+        if !still && window.is_window_active() && self.sky_moving(cx) {
+            // Advance by real time, but by no more than two frames, so a held sky
+            // picks up where it stopped instead of jumping.
+            if let Some(last) = self.sky_last {
+                self.sky_time += now.duration_since(last).as_secs_f64().min(SKY_FRAME.as_secs_f64() * 2.);
+            }
+            self.sky_last = Some(now);
             self.animate_sky(window, cx);
+        } else {
+            self.sky_last = None;
         }
         let time = self.sky_time;
         let shape = px(18.);
