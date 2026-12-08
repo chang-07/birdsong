@@ -18,7 +18,8 @@
 # on m2; BENCH_PROFILE=1 (or BENCH_PROFILE_RUN=<n> for one run) runs with MallocStackLogging and saves `malloc_history -allBySize`
 # next to the vmmap summaries (slow; for finding what holds memory, not for timings).
 # BENCH_ENV="K=V K2=V2" passes extra environment to the app.
-# BENCH_SAMPLE=1 also saves a 10 s `sample` of every thread while the window idles.
+# BENCH_SAMPLE=1 also saves `sample`s of every thread while the window idles (10 s)
+# and while it browses (6 s).
 set -euo pipefail
 
 LABEL="${1:?usage: bench-m2.sh <label> [runs]}"
@@ -93,6 +94,12 @@ taken=""
 for s in $(seq 1 400); do
     pid=$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)
     [ -n "$pid" ] || break
+    # Browsing starts when idle_before is logged and lasts about 10 s.
+    if [ -n "$SAMPLE" ] && [[ " $taken " != *" browsing "* ]] && grep -q '"phase":"idle_before"' "$D/run.jsonl" 2>/dev/null; then
+        taken="$taken browsing"
+        sleep 1
+        sample "$pid" 6 -mayDie -file "$D/sample-browsing.txt" >/dev/null 2>&1 || true
+    fi
     for pair in settle:idle browse:after_browse idle_after:closed; do
         ph=${pair%%:*}; name=${pair##*:}
         if [[ " $taken " != *" $name "* ]] && grep -q "\"phase\":\"$ph\"" "$D/run.jsonl" 2>/dev/null; then
@@ -114,6 +121,7 @@ pkill -f "$REMOTE/out/[B]irdsong.app/" 2>/dev/null || true
 REMOTE_SCRIPT
     mkdir -p "$OUT/vmmap"
     rsync -a "$HOST:$REMOTE/sample-idle.txt" "$OUT/vmmap/$LABEL-$i-idle.sample.txt" 2>/dev/null || true
+    rsync -a "$HOST:$REMOTE/sample-browsing.txt" "$OUT/vmmap/$LABEL-$i-browsing.sample.txt" 2>/dev/null || true
     for name in idle after_browse closed; do
         rsync -a "$HOST:$REMOTE/vmmap-$name.txt" "$OUT/vmmap/$LABEL-$i-$name.txt" 2>/dev/null || true
         rsync -a "$HOST:$REMOTE/mh-$name.txt" "$OUT/vmmap/$LABEL-$i-$name.malloc.txt" 2>/dev/null || true
