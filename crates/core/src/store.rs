@@ -185,10 +185,13 @@ impl Store {
         }
     }
 
+    /// Reads mostly come straight from the memory-mapped file, so a reader's page cache
+    /// only holds pages still in the WAL; 8 MB covers that. The writer keeps a bigger
+    /// cache for ingest bursts (FTS updates touch many pages).
     fn configure(c: &Connection) -> Result<()> {
         c.busy_timeout(std::time::Duration::from_millis(2_000))?;
         c.pragma_update(None, "foreign_keys", "ON")?;
-        c.pragma_update(None, "cache_size", -32_000)?;
+        c.pragma_update(None, "cache_size", -8_000)?;
         c.pragma_update(None, "mmap_size", 268_435_456)?;
         c.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(())
@@ -200,6 +203,7 @@ impl Store {
     /// back to 4 MB after a checkpoint instead of leaving it at its high-water mark.
     fn configure_writer(c: &Connection) -> Result<()> {
         c.set_prepared_statement_cache_capacity(64);
+        c.pragma_update(None, "cache_size", -16_000)?;
         c.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
         Ok(())
     }
@@ -207,6 +211,14 @@ impl Store {
     /// Periodic upkeep for a long-running process: fold the WAL back into the
     /// database and truncate it. Returns whether the checkpoint completed (it
     /// doesn't while a reader holds an old snapshot; the next run retries).
+    /// Hands every idle connection's page cache back to the allocator, for when the app
+    /// goes to the background. Connections busy with a query are skipped.
+    pub fn release_memory(&self) {
+        for c in self.readers.iter().filter_map(|r| r.try_lock()).chain(self.writer.try_lock()) {
+            let _ = c.execute_batch("PRAGMA shrink_memory");
+        }
+    }
+
     pub fn maintain(&self) -> Result<bool> {
         self.write(|c| {
             let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;

@@ -115,6 +115,10 @@ impl Workspace {
         let composer =
             cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder("Message"));
         let mut subs = vec![];
+        // With the window gone the app only syncs, so let SQLite hand back the page cache
+        // the window's queries warmed up.
+        let store = model.read(cx).store.clone();
+        cx.on_release(move |_, cx| cx.background_spawn(async move { store.release_memory() }).detach()).detach();
         subs.push(cx.subscribe(&search, |this, s, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = s.read(cx).value().to_string();

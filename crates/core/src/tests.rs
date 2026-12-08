@@ -604,3 +604,11 @@ fn maintenance_truncates_the_wal() {
     assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
     assert_eq!(s.feed(&FeedQuery { limit: 10, ..Default::default() }).unwrap().len(), 1);
 }
+
+#[test]
+fn release_memory_leaves_the_store_usable() {
+    let s = Store::in_memory().unwrap();
+    s.upsert_account(&acct()).unwrap();
+    s.release_memory();
+    assert!(s.maintain().is_ok());
+}
