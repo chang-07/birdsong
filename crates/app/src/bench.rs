@@ -159,6 +159,11 @@ pub fn run(out: PathBuf, window: AnyWindowHandle, model: Entity<Model>, view: En
         }
         frame(cx);
         log.phase("launch", "");
+        // BIRDSONG_BENCH_FOCUS_COMPOSER=1 puts the caret in the composer, as when Chang
+        // was typing, so the idle phases include its blink.
+        if std::env::var_os("BIRDSONG_BENCH_FOCUS_COMPOSER").is_some() {
+            let _ = window.update(cx, |_, w, cx| view.update(cx, |ws, cx| ws.bench_focus_composer(w, cx)));
+        }
         exec.timer(Duration::from_millis(5_000)).await;
         log.phase("settle", "");
 

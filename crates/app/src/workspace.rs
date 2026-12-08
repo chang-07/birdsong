@@ -766,6 +766,10 @@ impl Workspace {
 #[cfg(feature = "bench")]
 impl Workspace {
     /// Scrolls the open thread as a scroll-wheel event would.
+    pub(crate) fn bench_focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |s, cx| s.focus(window, cx));
+    }
+
     pub(crate) fn bench_scroll(&mut self, dy: Pixels, cx: &mut Context<Self>) {
         self.thread_list.scroll_by(dy);
         cx.notify();

@@ -24,7 +24,8 @@
 # default 30 s idle stretches it runs well before the after_browse capture.
 # BENCH_SAMPLE=1 also saves `sample`s of every thread while the window idles (10 s)
 # while it browses (6 s), and while it scrolls (8 s, with BIRDSONG_BENCH_SCROLL_MS);
-# BENCH_SAMPLE=scroll samples only the scroll.
+# BENCH_SAMPLE=scroll samples only the scroll. BENCH_DEACTIVATE=1 runs the app as a
+# background window (Finder brought to the front after launch).
 set -euo pipefail
 
 LABEL="${1:?usage: bench-m2.sh <label> [runs]}"
@@ -79,7 +80,7 @@ for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
     PROFILE_THIS="${BENCH_PROFILE:-}"
     [ "$i" = "${BENCH_PROFILE_RUN:-0}" ] && PROFILE_THIS=1
-    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' SAMPLE_AT='${BENCH_SAMPLE_AT:-}' EXTRA_ENV='${BENCH_ENV:-}' zsh -s" <<'REMOTE_SCRIPT'
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' SAMPLE_AT='${BENCH_SAMPLE_AT:-}' DEACTIVATE='${BENCH_DEACTIVATE:-}' EXTRA_ENV='${BENCH_ENV:-}' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
@@ -92,6 +93,16 @@ open -n "$D/out/Birdsong.app" "${MSL[@]}" --env BIRDSONG_BENCH_OUT="$D/run.jsonl
     --env BIRDSONG_BENCH_VISITS="$VISITS" --env BIRDSONG_BENCH_IDLE_MS="$IDLE"
 sleep 3
 taken=""
+# BENCH_DEACTIVATE=1 brings Finder to the front once the window is up, so Birdsong
+# runs as an inactive (background) window, the way it mostly sits.
+if [ -n "$DEACTIVATE" ]; then
+    (for s in $(seq 1 600); do
+        if grep -q '"phase":"launch"' "$D/run.jsonl" 2>/dev/null; then
+            sleep 1; osascript -e 'tell application "Finder" to activate' >/dev/null 2>&1; break
+        fi
+        sleep 0.1
+    done) &
+fi
 # BENCH_SAMPLE_AT=<s> samples every thread for 1.5 s starting <s> seconds after the
 # window opens, for catching a stall that the frame log timed.
 if [ -n "$SAMPLE_AT" ]; then
