@@ -204,6 +204,7 @@ impl Workspace {
             cx.notify();
         }));
         subs.push(cx.observe_window_activation(window, |this, window, cx| this.mark_read_if_intended(window, cx)));
+        subs.push(cx.observe_window_activation(window, |_, window, cx| steady_caret_while_inactive(window, cx)));
         subs.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
         subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
@@ -1950,6 +1951,23 @@ fn pill_button(
         .cursor_pointer()
         .child(label)
         .on_click(on_click)
+}
+
+/// gpui-component restarts the caret blink when a window becomes active but never stops
+/// it when the window goes inactive: the caret is hidden then, yet its 500 ms timer
+/// keeps notifying the focused input, and each tick redraws the whole window, twice a
+/// second for as long as Birdsong sits in the background with the composer or search
+/// field focused. A steady caret has no timer, so hold it steady while inactive.
+fn steady_caret_while_inactive(window: &Window, cx: &mut App) {
+    use gpui_kit::component::input::CursorBlink;
+    use gpui_kit::component::theme::Theme as Kit;
+    let blink = if window.is_window_active() { CursorBlink::default() } else { CursorBlink::steady() };
+    if Kit::global(cx).cursor_blink != blink {
+        Kit::global_mut(cx).cursor_blink = blink;
+        // The inputs read the policy from the Base theme, and re-time their blink
+        // when it changes.
+        Kit::sync_base(cx);
+    }
 }
 
 fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Model>) -> impl IntoElement {
