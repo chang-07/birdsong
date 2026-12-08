@@ -15,7 +15,7 @@
 # 2,800-conversation / 35,000-message store seeded by crates/core/examples/perf.rs
 # plus 900 avatars from scripts/bench/make-fixture.py (made here; m2 has no PIL).
 # Remove that folder on m2 to regenerate it. BENCH_FIXTURE_REMOTE picks another data dir
-# on m2; BENCH_PROFILE=1 runs with MallocStackLogging and saves `malloc_history -allBySize`
+# on m2; BENCH_PROFILE=1 (or BENCH_PROFILE_RUN=<n> for one run) runs with MallocStackLogging and saves `malloc_history -allBySize`
 # next to the vmmap summaries (slow; for finding what holds memory, not for timings).
 set -euo pipefail
 
@@ -68,7 +68,9 @@ trap cleanup EXIT
 
 for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
-    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='${BENCH_PROFILE:-}' zsh -s" <<'REMOTE_SCRIPT'
+    PROFILE_THIS="${BENCH_PROFILE:-}"
+    [ "$i" = "${BENCH_PROFILE_RUN:-0}" ] && PROFILE_THIS=1
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
