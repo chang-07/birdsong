@@ -161,6 +161,11 @@ pub fn run(out: PathBuf, window: AnyWindowHandle, model: Entity<Model>, view: En
         log.phase("launch", "");
         // BIRDSONG_BENCH_FOCUS_COMPOSER=1 puts the caret in the composer, as when Chang
         // was typing, so the idle phases include its blink.
+        // BIRDSONG_BENCH_HOME=1 opens the assistant home screen, sky and all, so the
+        // settle and idle_before phases measure it.
+        if std::env::var_os("BIRDSONG_BENCH_HOME").is_some() {
+            cx.update(|cx| crate::assistant::new_ask(&model, cx));
+        }
         if std::env::var_os("BIRDSONG_BENCH_FOCUS_COMPOSER").is_some() {
             let _ = window.update(cx, |_, w, cx| view.update(cx, |ws, cx| ws.bench_focus_composer(w, cx)));
         }
