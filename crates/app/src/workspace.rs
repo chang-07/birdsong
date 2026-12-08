@@ -116,9 +116,23 @@ impl Workspace {
             cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).submit_on_enter(true).placeholder("Message"));
         let mut subs = vec![];
         // With the window gone the app only syncs, so let SQLite hand back the page cache
-        // the window's queries warmed up.
+        // the window's queries warmed up, and the heap its freed pages.
         let store = model.read(cx).store.clone();
-        cx.on_release(move |_, cx| cx.background_spawn(async move { store.release_memory() }).detach()).detach();
+        cx.on_release(move |_, cx| {
+            cx.background_spawn(async move {
+                store.release_memory();
+                crate::background::trim_heap();
+            })
+            .detach()
+        })
+        .detach();
+        // Launch allocates and frees a lot (feed, threads, first frames); once it has
+        // settled, give the freed pages back.
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
+            cx.background_spawn(async { crate::background::trim_heap() }).await;
+        })
+        .detach();
         subs.push(cx.subscribe(&search, |this, s, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = s.read(cx).value().to_string();
