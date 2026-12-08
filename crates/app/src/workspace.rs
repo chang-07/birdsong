@@ -84,6 +84,8 @@ pub struct Workspace {
     thread_list: ListState,
     thread_key: Option<ThreadKey>,
     list_scroll: UniformListScrollHandle,
+    /// The conversation rows, drawn as a cached view; see [`ConversationList`].
+    conversations: Entity<ConversationList>,
     focus: FocusHandle,
     list_focus: FocusHandle,
     palette: Option<Entity<Palette>>,
@@ -231,6 +233,8 @@ impl Workspace {
             !m.is_loaded() && m.selected.is_none()
         };
         let images = crate::image_lru::ImageLru::new(crate::image_lru::BUDGET, cx);
+        let list_scroll = UniformListScrollHandle::new();
+        let conversations = cx.new(|_| ConversationList { model: model.clone(), scroll: list_scroll.clone() });
         Self {
             images,
             model,
@@ -250,7 +254,8 @@ impl Workspace {
             mention_roster: RefCell::default(),
             thread_list,
             thread_key: None,
-            list_scroll: UniformListScrollHandle::new(),
+            list_scroll,
+            conversations,
             focus: cx.focus_handle(),
             list_focus,
             palette: None,
@@ -574,6 +579,9 @@ impl Workspace {
             && let Some(ix) = m.items.iter().position(|i| &i.conversation.id == sel)
         {
             self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            // The scroll is applied when the list lays out, and a cached list only
+            // does that when it is notified.
+            self.conversations.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -1375,7 +1383,6 @@ impl Workspace {
         let count = if searching { m.hits.len() } else { m.items.len() };
         let empty = m.is_loaded() && count == 0;
         let filtered = m.account_filter.is_some() || m.filter != FeedFilter::All;
-        let theme = *t;
         let needs_you = m.spaces.current().is_some_and(|s| s.needs_you);
         let empty_text = if searching {
             ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim()))
@@ -1410,28 +1417,7 @@ impl Workspace {
                     .child(div().text_size(px(13.)).text_color(t.text3).child(empty_text.1))
                     .into_any_element()
             } else {
-                let model = self.model.clone();
-                uniform_list("conversations", count, move |range, _, cx| {
-                    let m = model.read(cx);
-                    range
-                        .filter_map(|ix| {
-                            if m.is_searching() {
-                                m.hits.get(ix).map(|h| {
-                                    let sel = m.selected.as_deref() == Some(h.message.conversation_id.as_str());
-                                    search_row(&theme, h, sel, model.clone()).into_any_element()
-                                })
-                            } else {
-                                m.items.get(ix).map(|item| {
-                                    let sel = m.selected.as_deref() == Some(item.conversation.id.as_str());
-                                    conversation_row(&theme, item, sel, model.clone()).into_any_element()
-                                })
-                            }
-                        })
-                        .collect()
-                })
-                .track_scroll(&self.list_scroll)
-                .flex_1()
-                .into_any_element()
+                self.conversations.clone().cached(StyleRefinement::default().flex_1().w_full()).into_any_element()
             })
     }
 
@@ -1980,6 +1966,46 @@ fn caret_policy(window: &Window, cx: &mut App) {
         // The inputs read the policy from the Base theme, and re-time their blink
         // when it changes.
         Kit::sync_base(cx);
+    }
+}
+
+/// The conversation (or search result) rows, as their own view so GPUI can cache them.
+/// Drawn as part of the workspace they were re-laid-out and repainted on every frame,
+/// which while scrolling a thread or typing was about 40% of each frame. Cached, they
+/// redraw only when something they read changes: the model (feed, selection, search),
+/// their own hover and scroll, or a window refresh (theme, loaded avatars). Their time
+/// labels are clock times and days, so the next feed change after midnight updates them.
+pub struct ConversationList {
+    model: Entity<Model>,
+    scroll: UniformListScrollHandle,
+}
+
+impl Render for ConversationList {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::get(cx);
+        let m = self.model.read(cx);
+        let count = if m.is_searching() { m.hits.len() } else { m.items.len() };
+        let model = self.model.clone();
+        uniform_list("conversations", count, move |range, _, cx| {
+            let m = model.read(cx);
+            range
+                .filter_map(|ix| {
+                    if m.is_searching() {
+                        m.hits.get(ix).map(|h| {
+                            let sel = m.selected.as_deref() == Some(h.message.conversation_id.as_str());
+                            search_row(&theme, h, sel, model.clone()).into_any_element()
+                        })
+                    } else {
+                        m.items.get(ix).map(|item| {
+                            let sel = m.selected.as_deref() == Some(item.conversation.id.as_str());
+                            conversation_row(&theme, item, sel, model.clone()).into_any_element()
+                        })
+                    }
+                })
+                .collect()
+        })
+        .track_scroll(&self.scroll)
+        .size_full()
     }
 }
 

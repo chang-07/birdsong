@@ -612,3 +612,30 @@ fn release_memory_leaves_the_store_usable() {
     s.release_memory();
     assert!(s.maintain().is_ok());
 }
+
+#[test]
+fn upkeep_compacts_a_mostly_empty_file_and_search_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("free.sqlite");
+    let s = Store::open(&path).unwrap();
+    s.write(|c| {
+        c.execute_batch(
+            "INSERT INTO accounts VALUES ('a', 'email', 'Work', 'me@x.test', '#000');
+             INSERT INTO conversations (id, account_id, kind, external_id, title) VALUES ('c1', 'a', 'email', 't1', 'T');
+             CREATE TABLE filler (b BLOB);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+               INSERT INTO filler SELECT zeroblob(65536) FROM n;
+             INSERT INTO messages (id, conversation_id, account_id, external_id, sender_name, sender_handle, sent_at, body)
+               VALUES ('x1', 'c1', 'a', 'm1', 'Sam', 'sam@x.test', 1, 'quarterly numbers');
+             DROP TABLE filler;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let free = |s: &Store| s.read(|c| Ok(c.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))?)).unwrap();
+    assert!(free(&s) > 1000);
+    assert!(s.maintain().unwrap());
+    assert!(free(&s) < 50, "{}", free(&s));
+    assert!(s.maintain().unwrap());
+    assert_eq!(s.search("quarterly", 10).unwrap().len(), 1);
+}

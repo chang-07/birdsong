@@ -223,22 +223,34 @@ impl Model {
         let generation = self.reload_gen;
         let store = self.store.clone();
         let (filter, account, spaces, selected) = (self.filter, self.account_filter.clone(), self.spaces.clone(), self.selected.clone());
-        let task = cx.background_executor().spawn(async move { compute(&store, filter, account, &spaces, selected) });
+        // When the open thread needs reloading too, read it in the same task so the
+        // feed and the thread land in one update and one redraw, not two.
+        let page_for = thread.then(|| self.thread_request()).flatten();
+        let selection_gen = self.selection_gen;
+        let task = cx.background_executor().spawn(async move {
+            let snap = compute(&store, filter, account, &spaces, selected);
+            let page = page_for.map(|(id, from)| {
+                let page = store.conversation_window(&id, from.as_deref(), THREAD_PAGE);
+                Prefetched { id, page, selection_gen }
+            });
+            (snap, page)
+        });
         cx.spawn(async move |this, cx| {
-            let snap = task.await;
+            let (snap, page) = task.await;
             let _ = this.update(cx, |m, cx| {
                 if m.reload_gen != generation {
                     return;
                 }
                 let changed = match snap {
-                    Ok(s) => m.apply(s, thread, cx),
+                    Ok(s) => m.apply(s, thread, page, cx),
                     Err(e) => {
                         m.error = Some(e.to_string());
                         true
                     }
                 };
-                // Most engine events touch nothing on screen; redraw only when
-                // the snapshot differs (thread loads notify for themselves).
+                // Most engine events touch nothing on screen; redraw only when the
+                // snapshot or the prefetched thread differs (separate thread loads
+                // notify for themselves).
                 if changed {
                     cx.notify();
                 }
@@ -254,7 +266,7 @@ impl Model {
     }
 
     /// Take a fresh feed snapshot; whether anything it shows changed.
-    fn apply(&mut self, s: Snapshot, thread: bool, cx: &mut Context<Self>) -> bool {
+    fn apply(&mut self, s: Snapshot, thread: bool, page: Option<Prefetched>, cx: &mut Context<Self>) -> bool {
         let first_load = !self.loaded;
         self.loaded = true;
         let fresh_items = self.items != s.items;
@@ -285,9 +297,39 @@ impl Model {
         {
             self.select_with(&id, true, cx);
         } else if self.selected.is_some() && (thread || self.thread.is_none()) {
-            self.load_selection(cx);
+            match page {
+                // Read for this selection, with nothing selected or loaded since.
+                Some(Prefetched { id, page: Ok(page), selection_gen })
+                    if selection_gen == self.selection_gen && self.selected.as_deref() == Some(id.as_str()) =>
+                {
+                    return self.set_thread(page) || changed;
+                }
+                _ => self.load_selection(cx),
+            }
         }
         changed
+    }
+
+    /// The open conversation's id, and the oldest message shown so a reload keeps
+    /// the pages already scrolled into.
+    fn thread_request(&self) -> Option<(String, Option<String>)> {
+        let id = self.selected.clone()?;
+        let from = self.thread.as_ref().filter(|(c, _)| c.id == id).and_then(|(_, msgs)| msgs.first()).map(|m| m.id.clone());
+        Some((id, from))
+    }
+
+    /// Show a freshly read page of the open thread; whether anything on screen changed.
+    /// Bumps the selection generation so an older load still in flight is dropped.
+    fn set_thread(&mut self, page: Option<ThreadPage>) -> bool {
+        self.selection_gen += 1;
+        self.thread_total = page.as_ref().map_or(0, |p| p.total);
+        let next = page.map(|p| with_older(self.thread.as_ref(), p));
+        let mut changed = false;
+        if self.thread != next {
+            self.thread = next;
+            changed = true;
+        }
+        self.reconcile_pending() || changed
     }
 
     pub fn select(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -330,7 +372,7 @@ impl Model {
         self.selection_gen += 1;
         let generation = self.selection_gen;
         let store = self.store.clone();
-        let from = self.thread.as_ref().filter(|(c, _)| c.id == id).and_then(|(_, msgs)| msgs.first()).map(|m| m.id.clone());
+        let from = self.thread_request().and_then(|(_, from)| from);
         let task = cx.background_executor().spawn(async move { store.conversation_window(&id, from.as_deref(), THREAD_PAGE) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -338,14 +380,7 @@ impl Model {
                 if m.selection_gen != generation {
                     return;
                 }
-                let page = result.ok().flatten();
-                m.thread_total = page.as_ref().map_or(0, |p| p.total);
-                let next = page.map(|p| with_older(m.thread.as_ref(), p));
-                if m.thread != next {
-                    m.thread = next;
-                    cx.notify();
-                }
-                if m.reconcile_pending() {
+                if m.set_thread(result.ok().flatten()) {
                     cx.notify();
                 }
             });
@@ -968,6 +1003,14 @@ pub(crate) fn with_older(current: Option<&(Conversation, Vec<Message>)>, page: T
         messages.splice(0..0, older.iter().cloned());
     }
     (conversation, messages)
+}
+
+/// A page of the open thread read alongside a feed reload, and the selection it was
+/// read for.
+struct Prefetched {
+    id: String,
+    page: Result<Option<ThreadPage>, birdsong_core::StoreError>,
+    selection_gen: u64,
 }
 
 struct ChangedSet {
