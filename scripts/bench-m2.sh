@@ -85,7 +85,7 @@ set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
 rm -f "$D/run.jsonl" "$D/sample-at.txt" "$D/sample-idle.txt" "$D/sample-browsing.txt" "$D/sample-scrolling.txt"
-(caffeinate -u -t 400 >/dev/null 2>&1 &)
+(caffeinate -u -t 3600 >/dev/null 2>&1 &)
 MSL=()
 [ -n "$PROFILE" ] && MSL=(--env MallocStackLogging=lite)
 for kv in ${=EXTRA_ENV}; do MSL+=(--env "$kv"); done
@@ -131,7 +131,7 @@ fi
 # phase before it is logged: settle -> idle (window open, before browsing),
 # browse -> after_browse (window open), idle_after -> closed (window gone).
 # Snapshots are taken 20 s into the stretch.
-for s in $(seq 1 400); do
+for s in $(seq 1 3600); do
     pid=$(pgrep -f "$REMOTE/out/[B]irdsong.app/" | head -1)
     [ -n "$pid" ] || break
     # Browsing starts when idle_before is logged and lasts about 10 s.
