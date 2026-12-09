@@ -140,6 +140,7 @@ pub fn run(out: PathBuf, window: AnyWindowHandle, model: Entity<Model>, view: En
     let launched = Instant::now();
     let mut log = Log { out, start: launched, last: sample(), last_at: launched, frames: (0, 0, 0) };
     let visits = env_ms("BIRDSONG_BENCH_VISITS", 300) as usize;
+    let cycles = env_ms("BIRDSONG_BENCH_CYCLES", 1).max(1);
     let idle = env_ms("BIRDSONG_BENCH_IDLE_MS", 30_000);
     let scroll = env_ms("BIRDSONG_BENCH_SCROLL_MS", 0);
     cx.spawn(async move |cx| {
@@ -178,35 +179,39 @@ pub fn run(out: PathBuf, window: AnyWindowHandle, model: Entity<Model>, view: En
         // Browse: open conversations one after another, drawing each, across every
         // workspace. This loads threads, avatars and previews the way scrolling would.
         let spaces = model.read_with(cx, |m, _| (0..).take_while(|i| m.spaces.nth(*i).is_some()).count());
-        let mut opened = 0usize;
-        let mut worst = Duration::ZERO;
-        let t = Instant::now();
-        'outer: for space in 0..spaces.max(1) {
-            model.update(cx, |m, cx| m.show_space_at(space, cx));
-            exec.timer(Duration::from_millis(600)).await;
-            let ids: Vec<String> = model.read_with(cx, |m, _| m.items.iter().map(|i| i.conversation.id.clone()).collect());
-            for id in ids {
-                if opened >= visits {
-                    break 'outer;
+        // BIRDSONG_BENCH_CYCLES=<n> repeats the browse pass n times, logging each but the
+        // last as a "cycle" phase, to see whether memory levels off or keeps climbing.
+        for cycle in 0..cycles {
+            let mut opened = 0usize;
+            let mut worst = Duration::ZERO;
+            let t = Instant::now();
+            'outer: for space in 0..spaces.max(1) {
+                model.update(cx, |m, cx| m.show_space_at(space, cx));
+                exec.timer(Duration::from_millis(600)).await;
+                let ids: Vec<String> = model.read_with(cx, |m, _| m.items.iter().map(|i| i.conversation.id.clone()).collect());
+                for id in ids {
+                    if opened >= visits {
+                        break 'outer;
+                    }
+                    let one = Instant::now();
+                    model.update(cx, |m, cx| m.select(&id, cx));
+                    // Let the thread load off the main thread, then draw it.
+                    exec.timer(Duration::from_millis(15)).await;
+                    frame(cx);
+                    worst = worst.max(one.elapsed());
+                    opened += 1;
                 }
-                let one = Instant::now();
-                model.update(cx, |m, cx| m.select(&id, cx));
-                // Let the thread load off the main thread, then draw it.
-                exec.timer(Duration::from_millis(15)).await;
-                frame(cx);
-                worst = worst.max(one.elapsed());
-                opened += 1;
             }
+            let took = t.elapsed();
+            log.phase(
+                if cycle + 1 == cycles { "browse" } else { "cycle" },
+                &format!(
+                    ",\"opened\":{opened},\"ms_per_open\":{:.2},\"worst_open_ms\":{:.1}",
+                    took.as_secs_f64() * 1e3 / opened.max(1) as f64,
+                    worst.as_secs_f64() * 1e3
+                ),
+            );
         }
-        let took = t.elapsed();
-        log.phase(
-            "browse",
-            &format!(
-                ",\"opened\":{opened},\"ms_per_open\":{:.2},\"worst_open_ms\":{:.1}",
-                took.as_secs_f64() * 1e3 / opened.max(1) as f64,
-                worst.as_secs_f64() * 1e3
-            ),
-        );
 
         // Scroll (opt-in): scroll the open thread the way a fast trackpad flick does,
         // an event every 8 ms, reversing every 2 s, and let the display link pace
