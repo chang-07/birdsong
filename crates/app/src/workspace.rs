@@ -23,7 +23,7 @@ use crate::format;
 use crate::model::{Mode, Model, ModelEvent, PendingSend, PendingState};
 use crate::palette::{Command, Palette, PaletteEvent, Scope};
 use crate::sources::SourceInfo;
-use crate::theme::{Theme, hex, sender_color, tint};
+use crate::theme::{Theme, hex, sender_color};
 
 actions!(
     birdsong,
@@ -952,22 +952,22 @@ impl Workspace {
         let row = |id: &'static str, icon: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>| {
             div()
                 .id(id)
-                .h(px(30.))
+                .h(px(28.))
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(9.))
+                .gap(px(8.))
                 .rounded(px(6.))
-                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if on { t.text } else { t.text2 })
-                .when(on, |d| d.bg(t.selected))
-                .hover(|s| s.bg(t.hover))
+                .when(on, |d| d.bg(t.nav_active))
+                .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
                 .cursor_pointer()
-                .child(svg().path(format!("icons/{icon}.svg")).flex_none().size(px(15.)).text_color(if on { t.text } else { t.text3 }))
-                .child(div().flex_1().child(label))
+                .child(svg().path(format!("icons/{icon}.svg")).flex_none().size(px(16.)).text_color(if on { t.text } else { t.text3 }))
+                .child(div().flex_1().min_w_0().truncate().child(label))
                 .children(trailing)
         };
-        let count = |n: usize| div().text_size(px(11.5)).text_color(t.text3).child(n.to_string()).into_any_element();
+        let count = |n: usize| div().flex_none().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(n.to_string()).into_any_element();
         div()
             .w(px(240.))
             .h_full()
@@ -978,8 +978,10 @@ impl Workspace {
             .relative()
             .border_r_1()
             .border_color(t.divider)
-            .px(px(8.))
+            .pl(px(12.))
+            .pr(px(4.))
             .pb(px(8.))
+            .gap(px(1.))
             .child(
                 div()
                     .absolute()
@@ -987,19 +989,29 @@ impl Workspace {
                     .right_0()
                     .bottom_0()
                     .h(px(120.))
-                    .child(crate::pixels::backdrop(crate::pixels::Pattern::Sidebar, t.sidebar, t.text, if t.dark { 0.13 } else { 0.09 })),
+                    .child(crate::pixels::backdrop(crate::pixels::Pattern::Sidebar, t.sidebar, t.text, if t.dark { 0.09 } else { 0.06 })),
             )
             .child(
                 div()
                     .window_control_area(WindowControlArea::Drag)
-                    .pt(px(40.))
-                    .pb(px(12.))
-                    .px(px(8.))
+                    .pt(px(42.))
+                    .pb(px(10.))
+                    .px(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(crate::quill::mark(15., t.text))
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Birdsong")),
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(t.nav_active)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::quill::mark(12., t.text)),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Birdsong")),
             )
             .child(crate::assistant::sidebar_new_ask(&self.model, t, cx))
             .child(
@@ -1029,12 +1041,13 @@ impl Workspace {
                     false,
                     (pending > 0).then(|| {
                         div()
+                            .flex_none()
                             .px(px(6.))
-                            .rounded(px(5.))
-                            .bg(tint("#B7791F", 0.12))
+                            .rounded_full()
+                            .bg(t.amber.opacity(0.14))
                             .text_color(t.amber)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
                             .child(pending.to_string())
                             .into_any_element()
                     }),
@@ -1053,17 +1066,17 @@ impl Workspace {
                     "Calendar".into(),
                     m.mode == Mode::Calendar,
                     self.calendar.read(cx).next_event_label().map(|n| {
-                        div().text_size(px(11.5)).text_color(t.text3).child(n).into_any_element()
+                        div().flex_none().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(n).into_any_element()
                     }),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
             )
             .child(
                 div()
-                    .pt(px(20.))
+                    .pt(px(18.))
                     .pb(px(6.))
                     .px(px(8.))
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text3)
                     .child("Accounts"),
@@ -1075,18 +1088,19 @@ impl Workspace {
                     div()
                         .id(SharedString::from(format!("acct-{id}")))
                         .h(px(28.))
+                        .mb(px(1.))
                         .px(px(8.))
                         .flex()
                         .items_center()
-                        .gap(px(9.))
+                        .gap(px(8.))
                         .rounded(px(6.))
-                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(if on { t.text } else { t.text2 })
-                        .when(on, |d| d.bg(t.selected))
-                        .hover(|s| s.bg(t.hover))
+                        .when(on, |d| d.bg(t.nav_active))
+                        .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
                         .cursor_pointer()
-                        // Centered in a 15-point slot, so the dots line up with the icons above.
-                        .child(div().w(px(15.)).flex_none().flex().justify_center().child(div().size(px(7.)).rounded_full().bg(hex(&color))))
+                        // Centered in a 16-point slot, so the dots line up with the icons above.
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(div().size(px(8.)).rounded_full().bg(hex(&color))))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let t = target.clone();
@@ -1103,22 +1117,23 @@ impl Workspace {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
                     // A solid strip, so the dot pattern behind it does not run through the text.
-                    .mx(px(-8.))
+                    .ml(px(-12.))
+                    .mr(px(-4.))
                     .mb(px(-8.))
-                    .pt(px(9.))
-                    .pb(px(11.))
-                    .px(px(14.))
+                    .h(px(36.))
+                    .flex_none()
+                    .px(px(20.))
                     .bg(t.sidebar)
-                    .hover(|s| s.bg(t.hover))
-                    .border_t_1()
-                    .border_color(t.divider)
+                    .hover(|s| s.bg(t.nav_hover))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().bg(if failing == 0 { t.live } else { t.destructive }))
+                    .gap(px(8.))
+                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(
+                        div().size(px(6.)).rounded_full().bg(if failing == 0 { t.live } else { t.destructive }),
+                    ))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .text_color(if failing == 0 { t.text3 } else { t.destructive })
                             .child(if failing == 0 {
                                 format!("{live} sources · live")

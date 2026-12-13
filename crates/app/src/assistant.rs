@@ -1185,16 +1185,16 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
 fn sidebar_row(t: &Theme, id: SharedString, on: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(30.))
+        .h(px(28.))
         .px(px(8.))
         .flex()
         .items_center()
-        .gap(px(9.))
+        .gap(px(8.))
         .rounded(px(6.))
-        .text_size(px(13.5))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if on { t.text } else { t.text2 })
-        .when(on, |d| d.bg(t.selected))
-        .hover(|s| s.bg(t.hover))
+        .when(on, |d| d.bg(t.nav_active))
+        .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
         .cursor_pointer()
 }
 
@@ -1203,9 +1203,9 @@ pub fn sidebar_new_ask(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
     let on = m.mode == Mode::Assistant && m.assistant.read(cx).turns.is_empty();
     let model = model.clone();
     sidebar_row(t, "nav-new-ask".into(), on)
-        .child(svg().path("icons/sparkles.svg").flex_none().size(px(15.)).text_color(if on { t.text } else { t.text3 }))
+        .child(svg().path("icons/sparkles.svg").flex_none().size(px(16.)).text_color(if on { t.text } else { t.text3 }))
         .child(div().flex_1().child("New ask"))
-        .child(div().text_size(px(11.)).text_color(t.text4).child("⌘1"))
+        .child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child("⌘1"))
         .on_click(move |_, _, cx| new_ask(&model, cx))
         .into_any_element()
 }
@@ -1253,7 +1253,7 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
     }
     let mut col = div().id("assistant-history").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
     for (label, sessions) in groups.into_iter().filter(|g| !g.1.is_empty()) {
-        col = col.child(div().pt(px(14.)).pb(px(4.)).px(px(8.)).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(label));
+        col = col.child(div().pt(px(14.)).pb(px(4.)).px(px(8.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text3).child(label));
         for s in sessions {
             let on = active.as_deref() == Some(s.id.as_str());
             let group = SharedString::from(format!("hist-{}", s.id));
@@ -1262,18 +1262,19 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
                 div()
                     .id(group.clone())
                     .group(group.clone())
-                    .h(px(29.))
+                    .h(px(28.))
+                    .flex_none()
                     .px(px(8.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .rounded(px(6.))
-                    .when(on, |d| d.bg(t.selected))
-                    .hover(|s| s.bg(t.hover))
+                    .when(on, |d| d.bg(t.nav_active))
+                    .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| open_session(&open_m, &open_id, cx))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(if on { t.text } else { t.text3 }).child(s.title.clone()))
-                    .child(div().text_size(px(11.)).text_color(t.text4).child(short_time(s.updated_at)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(if on { t.text } else { t.text2 }).child(s.title.clone()))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text3).child(short_time(s.updated_at)))
                     .child(
                         div()
                             .id(SharedString::from(format!("del-{}", s.id)))
