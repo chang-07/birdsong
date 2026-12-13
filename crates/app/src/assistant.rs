@@ -1019,13 +1019,17 @@ where
 fn pill(t: &Theme, id: SharedString, label: impl Into<SharedString>, filled: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(14.))
-        .py(px(7.))
-        .rounded_full()
+        .h(px(28.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
         .border_1()
         .border_color(t.border)
-        .text_size(px(13.5))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if filled { t.text } else { t.text2 })
+        .hover(|s| s.bg(t.hover))
         .when(filled, |d| d.bg(t.selected))
         .cursor_pointer()
         .child(label.into())
@@ -1045,7 +1049,7 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
         InlineSummary::Loading => div().text_size(px(13.)).text_color(t.text3).child("Reading the conversation…").into_any_element(),
         InlineSummary::Done(text) => TextView::markdown(SharedString::from(format!("summary-{}", conv.id)), text)
             .text_size(px(13.))
-            .text_color(t.text2)
+            .text_color(t.text)
             .selectable(true)
             .into_any_element(),
         InlineSummary::Failed(message) => div()
@@ -1066,16 +1070,19 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
             .into_any_element(),
     };
     div()
-        .px(px(18.))
-        .pt(px(10.))
+        .w_full()
+        .max_w(px(720. + 48.))
+        .mx_auto()
+        .px(px(24.))
+        .pt(px(12.))
         .child(
             div()
-                .px(px(12.))
-                .py(px(10.))
+                .px(px(14.))
+                .py(px(12.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(t.accent.opacity(0.22))
-                .bg(linear_gradient(180., linear_color_stop(t.accent.opacity(0.09), 0.), linear_color_stop(t.accent.opacity(0.015), 1.)))
+                .border_color(t.accent.opacity(0.4))
+                .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1084,8 +1091,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(div().text_size(px(12.)).text_color(t.accent).child("✦"))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child("Summary"))
+                        .child(svg().path("icons/feather.svg").size(px(13.)).text_color(t.accent))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child("Summary"))
                         .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} {}", if count == 1 { "message" } else { "messages" })))
                         .child(div().flex_1())
                         .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
@@ -1661,7 +1668,7 @@ impl AssistantView {
                 .flex()
                 .justify_end()
                 .pl(px(120.))
-                .child(div().px(px(18.)).py(px(11.)).rounded(px(22.)).bg(t.muted).text_size(px(15.)).child(turn.text.clone()))
+                .child(div().px(px(12.)).py(px(7.)).rounded(px(16.)).bg(t.bubble_out).text_color(t.bubble_out_text).text_size(px(13.5)).line_height(px(19.5)).child(turn.text.clone()))
                 .into_any_element();
         }
         let expanded = self.expanded.contains(&turn.id);
@@ -1800,8 +1807,8 @@ impl AssistantView {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(div().truncate().text_size(px(12.5)).text_color(t.text3).child(subtitle)),
+                            .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(div().truncate().text_size(px(11.5)).text_color(t.text3).child(subtitle)),
                     )
                     .child(
                         div()
@@ -1825,24 +1832,36 @@ impl AssistantView {
             .child(
                 div()
                     .pl(px(58.))
-                    .pr(px(16.))
+                    .pr(px(14.))
                     .py(px(12.))
-                    .bg(t.hover)
                     .border_t_1()
                     .border_color(t.divider)
                     .flex()
-                    .items_center()
-                    .gap(px(12.))
+                    .items_end()
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
-                            .child(div().text_size(px(12.)).text_color(t.text3).child("Draft"))
+                            .gap(px(6.))
                             .child(draft_details_view(t, item))
-                            .child(div().text_size(px(15.)).child(item.body.clone())),
+                            .child(
+                                div().flex().child(
+                                    div()
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(16.))
+                                        .border_1()
+                                        .border_dashed()
+                                        .border_color(t.accent.opacity(0.4))
+                                        .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
+                                        .text_size(px(13.5))
+                                        .line_height(px(19.5))
+                                        .child(item.body.clone()),
+                                ),
+                            ),
                     )
                     .child(pill(t, SharedString::from(format!("discard-{}", item.id)), "Discard", false).on_click(move |_, _, cx| {
                         let id = rej_id.clone();
@@ -1851,15 +1870,17 @@ impl AssistantView {
                     .child(
                         div()
                             .id(SharedString::from(format!("send-{}", item.id)))
-                            .px(px(16.))
-                            .py(px(7.))
-                            .rounded_full()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
                             .bg(t.primary)
                             .text_color(t.primary_fg)
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
-                            .child("Send")
+                            .child("Approve & send")
                             .on_click(move |_, _, cx| {
                                 let id = ok_id.clone();
                                 ok_m.update(cx, |m, cx| m.approve(id, cx));
@@ -1952,20 +1973,20 @@ impl AssistantView {
                 div().w_full().flex().justify_center().px(px(24.)).pt(px(8.)).pb(px(22.)).child(
                     div()
                         .w_full()
-                        .max_w(px(780.))
-                        .pl(px(20.))
+                        .max_w(px(720.))
+                        .pl(px(14.))
                         .pr(px(8.))
                         .py(px(8.))
-                        .rounded(px(28.))
-                        .bg(t.field)
+                        .rounded(px(12.))
+                        .bg(t.raised)
                         .border_1()
                         .border_color(t.border)
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().min_w_0().text_size(px(15.)).child(Textarea::new(&self.followup).appearance(false)))
+                        .child(div().flex_1().min_w_0().text_size(px(13.5)).child(Textarea::new(&self.followup).appearance(false)))
                         .children(send_all)
-                        .child(self.send_button(t, "followup-send", 38., self.followup.clone(), cx)),
+                        .child(self.send_button(t, "followup-send", 28., self.followup.clone(), cx)),
                 ),
             )
             .into_any_element()
