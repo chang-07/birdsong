@@ -1205,6 +1205,9 @@ impl Workspace {
             (title, subtitle, info, (c.external_id.clone(), faces), c.unread_count > 0, c.archived, c.muted, crate::companion::is_companion(&c.account_id))
         });
         let pad = if m.sidebar_hidden { 84. } else { 18. };
+        let search_hint = (m.search.is_empty())
+            .then(|| cx.try_global::<crate::keymap::KeyBindings>().and_then(|k| k.hint(crate::keymap::ShortcutAction::Search)))
+            .flatten();
         div()
             .h(px(52.))
             .flex_none()
@@ -1284,7 +1287,13 @@ impl Workspace {
                             .w(px(200.))
                             .min_w(px(110.))
                             .flex_shrink(1.)
-                            .child(Input::new(&self.search).small().cleanable(true)),
+                            .child(
+                                Input::new(&self.search)
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(svg().path("icons/search.svg").size(px(13.)).text_color(t.text3))
+                                    .when_some(search_hint, |i, hint| i.suffix(kbd(t, hint))),
+                            ),
                     ),
             )
     }
@@ -1986,6 +1995,22 @@ fn tool_button(
         .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text2))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
         .on_click(on_click)
+}
+
+/// A key hint chip, as T3 Code shows next to its controls.
+fn kbd(t: &Theme, keys: String) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .h(px(17.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(t.border)
+        .text_size(px(10.5))
+        .text_color(t.text3)
+        .child(keys)
 }
 
 fn pill_button(
