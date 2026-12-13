@@ -1201,11 +1201,12 @@ fn sidebar_row(t: &Theme, id: SharedString, on: bool) -> Stateful<Div> {
 pub fn sidebar_new_ask(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let on = m.mode == Mode::Assistant && m.assistant.read(cx).turns.is_empty();
+    let hint = cx.try_global::<crate::keymap::KeyBindings>().and_then(|k| k.hint(crate::keymap::ShortcutAction::NewAsk));
     let model = model.clone();
     sidebar_row(t, "nav-new-ask".into(), on)
         .child(svg().path("icons/sparkles.svg").flex_none().size(px(16.)).text_color(if on { t.text } else { t.text3 }))
         .child(div().flex_1().child("New ask"))
-        .child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child("⌘1"))
+        .children(hint.map(|h| div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(h)))
         .on_click(move |_, _, cx| new_ask(&model, cx))
         .into_any_element()
 }
