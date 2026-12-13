@@ -218,7 +218,19 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("5-search", cx);
+        model.update(cx, |m, cx| m.set_search("zzqx".into(), cx));
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("5-search-empty", cx);
         model.update(cx, |m, cx| m.set_search(String::new(), cx));
+        model.update(cx, |m, cx| m.set_filter(birdsong_core::FeedFilter::Archived, cx));
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("5-archive-empty", cx);
+        model.update(cx, |m, cx| m.set_filter(birdsong_core::FeedFilter::All, cx));
+        wait(300).await;
         model.update(cx, |m, cx| {
             if let Some(c) = m.items.first().map(|i| i.conversation.clone()) {
                 let _ = m.engine.store.enqueue_draft(&birdsong_core::outbox::Draft {

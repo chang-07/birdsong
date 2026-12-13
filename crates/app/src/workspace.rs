@@ -23,7 +23,7 @@ use crate::format;
 use crate::model::{Mode, Model, ModelEvent, PendingSend, PendingState};
 use crate::palette::{Command, Palette, PaletteEvent, Scope};
 use crate::sources::SourceInfo;
-use crate::theme::{Theme, hex, sender_color, tint};
+use crate::theme::{Theme, hex, sender_color};
 
 actions!(
     birdsong,
@@ -940,31 +940,34 @@ impl Workspace {
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
         let (live, failing) = m.live_summary();
-        let inbox_on = m.mode == Mode::Inbox && m.filter == FeedFilter::All && m.account_filter.is_none();
+        // The Birdsong row has its own highlight; while its chat is open, the feed row stays plain.
+        let companion_open = m.companion.as_ref().is_some_and(|(id, _)| m.selected.as_deref() == Some(id.as_str()));
+        let inbox_on = m.mode == Mode::Inbox && m.filter == FeedFilter::All && m.account_filter.is_none() && !companion_open;
         let pending = m.pending_outbox().count();
         let accounts: Vec<(String, String, String)> =
             m.statuses.iter().map(|s| (s.account.id.clone(), s.account.label.clone(), s.account.color_hex.clone())).collect();
         let account_filter = m.account_filter.clone();
         let feed_badge = m.badge(m.spaces.active_id());
         let feed_name: SharedString = m.spaces.current().map_or_else(|| "Inbox".to_string(), |s| s.name.clone()).into();
-        let row = |id: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>| {
+        let row = |id: &'static str, icon: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>| {
             div()
                 .id(id)
-                .h(px(30.))
+                .h(px(28.))
                 .px(px(8.))
                 .flex()
                 .items_center()
-                .gap(px(9.))
+                .gap(px(8.))
                 .rounded(px(6.))
-                .text_size(px(13.5))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(if on { t.text } else { t.text2 })
-                .when(on, |d| d.bg(t.selected))
-                .hover(|s| s.bg(t.hover))
+                .when(on, |d| d.bg(t.nav_active))
+                .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
                 .cursor_pointer()
-                .child(div().flex_1().child(label))
+                .child(svg().path(format!("icons/{icon}.svg")).flex_none().size(px(16.)).text_color(if on { t.text } else { t.text3 }))
+                .child(div().flex_1().min_w_0().truncate().child(label))
                 .children(trailing)
         };
-        let count = |n: usize| div().text_size(px(11.5)).text_color(t.text3).child(n.to_string()).into_any_element();
+        let count = |n: usize| div().flex_none().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(n.to_string()).into_any_element();
         div()
             .w(px(240.))
             .h_full()
@@ -975,8 +978,10 @@ impl Workspace {
             .relative()
             .border_r_1()
             .border_color(t.divider)
-            .px(px(8.))
+            .pl(px(12.))
+            .pr(px(4.))
             .pb(px(8.))
+            .gap(px(1.))
             .child(
                 div()
                     .absolute()
@@ -984,33 +989,44 @@ impl Workspace {
                     .right_0()
                     .bottom_0()
                     .h(px(120.))
-                    .child(crate::pixels::backdrop(crate::pixels::Pattern::Sidebar, t.sidebar, t.text, if t.dark { 0.13 } else { 0.09 })),
+                    .child(crate::pixels::backdrop(crate::pixels::Pattern::Sidebar, t.sidebar, t.text, if t.dark { 0.09 } else { 0.06 })),
             )
             .child(
                 div()
                     .window_control_area(WindowControlArea::Drag)
-                    .pt(px(40.))
-                    .pb(px(12.))
-                    .px(px(8.))
+                    .pt(px(42.))
+                    .pb(px(10.))
+                    .px(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(crate::quill::mark(15., t.text))
-                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Birdsong")),
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .flex_none()
+                            .rounded(px(6.))
+                            .bg(t.nav_active)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::quill::mark(12., t.text)),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Birdsong")),
             )
             .child(crate::assistant::sidebar_new_ask(&self.model, t, cx))
             .child(
-                row("nav-inbox", feed_name, inbox_on, (feed_badge > 0).then(|| count(feed_badge)))
+                row("nav-inbox", "inbox", feed_name, inbox_on, (feed_badge > 0).then(|| count(feed_badge)))
                     .on_click(cx.listener(|this, _, _, cx| this.model.update(cx, |m, cx| m.show_feed(cx)))),
             )
             .children(m.companion.clone().map(|(id, unread)| {
                 let on = m.mode == Mode::Inbox && m.selected.as_deref() == Some(id.as_str());
-                row("nav-birdsong", "Birdsong".into(), on, (unread > 0).then(|| count(unread as usize)))
+                row("nav-birdsong", "feather", "Birdsong".into(), on, (unread > 0).then(|| count(unread as usize)))
                     .on_click(cx.listener(move |this, _, w, cx| this.run(Command::OpenChat(id.clone()), w, cx)))
             }))
             .child(
                 row(
                     "nav-unread",
+                    "circle-dot",
                     "Unread".into(),
                     m.mode == Mode::Inbox && m.filter == FeedFilter::Unread,
                     (m.unread_total > 0).then(|| count(m.unread_total as usize)),
@@ -1020,16 +1036,18 @@ impl Workspace {
             .child(
                 row(
                     "nav-drafts",
+                    "pen-line",
                     "Drafts to approve".into(),
                     false,
                     (pending > 0).then(|| {
                         div()
+                            .flex_none()
                             .px(px(6.))
-                            .rounded(px(5.))
-                            .bg(tint("#B7791F", 0.12))
+                            .rounded_full()
+                            .bg(t.amber.opacity(0.14))
                             .text_color(t.amber)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
                             .child(pending.to_string())
                             .into_any_element()
                     }),
@@ -1037,27 +1055,28 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.run(Command::Approvals, w, cx))),
             )
             .child(
-                row("nav-archive", "Archive".into(), m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
+                row("nav-archive", "archive", "Archive".into(), m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx))),
             )
             .child(crate::assistant::sidebar_history(&self.model, t, cx))
             .child(
                 row(
                     "nav-calendar",
+                    "calendar",
                     "Calendar".into(),
                     m.mode == Mode::Calendar,
                     self.calendar.read(cx).next_event_label().map(|n| {
-                        div().text_size(px(11.5)).text_color(t.text3).child(n).into_any_element()
+                        div().flex_none().text_size(px(12.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(n).into_any_element()
                     }),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
             )
             .child(
                 div()
-                    .pt(px(20.))
+                    .pt(px(18.))
                     .pb(px(6.))
                     .px(px(8.))
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text3)
                     .child("Accounts"),
@@ -1069,17 +1088,19 @@ impl Workspace {
                     div()
                         .id(SharedString::from(format!("acct-{id}")))
                         .h(px(28.))
+                        .mb(px(1.))
                         .px(px(8.))
                         .flex()
                         .items_center()
-                        .gap(px(9.))
+                        .gap(px(8.))
                         .rounded(px(6.))
-                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(if on { t.text } else { t.text2 })
-                        .when(on, |d| d.bg(t.selected))
-                        .hover(|s| s.bg(t.hover))
+                        .when(on, |d| d.bg(t.nav_active))
+                        .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
                         .cursor_pointer()
-                        .child(div().size(px(7.)).rounded_full().bg(hex(&color)))
+                        // Centered in a 16-point slot, so the dots line up with the icons above.
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(div().size(px(8.)).rounded_full().bg(hex(&color))))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let t = target.clone();
@@ -1095,17 +1116,24 @@ impl Workspace {
                     .id("sources-status")
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
-                    .pt(px(10.))
-                    .px(px(6.))
-                    .border_t_1()
-                    .border_color(t.divider)
+                    // A solid strip, so the dot pattern behind it does not run through the text.
+                    .ml(px(-12.))
+                    .mr(px(-4.))
+                    .mb(px(-8.))
+                    .h(px(36.))
+                    .flex_none()
+                    .px(px(20.))
+                    .bg(t.sidebar)
+                    .hover(|s| s.bg(t.nav_hover))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(div().size(px(6.)).rounded_full().bg(if failing == 0 { t.live } else { t.destructive }))
+                    .gap(px(8.))
+                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(
+                        div().size(px(6.)).rounded_full().bg(if failing == 0 { t.live } else { t.destructive }),
+                    ))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .text_color(if failing == 0 { t.text3 } else { t.destructive })
                             .child(if failing == 0 {
                                 format!("{live} sources · live")
@@ -1178,11 +1206,14 @@ impl Workspace {
         let header = m.selected_conversation().map(|c| {
             let info = m.source_info(c);
             let people = m.participants_line(c);
-            let (title, subtitle) = if c.kind == AccountKind::Email {
-                (if people.is_empty() { info.name.clone() } else { people }, info.name.clone())
+            // Mail shows the subject, as the list row does, with the account and the people under it.
+            let subtitle = [info.name.clone(), people.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let title = if !info.title.trim().is_empty() {
+                info.title.clone()
+            } else if !people.is_empty() {
+                people
             } else {
-                let sub = [info.name.clone(), people].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                (info.title.clone(), sub)
+                info.name.clone()
             };
             let faces: Vec<(String, String)> = match m.thread.as_ref().filter(|(t, _)| t.id == c.id) {
                 Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), 3)
@@ -1194,6 +1225,9 @@ impl Workspace {
             (title, subtitle, info, (c.external_id.clone(), faces), c.unread_count > 0, c.archived, c.muted, crate::companion::is_companion(&c.account_id))
         });
         let pad = if m.sidebar_hidden { 84. } else { 18. };
+        let search_hint = (m.search.is_empty())
+            .then(|| cx.try_global::<crate::keymap::KeyBindings>().and_then(|k| k.hint(crate::keymap::ShortcutAction::Search)))
+            .flatten();
         div()
             .h(px(52.))
             .flex_none()
@@ -1273,7 +1307,13 @@ impl Workspace {
                             .w(px(200.))
                             .min_w(px(110.))
                             .flex_shrink(1.)
-                            .child(Input::new(&self.search).small().cleanable(true)),
+                            .child(
+                                Input::new(&self.search)
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(svg().path("icons/search.svg").size(px(13.)).text_color(t.text3))
+                                    .when_some(search_hint, |i, hint| i.suffix(kbd(t, hint))),
+                            ),
                     ),
             )
     }
@@ -1397,14 +1437,14 @@ impl Workspace {
         let empty = m.is_loaded() && count == 0;
         let filtered = m.account_filter.is_some() || m.filter != FeedFilter::All;
         let needs_you = m.spaces.current().is_some_and(|s| s.needs_you);
-        let empty_text = if searching {
-            ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim()))
+        let (empty_icon, empty_text) = if searching {
+            ("search-x", ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim())))
         } else if m.filter == FeedFilter::Archived {
-            ("Nothing archived".into(), String::new())
+            ("archive", ("Nothing archived".into(), "Conversations you archive wait here.".into()))
         } else if needs_you && !filtered {
-            ("Nobody is waiting on you".into(), "Conversations leave the inbox once you reply.".into())
+            ("circle-check", ("Nobody is waiting on you".into(), "Conversations leave the inbox once you reply.".into()))
         } else {
-            ("Nothing here yet".into(), "New messages from this workspace's accounts land here.".into())
+            ("inbox", ("Nothing here yet".into(), "New messages from this workspace's accounts land here.".into()))
         };
         let switcher = self.render_switcher(t, !filtered && !searching, cx);
         div()
@@ -1426,8 +1466,22 @@ impl Workspace {
                     .justify_center()
                     .gap(px(5.))
                     .px(px(24.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child(empty_text.0))
-                    .child(div().text_size(px(13.)).text_color(t.text3).child(empty_text.1))
+                    .pb(px(40.))
+                    .child(
+                        div()
+                            .mb(px(8.))
+                            .size(px(40.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.field)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg().path(format!("icons/{empty_icon}.svg")).size(px(18.)).text_color(t.text3)),
+                    )
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child(empty_text.0))
+                    .child(div().text_size(px(12.5)).text_color(t.text3).text_center().child(empty_text.1))
                     .into_any_element()
             } else {
                 self.conversations.clone().cached(StyleRefinement::default().flex_1().w_full()).into_any_element()
@@ -1563,39 +1617,86 @@ impl Workspace {
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
                     .children(self.reply_banner(t, cx))
                     .children(self.attachment_tray(t, cx))
-                    .child(
-                        div()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.page)
-                            .px(px(4.))
-                            .py(px(2.))
-                            .flex()
-                            .items_end()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("attach")
-                                    .flex_none()
-                                    .mb(px(5.))
-                                    .size(px(26.))
-                                    .rounded(px(13.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(17.))
-                                    .text_color(t.text3)
-                                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                                    .cursor_pointer()
-                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Attach a photo or file").build(w, cx))
-                                    .child("+")
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
-                            )
-                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false))),
-                    ),
+                    .child(self.composer_card(t, cx)),
             )
             .into_any_element()
+    }
+
+    /// The composer, laid out like T3 Code's: the text on top, and a toolbar row under
+    /// it with attach and the sending account on the left, the send hint and a round
+    /// send button on the right.
+    fn composer_card(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.model.read(cx);
+        let via = m.selected_conversation().filter(|c| !m.source_info(c).name.is_empty()).map(|c| {
+            let info = m.source_info(c);
+            (info.name.clone(), if c.kind == AccountKind::Email { t.text4 } else { hex(&info.color) })
+        });
+        let footer_icon = |id: &'static str, icon: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .size(px(26.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(t.hover))
+                .cursor_pointer()
+                .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        };
+        div()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.raised)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .child(div().px(px(10.)).pt(px(6.)).min_w_0().child(Textarea::new(&self.composer).appearance(false)))
+            .child(
+                div()
+                    .h(px(36.))
+                    .pl(px(6.))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(footer_icon("attach", "paperclip", "Attach a photo or file").on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
+                    .children(via.map(|(name, color)| {
+                        div()
+                            .flex_none()
+                            .h(px(22.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(t.muted)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(t.text2)
+                            .child(div().size(px(6.)).rounded_full().bg(color))
+                            .child(name)
+                    }))
+                    .child(div().flex_1())
+                    .child(div().flex_none().pr(px(4.)).text_size(px(11.)).text_color(t.text4).child("↵ to send"))
+                    .child(
+                        div()
+                            .id("send")
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded_full()
+                            .bg(t.primary)
+                            .hover(|s| s.opacity(0.85))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(svg().path("icons/arrow-up.svg").size(px(14.)).text_color(t.primary_fg))
+                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Send").build(w, cx))
+                            .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
+                    ),
+            )
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
@@ -1928,6 +2029,22 @@ fn tool_button(
         .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text2))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
         .on_click(on_click)
+}
+
+/// A key hint chip, as T3 Code shows next to its controls.
+fn kbd(t: &Theme, keys: String) -> impl IntoElement {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .h(px(17.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(t.border)
+        .text_size(px(10.5))
+        .text_color(t.text3)
+        .child(keys)
 }
 
 fn pill_button(
