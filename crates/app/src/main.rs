@@ -131,8 +131,29 @@ fn boot() -> anyhow::Result<Booted> {
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }
     });
+    // Every sync write and every query warms some connection's page cache, and an
+    // idle cache is never handed back on its own: over hours of sync that held up to
+    // the caps (~40 MB). Pages come back cheaply from the memory-mapped file, so drop
+    // what idle connections hold once a minute.
+    let caches = store.clone();
+    rt.spawn(async move {
+        loop {
+            tokio::time::sleep(SQLITE_RELEASE_EVERY).await;
+            let store = caches.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let before = Store::heap_used().0;
+                store.release_memory();
+                if before - Store::heap_used().0 > 1 << 20 {
+                    background::trim_heap();
+                }
+            })
+            .await;
+        }
+    });
     Ok(Booted { engine, events, rt, config_problem })
 }
+
+const SQLITE_RELEASE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Another Birdsong holds the lock: bring it forward and leave. `BIRDSONG_ACTIVATING`
 /// stops the bundle we ask `open` to raise from doing the same to us.
