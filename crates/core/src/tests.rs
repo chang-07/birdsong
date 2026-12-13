@@ -45,7 +45,27 @@ fn ingest_is_idempotent_and_feeds() {
     assert_eq!(feed.len(), 2);
     assert_eq!(feed[0].preview, "later");
     assert_eq!(feed[0].conversation.unread_count, 1);
-    assert_eq!(s.counts().unwrap(), InboxCounts { total: 2, unread: 2 });
+    assert_eq!(s.counts().unwrap(), InboxCounts { total: 2, unread: 2, mail_total: 2, mail_unread: 2 });
+}
+
+#[test]
+fn unread_feed_keeps_the_named_conversation_once_read() {
+    let s = store();
+    s.upsert_account(&Account { id: "b".into(), kind: AccountKind::Matrix, label: "b".into(), self_handle: "me".into(), color_hex: "#000000".into() }).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "mail")).unwrap();
+    s.ingest("b", AccountKind::Matrix, &msg("c1", "c1", 2, "chat")).unwrap();
+    s.ingest("b", AccountKind::Matrix, &msg("c2", "c2", 3, "chat")).unwrap();
+    let open = s.feed(&FeedQuery::default()).unwrap()[1].conversation.id.clone();
+    s.mark_read(&open, true).unwrap();
+    let ids = |keep: Option<String>| {
+        s.feed(&FeedQuery { filter: FeedFilter::Unread, keep, ..Default::default() }).unwrap().into_iter().map(|i| i.conversation.id).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(None).len(), 2);
+    assert!(!ids(None).contains(&open));
+    let kept = ids(Some(open.clone()));
+    assert_eq!(kept.len(), 3);
+    assert_eq!(kept[1], open, "the kept conversation stays in its place by activity");
+    assert_eq!(s.counts().unwrap(), InboxCounts { total: 3, unread: 2, mail_total: 1, mail_unread: 1 });
 }
 
 #[test]

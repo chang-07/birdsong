@@ -173,6 +173,9 @@ pub struct SearchHit {
 pub struct InboxCounts {
     pub total: i64,
     pub unread: i64,
+    /// The part of `total` and `unread` that is mail; the rest is chats.
+    pub mail_total: i64,
+    pub mail_unread: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -188,12 +191,15 @@ pub struct FeedQuery {
     pub filter: FeedFilter,
     pub account_id: Option<String>,
     pub account_ids: Option<Vec<String>>,
+    /// A conversation listed even when `filter` would leave it out, such as the
+    /// open one in an unread view after it has been read.
+    pub keep: Option<String>,
     pub limit: i64,
 }
 
 impl Default for FeedQuery {
     fn default() -> Self {
-        Self { filter: FeedFilter::All, account_id: None, account_ids: None, limit: 200 }
+        Self { filter: FeedFilter::All, account_id: None, account_ids: None, keep: None, limit: 200 }
     }
 }
 
