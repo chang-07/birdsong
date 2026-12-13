@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use birdsong_core::{
     AccountKind, AccountStatus, Conversation, ConnectorState, Engine, EngineEvent, FeedFilter, FeedItem, FeedQuery,
-    Message, OutboxItem, OutboxStatus, SearchHit, Store, ThreadPage, now_millis,
+    Message, OutboxItem, OutboxStatus, SearchHit, Store, ThreadPage,
 };
 use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::sources::SourceInfo;
-use crate::spaces::{Members, Spaces};
+use crate::views::View;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -64,19 +64,21 @@ pub struct Swipe {
 pub(crate) struct Snapshot {
     items: Vec<FeedItem>,
     companion: Option<(String, i64)>,
-    badges: Vec<(String, usize)>,
-    unread_total: i64,
+    counts: birdsong_core::InboxCounts,
 }
 
 pub struct Model {
     pub engine: Arc<Engine>,
     pub store: Arc<Store>,
     pub mode: Mode,
-    pub spaces: Spaces,
+    /// Inbox, Chats or Mail. Archive (`filter`) and an account (`account_filter`)
+    /// show instead of it while set.
+    pub view: View,
     pub filter: FeedFilter,
     pub account_filter: Option<String>,
     pub items: Vec<FeedItem>,
-    pub badges: Vec<(String, usize)>,
+    /// Conversation counts across all accounts, for the sidebar and list header.
+    pub counts: birdsong_core::InboxCounts,
     pub unread_total: i64,
     pub selected: Option<String>,
     /// The open conversation and the newest of its messages, oldest first. Older
@@ -106,7 +108,10 @@ pub struct Model {
     selection_gen: u64,
     search_gen: u64,
     loaded: bool,
-    space_selection: std::collections::HashMap<String, String>,
+    view_selection: std::collections::HashMap<View, String>,
+    /// The conversation opened in Inbox. It stays listed after it is read, until
+    /// another one opens or the view changes.
+    inbox_keep: Option<String>,
     reselect: bool,
 }
 
@@ -135,17 +140,6 @@ fn echoed(pending: &[PendingSend], conversation_id: &str, msgs: &[Message], take
 pub const SWIPE_TRIGGER: f32 = 56.;
 pub const SWIPE_MAX: f32 = 72.;
 
-pub fn needs_you(item: &FeedItem, now: i64) -> bool {
-    let c = &item.conversation;
-    if item.last_outbound || c.archived || c.muted {
-        return false;
-    }
-    if c.kind == AccountKind::Email {
-        return c.unread_count > 0;
-    }
-    c.last_activity > now - 14 * 86_400_000
-}
-
 impl Model {
     pub fn new(engine: Arc<Engine>, events: UnboundedReceiver<EngineEvent>, cx: &mut Context<Self>) -> Self {
         let store = engine.store.clone();
@@ -159,11 +153,11 @@ impl Model {
             engine,
             store,
             mode: Mode::Inbox,
-            spaces: crate::spaces::load(),
+            view: View::Inbox,
             filter: FeedFilter::All,
             account_filter: None,
             items: vec![],
-            badges: vec![],
+            counts: Default::default(),
             unread_total: 0,
             selected: None,
             thread: None,
@@ -189,7 +183,8 @@ impl Model {
             selection_gen: 0,
             search_gen: 0,
             loaded: false,
-            space_selection: std::collections::HashMap::new(),
+            view_selection: std::collections::HashMap::new(),
+            inbox_keep: None,
             reselect: false,
         };
         m.reload(cx);
@@ -222,13 +217,13 @@ impl Model {
         self.reload_gen += 1;
         let generation = self.reload_gen;
         let store = self.store.clone();
-        let (filter, account, spaces, selected) = (self.filter, self.account_filter.clone(), self.spaces.clone(), self.selected.clone());
+        let (view, filter, account, keep) = (self.view, self.filter, self.account_filter.clone(), self.inbox_keep.clone());
         // When the open thread needs reloading too, read it in the same task so the
         // feed and the thread land in one update and one redraw, not two.
         let page_for = thread.then(|| self.thread_request()).flatten();
         let selection_gen = self.selection_gen;
         let task = cx.background_executor().spawn(async move {
-            let snap = compute(&store, filter, account, &spaces, selected);
+            let snap = compute(&store, view, filter, account, keep);
             let page = page_for.map(|(id, from)| {
                 let page = store.conversation_window(&id, from.as_deref(), THREAD_PAGE);
                 Prefetched { id, page, selection_gen }
@@ -272,14 +267,13 @@ impl Model {
         let fresh_items = self.items != s.items;
         let changed = first_load
             || fresh_items
-            || self.badges != s.badges
-            || self.unread_total != s.unread_total
+            || self.counts != s.counts
             || self.companion != s.companion;
         if fresh_items {
             self.items = s.items;
         }
-        self.badges = s.badges;
-        self.unread_total = s.unread_total;
+        self.counts = s.counts;
+        self.unread_total = s.counts.unread;
         self.companion = s.companion;
         if std::mem::take(&mut self.reselect) {
             let keep = self.selected.take().filter(|id| self.items.iter().any(|i| &i.conversation.id == id));
@@ -344,6 +338,7 @@ impl Model {
             return;
         }
         self.selected = Some(id.to_string());
+        self.keep_in_inbox();
         self.reply_to = None;
         self.attachments.clear();
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
@@ -488,12 +483,30 @@ impl Model {
         .detach();
     }
 
-    pub fn badge(&self, space_id: &str) -> usize {
-        self.badges.iter().find(|(id, _)| id == space_id).map_or(0, |(_, n)| *n)
+    /// While Inbox shows, the open conversation stays listed after it is read.
+    fn keep_in_inbox(&mut self) {
+        let inbox = self.view == View::Inbox && self.filter == FeedFilter::All && self.account_filter.is_none();
+        self.inbox_keep = if inbox { self.selected.clone() } else { None };
     }
 
-    pub fn show_space(&mut self, id: &str, cx: &mut Context<Self>) {
-        let switching = self.spaces.active_id() != id && self.spaces.get(id).is_some();
+    /// The count the sidebar shows next to a view: its unread conversations.
+    pub fn view_unread(&self, view: View) -> usize {
+        let c = &self.counts;
+        let n = match view {
+            View::Inbox => c.unread,
+            View::Chats => c.unread - c.mail_unread,
+            View::Mail => c.mail_unread,
+        };
+        usize::try_from(n).unwrap_or(0)
+    }
+
+    /// Whether the list shows `view` (not Archive, an account, or another screen).
+    pub fn showing(&self, view: View) -> bool {
+        self.mode == Mode::Inbox && self.view == view && self.filter == FeedFilter::All && self.account_filter.is_none()
+    }
+
+    pub fn show_view(&mut self, view: View, cx: &mut Context<Self>) {
+        let switching = self.view != view;
         let reset = self.mode != Mode::Inbox || self.filter != FeedFilter::All || self.account_filter.is_some();
         if !switching && !reset {
             return;
@@ -501,71 +514,27 @@ impl Model {
         self.mode = Mode::Inbox;
         self.filter = FeedFilter::All;
         self.account_filter = None;
+        // A conversation read in Inbox leaves it once the view changes.
+        self.inbox_keep = None;
         if switching {
-            let previous = self.spaces.active_id().to_string();
             match self.selected.take() {
-                Some(sel) => self.space_selection.insert(previous, sel),
-                None => self.space_selection.remove(&previous),
+                Some(sel) => self.view_selection.insert(self.view, sel),
+                None => self.view_selection.remove(&self.view),
             };
-            self.spaces.activate(id);
-            crate::spaces::save(&self.spaces);
-            self.selected = self.space_selection.get(id).cloned();
+            self.view = view;
+            self.selected = self.view_selection.get(&view).cloned();
             self.reselect = true;
         }
         self.reload(cx);
         cx.notify();
     }
 
-    pub fn show_feed(&mut self, cx: &mut Context<Self>) {
-        let id = self.spaces.active_id().to_string();
-        self.show_space(&id, cx);
-    }
-
-    pub fn show_space_at(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some(id) = self.spaces.nth(index).map(str::to_string) {
-            self.show_space(&id, cx);
-        }
-    }
-
-    pub fn step_space(&mut self, offset: isize, cx: &mut Context<Self>) {
-        if let Some(id) = self.spaces.step(offset).map(str::to_string) {
-            self.show_space(&id, cx);
-        }
-    }
-
-    pub fn edit_spaces(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Spaces) -> bool) {
-        let shape = |s: &Spaces| s.list().iter().map(|x| (x.id.clone(), x.members.clone(), x.needs_you)).collect::<Vec<_>>();
-        let (before, old_shape) = (self.spaces.active_id().to_string(), shape(&self.spaces));
-        if !f(&mut self.spaces) {
-            return;
-        }
-        crate::spaces::save(&self.spaces);
-        self.badges.retain(|(id, _)| self.spaces.get(id).is_some());
-        if self.spaces.active_id() != before {
-            self.space_selection.remove(&before);
-            self.selected = self.space_selection.get(self.spaces.active_id()).cloned();
-            self.reselect = true;
-        }
-        if self.reselect || shape(&self.spaces) != old_shape {
-            self.reload(cx);
-        }
-        cx.notify();
-    }
-
-    pub fn account_kinds(&self) -> Vec<(String, AccountKind)> {
-        self.statuses.iter().map(|s| (s.account.id.clone(), s.account.kind)).collect()
-    }
-
     pub fn open_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
         let listed = self.items.iter().any(|i| i.conversation.id == id);
         if !listed && let Ok(Some(c)) = self.store.conversation_meta(id) {
-            match self.spaces.find_containing(&c.account_id, c.kind).map(str::to_string) {
-                Some(target) => self.show_space(&target, cx),
-                None => {
-                    self.filter = FeedFilter::All;
-                    self.account_filter = None;
-                }
-            }
+            // Inbox lists any conversation while it is open; Chats and Mail only their own kind.
+            let target = if self.view == View::Inbox { View::Inbox } else { View::for_kind(c.kind) };
+            self.show_view(target, cx);
             self.reselect = false;
         }
         self.mode = Mode::Inbox;
@@ -578,6 +547,7 @@ impl Model {
     pub fn set_filter(&mut self, filter: FeedFilter, cx: &mut Context<Self>) {
         self.mode = Mode::Inbox;
         self.filter = filter;
+        self.inbox_keep = None;
         self.reload(cx);
         cx.notify();
     }
@@ -585,6 +555,7 @@ impl Model {
     pub fn set_account_filter(&mut self, id: Option<String>, cx: &mut Context<Self>) {
         self.mode = Mode::Inbox;
         self.account_filter = id;
+        self.inbox_keep = None;
         self.reload(cx);
         cx.notify();
     }
@@ -951,11 +922,24 @@ impl Model {
             return s.account.label.clone();
         }
         match self.filter {
-            FeedFilter::Archived => return "Archive".into(),
-            FeedFilter::Unread => return "Unread".into(),
-            FeedFilter::All => {}
+            FeedFilter::Archived => "Archive".into(),
+            FeedFilter::Unread => "Unread".into(),
+            FeedFilter::All => self.view.name().into(),
         }
-        self.spaces.current().map_or_else(|| "Inbox".into(), |s| s.name.clone())
+    }
+
+    /// The quiet count next to the list heading: unread in Inbox, all in Chats and Mail.
+    pub fn list_count(&self) -> Option<String> {
+        if self.filter != FeedFilter::All || self.account_filter.is_some() {
+            return None;
+        }
+        let c = &self.counts;
+        let (n, what) = match self.view {
+            View::Inbox => (c.unread, "unread"),
+            View::Chats => (c.total - c.mail_total, if c.total - c.mail_total == 1 { "conversation" } else { "conversations" }),
+            View::Mail => (c.mail_total, if c.mail_total == 1 { "thread" } else { "threads" }),
+        };
+        (n > 0).then(|| format!("{n} {what}"))
     }
 
     pub fn live_summary(&self) -> (usize, usize) {
@@ -1055,68 +1039,45 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     }
 }
 
-/// Conversations read for badges and the needs-you view, and the most a list shows.
-const FEED_SCAN: usize = 600;
+/// The most conversations a list shows.
 const FEED_SHOWN: usize = 400;
 
+/// A feed snapshot for `view`, or for Archive or one account when `filter` or
+/// `account` is set. In Inbox, `keep` stays listed after it is read.
 pub(crate) fn compute(
     store: &Store,
+    view: View,
     filter: FeedFilter,
     account: Option<String>,
-    spaces: &Spaces,
-    selected: Option<String>,
+    keep: Option<String>,
 ) -> Result<Snapshot, birdsong_core::StoreError> {
-    let now = now_millis();
-    let (members, needs) = spaces.current().map_or((Members::All, false), |s| (s.members.clone(), s.needs_you));
-    let scope = match (&account, &members) {
-        (Some(_), _) | (None, Members::All) => None,
-        (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
-    };
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?;
-    let badges = badges(spaces, &everything, now);
     let plain = filter == FeedFilter::All && account.is_none();
-    // Only the needs-you view filters after the query and so needs the longer
-    // scan; every other view shows the first FEED_SHOWN rows as they come.
-    let limit = if needs && plain { FEED_SCAN } else { FEED_SHOWN };
-    let feed = if plain && scope.is_none() {
-        everything
+    let query = if plain {
+        let accounts: Vec<(String, AccountKind)> = match view {
+            View::Inbox => vec![],
+            _ => store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect(),
+        };
+        FeedQuery {
+            filter: if view == View::Inbox { FeedFilter::Unread } else { FeedFilter::All },
+            account_id: None,
+            account_ids: view.resolve(&accounts),
+            keep: keep.filter(|_| view == View::Inbox),
+            limit: FEED_SHOWN as i64,
+        }
     } else {
-        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: limit as i64 })?
+        FeedQuery { filter, account_id: account, account_ids: None, keep: None, limit: FEED_SHOWN as i64 }
     };
-    let mut shown: Vec<FeedItem> = if needs && plain {
-        // The selected conversation stays listed after it stops needing you, in
-        // its place by activity (the feed is already in that order).
-        feed.into_iter().filter(|i| needs_you(i, now) || selected.as_ref() == Some(&i.conversation.id)).collect()
-    } else {
-        feed
-    };
-    shown.truncate(FEED_SHOWN);
-    // Filtering in place keeps the buffer the whole scan was read into.
-    shown.shrink_to_fit();
+    let items = store.feed(&query)?;
     let companion = store
         .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
         .map(|c| (c.id, c.unread_count));
-    Ok(Snapshot { companion, badges, unread_total: store.counts()?.unread, items: shown })
-}
-
-fn badges(spaces: &Spaces, items: &[FeedItem], now: i64) -> Vec<(String, usize)> {
-    spaces
-        .list()
-        .iter()
-        .map(|s| {
-            let n = items
-                .iter()
-                .filter(|i| s.members.contains(&i.conversation.account_id, i.conversation.kind))
-                .filter(|i| if s.needs_you { needs_you(i, now) } else { i.conversation.unread_count > 0 })
-                .count();
-            (s.id.clone(), n)
-        })
-        .collect()
+    Ok(Snapshot { companion, counts: store.counts()?, items })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use birdsong_core::now_millis;
 
     fn pending(id: u64, conversation: &str, started: i64, state: PendingState) -> PendingSend {
         PendingSend { id, conversation_id: conversation.into(), body: "hi".into(), files: vec![], started, state, reply: None }
@@ -1161,6 +1122,19 @@ mod tests {
         assert!(echoed(&later, "c", &[message("m1", 10_050, true)], &["m1".into()]).is_empty());
     }
 
+    fn read_message(thread: &str) -> birdsong_core::IncomingMessage {
+        birdsong_core::IncomingMessage {
+            external_id: format!("{thread}-1"),
+            thread_key: thread.into(),
+            thread_title: thread.into(),
+            sender_handle: "them".into(),
+            sent_at: now_millis() - 40 * 86_400_000,
+            body: "hi".into(),
+            read: true,
+            ..Default::default()
+        }
+    }
+
     fn seeded_store() -> Store {
         let s = Store::in_memory().unwrap_or_else(|e| unreachable!("{e}"));
         for (id, kind) in [("mail", AccountKind::Email), ("chat", AccountKind::Matrix), ("work", AccountKind::Matrix)] {
@@ -1185,28 +1159,50 @@ mod tests {
         s
     }
 
-    fn shown(s: &Store, spaces: &Spaces) -> Vec<String> {
-        let snap = compute(s, FeedFilter::All, None, spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
+    fn shown(s: &Store, view: View, keep: Option<String>) -> Vec<String> {
+        let snap = compute(s, view, FeedFilter::All, None, keep).unwrap_or_else(|e| unreachable!("{e}"));
         snap.items.iter().map(|i| i.conversation.account_id.clone()).collect()
     }
 
     #[test]
-    fn workspaces_filter_by_account_set_before_the_cap() {
+    fn mail_lists_every_mail_thread_and_no_chats() {
         let s = seeded_store();
-        let mut spaces = Spaces::seeded();
-        assert!(spaces.activate("mail"));
-        assert_eq!(shown(&s, &spaces), ["mail"]);
-        assert!(spaces.activate("chats"));
-        let chats = shown(&s, &spaces);
+        assert!(s.ingest_batch("mail", AccountKind::Email, &[read_message("read-mail")]).is_ok());
+        assert_eq!(shown(&s, View::Mail, None), ["mail", "mail"]);
+    }
+
+    #[test]
+    fn chats_list_every_chat_and_no_mail_before_the_cap() {
+        let s = seeded_store();
+        let chats = shown(&s, View::Chats, None);
         assert_eq!(chats.len(), 400);
-        assert!(chats.iter().all(|a| a == "chat"));
-        let work = spaces.add("Work", Members::Accounts { ids: vec!["work".into(), "mail".into()] });
-        assert!(spaces.activate(&work));
-        assert_eq!(shown(&s, &spaces), ["work", "mail"]);
-        let snap = compute(&s, FeedFilter::All, None, &spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
-        let ids: Vec<&str> = snap.badges.iter().map(|(i, _)| i.as_str()).collect();
-        assert_eq!(ids, ["inbox", "chats", "mail", work.as_str()]);
-        assert_eq!(snap.badges.iter().find(|(i, _)| i == "chats").map(|(_, n)| *n), Some(0));
+        assert!(chats.iter().all(|a| a != "mail"));
+        // Read chats count too: the 650 read ones plus the unread work chat.
+        let snap = compute(&s, View::Chats, FeedFilter::All, None, None).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(snap.counts.total - snap.counts.mail_total, 651);
+        assert_eq!(snap.counts.unread - snap.counts.mail_unread, 1);
+        assert_eq!(snap.counts.mail_unread, 1);
+    }
+
+    #[test]
+    fn inbox_lists_unread_from_every_account() {
+        let s = seeded_store();
+        assert_eq!(shown(&s, View::Inbox, None), ["work", "mail"]);
+    }
+
+    #[test]
+    fn inbox_keeps_the_open_conversation_after_it_is_read() {
+        let s = seeded_store();
+        let feed = s.feed(&FeedQuery { filter: FeedFilter::Unread, ..Default::default() }).unwrap_or_default();
+        let Some(open) = feed.iter().find(|i| i.conversation.account_id == "work").map(|i| i.conversation.id.clone()) else {
+            unreachable!("the work chat is unread")
+        };
+        assert!(s.mark_read(&open, true).is_ok());
+        assert_eq!(shown(&s, View::Inbox, Some(open.clone())), ["work", "mail"], "still open: still listed");
+        assert_eq!(shown(&s, View::Inbox, None), ["mail"], "another one opened: it leaves");
+        // Archive and account lists ignore it.
+        let archive = compute(&s, View::Inbox, FeedFilter::Archived, None, Some(open)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(archive.items.is_empty());
     }
 
     fn conversation(id: &str) -> Conversation {

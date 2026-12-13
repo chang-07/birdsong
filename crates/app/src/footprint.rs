@@ -109,12 +109,11 @@ fn sender(m: &birdsong_core::Message) -> (&str, &str, bool) {
 #[ignore]
 fn footprint_feed() {
     let Some(store) = store() else { return };
-    let spaces = crate::spaces::Spaces::seeded();
-    let mut chats = spaces.clone();
-    assert!(chats.activate("chats"));
+    use crate::views::View;
     let runs = 20;
-    report("feed snapshot, Inbox space (needs-you)", &measure(runs, || crate::model::compute(&store, FeedFilter::All, None, &spaces, None)));
-    report("feed snapshot, Chats space", &measure(runs, || crate::model::compute(&store, FeedFilter::All, None, &chats, None)));
+    report("feed snapshot, Inbox (unread)", &measure(runs, || crate::model::compute(&store, View::Inbox, FeedFilter::All, None, None)));
+    report("feed snapshot, Chats", &measure(runs, || crate::model::compute(&store, View::Chats, FeedFilter::All, None, None)));
+    report("feed snapshot, Mail", &measure(runs, || crate::model::compute(&store, View::Mail, FeedFilter::All, None, None)));
 }
 
 #[test]
