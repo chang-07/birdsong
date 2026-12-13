@@ -427,6 +427,23 @@ impl Store {
             values.extend(ids.iter().map(|id| Value::Text(id.clone())));
         }
         values.push(Value::Integer(q.limit.max(1)));
+        self.feed_where(&clauses.join(" AND "), values)
+    }
+
+    /// The feed rows of these conversations (unarchived only), in feed order: what a
+    /// list that already holds the rest needs after the engine changed only them.
+    pub fn feed_rows(&self, ids: &[String]) -> Result<Vec<FeedItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clause = format!("c.archived = 0 AND c.id IN ({})", vec!["?"; ids.len()].join(", "));
+        let mut values: Vec<Value> = ids.iter().map(|id| Value::Text(id.clone())).collect();
+        values.push(Value::Integer(ids.len() as i64));
+        self.feed_where(&clause, values)
+    }
+
+    /// The feed query for rows matching `clause`; the last value binds the LIMIT.
+    fn feed_where(&self, clause: &str, values: Vec<Value>) -> Result<Vec<FeedItem>> {
         let sql = format!(
             "SELECT c.*, a.label AS account_label, a.color AS account_color,
                (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0) AS unread_count,
@@ -445,7 +462,7 @@ impl Store {
              WHERE {}
              ORDER BY c.last_activity DESC
              LIMIT ?",
-            clauses.join(" AND ")
+            clause
         );
         self.read(|c| {
             let mut s = c.prepare_cached(&sql)?;

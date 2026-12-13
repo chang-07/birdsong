@@ -103,6 +103,12 @@ pub struct Model {
     pub assistant: gpui_kit::Entity<crate::assistant::Assistant>,
     reload_gen: u64,
     engine_reload: EngineReload,
+    /// The last full feed scan, and when it was read: engine reloads that touched
+    /// only a few conversations re-read just those rows into it.
+    scan: Option<(Arc<Vec<FeedItem>>, std::time::Instant)>,
+    /// Conversations the engine changed since the last reload started; `None` when
+    /// something changed that no id covers.
+    dirty: Option<HashSet<String>>,
     selection_gen: u64,
     search_gen: u64,
     loaded: bool,
@@ -186,6 +192,8 @@ impl Model {
             swipe: None,
             reload_gen: 0,
             engine_reload: EngineReload::Idle,
+            scan: None,
+            dirty: Some(HashSet::new()),
             selection_gen: 0,
             search_gen: 0,
             loaded: false,
@@ -221,6 +229,18 @@ impl Model {
         }
         self.reload_gen += 1;
         let generation = self.reload_gen;
+        let dirty = self.dirty.replace(HashSet::new());
+        let base = match (from_engine, dirty, &self.scan) {
+            (true, Some(ids), Some((scan, at))) if ids.len() <= INCREMENTAL_MAX && at.elapsed() < FULL_SCAN_EVERY => {
+                Some((scan.clone(), ids))
+            }
+            _ => {
+                // Until this full scan lands, a scan from before it can't be patched.
+                self.scan = None;
+                None
+            }
+        };
+        let full = base.is_none();
         let store = self.store.clone();
         let (filter, account, spaces, selected) = (self.filter, self.account_filter.clone(), self.spaces.clone(), self.selected.clone());
         // When the open thread needs reloading too, read it in the same task so the
@@ -228,7 +248,7 @@ impl Model {
         let page_for = thread.then(|| self.thread_request()).flatten();
         let selection_gen = self.selection_gen;
         let task = cx.background_executor().spawn(async move {
-            let snap = compute(&store, filter, account, &spaces, selected);
+            let snap = compute_with(&store, filter, account, &spaces, selected, base.as_ref().map(|(s, ids)| (s.as_slice(), ids)));
             let page = page_for.map(|(id, from)| {
                 let page = store.conversation_window(&id, from.as_deref(), THREAD_PAGE);
                 Prefetched { id, page, selection_gen }
@@ -242,7 +262,14 @@ impl Model {
                     return;
                 }
                 let changed = match snap {
-                    Ok(s) => m.apply(s, thread, page, cx),
+                    Ok((s, scan)) => {
+                        if full {
+                            m.scan = Some((scan, std::time::Instant::now()));
+                        } else if let Some((_, at)) = m.scan.take() {
+                            m.scan = Some((scan, at));
+                        }
+                        m.apply(s, thread, page, cx)
+                    }
                     Err(e) => {
                         m.error = Some(e.to_string());
                         true
@@ -972,6 +999,10 @@ impl Model {
         }
         if let Some(set) = changed {
             let thread = set.unscoped || self.selected.as_ref().is_some_and(|id| set.ids.contains(id));
+            match (&mut self.dirty, set.unscoped) {
+                (Some(dirty), false) => dirty.extend(set.ids.iter().cloned()),
+                _ => self.dirty = None,
+            }
             self.reload_for_engine(thread, cx);
             self.load_outbox(cx);
             if self.is_searching() {
@@ -1059,6 +1090,12 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
 const FEED_SCAN: usize = 600;
 const FEED_SHOWN: usize = 400;
 
+/// Engine reloads patch the last scan only when at most this many conversations
+/// changed, and only for this long after a full scan; past either, they read it all.
+const INCREMENTAL_MAX: usize = 64;
+const FULL_SCAN_EVERY: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
 pub(crate) fn compute(
     store: &Store,
     filter: FeedFilter,
@@ -1066,20 +1103,53 @@ pub(crate) fn compute(
     spaces: &Spaces,
     selected: Option<String>,
 ) -> Result<Snapshot, birdsong_core::StoreError> {
+    compute_with(store, filter, account, spaces, selected, None).map(|(s, _)| s)
+}
+
+/// `scan` with the rows of `changed` read again: each changed conversation leaves
+/// its old place and, unless it is now archived or gone, goes back where its
+/// activity puts it.
+fn patch_scan(scan: &[FeedItem], changed: &HashSet<String>, fresh: Vec<FeedItem>) -> Vec<FeedItem> {
+    let mut items: Vec<FeedItem> = scan.iter().filter(|i| !changed.contains(&i.conversation.id)).cloned().collect();
+    for f in fresh {
+        let at = items.partition_point(|i| i.conversation.last_activity >= f.conversation.last_activity);
+        items.insert(at, f);
+    }
+    items.truncate(FEED_SCAN);
+    items
+}
+
+/// Like [`compute`], and also returns the full scan it read. With `base` (an earlier
+/// scan and the conversations changed since), only those rows are read again.
+pub(crate) fn compute_with(
+    store: &Store,
+    filter: FeedFilter,
+    account: Option<String>,
+    spaces: &Spaces,
+    selected: Option<String>,
+    base: Option<(&[FeedItem], &HashSet<String>)>,
+) -> Result<(Snapshot, Arc<Vec<FeedItem>>), birdsong_core::StoreError> {
     let now = now_millis();
     let (members, needs) = spaces.current().map_or((Members::All, false), |s| (s.members.clone(), s.needs_you));
     let scope = match (&account, &members) {
         (Some(_), _) | (None, Members::All) => None,
         (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
     };
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?;
+    let everything = Arc::new(match base {
+        Some((scan, changed)) => {
+            let ids: Vec<String> = changed.iter().cloned().collect();
+            patch_scan(scan, changed, store.feed_rows(&ids)?)
+        }
+        None => store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?,
+    });
     let badges = badges(spaces, &everything, now);
     let plain = filter == FeedFilter::All && account.is_none();
     // Only the needs-you view filters after the query and so needs the longer
     // scan; every other view shows the first FEED_SHOWN rows as they come.
     let limit = if needs && plain { FEED_SCAN } else { FEED_SHOWN };
     let feed = if plain && scope.is_none() {
-        everything
+        let take = if needs { FEED_SCAN } else { FEED_SHOWN };
+        everything.iter().take(take).cloned().collect()
     } else {
         store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: limit as i64 })?
     };
@@ -1096,7 +1166,7 @@ pub(crate) fn compute(
     let companion = store
         .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
         .map(|c| (c.id, c.unread_count));
-    Ok(Snapshot { companion, badges, unread_total: store.counts()?.unread, items: shown })
+    Ok((Snapshot { companion, badges, unread_total: store.counts()?.unread, items: shown }, everything))
 }
 
 fn badges(spaces: &Spaces, items: &[FeedItem], now: i64) -> Vec<(String, usize)> {
@@ -1188,6 +1258,42 @@ mod tests {
     fn shown(s: &Store, spaces: &Spaces) -> Vec<String> {
         let snap = compute(s, FeedFilter::All, None, spaces, None).unwrap_or_else(|e| unreachable!("{e}"));
         snap.items.iter().map(|i| i.conversation.account_id.clone()).collect()
+    }
+
+    #[test]
+    fn a_patched_scan_matches_a_full_one() {
+        let s = seeded_store();
+        let spaces = Spaces::seeded();
+        let (_, scan) = compute_with(&s, FeedFilter::All, None, &spaces, None, None).unwrap_or_else(|e| unreachable!("{e}"));
+        // New messages lift one listed and one unlisted (past the scan) conversation
+        // to the top, and another listed conversation is archived.
+        let now = now_millis();
+        let new = |thread: &str| birdsong_core::IncomingMessage {
+            external_id: format!("{thread}-new"),
+            thread_key: thread.into(),
+            thread_title: thread.into(),
+            sender_handle: "them".into(),
+            sent_at: now,
+            body: "fresh".into(),
+            ..Default::default()
+        };
+        let mut changed = HashSet::new();
+        for thread in ["chat640", "chat3"] {
+            let id = s.ingest("chat", AccountKind::Matrix, &new(thread)).unwrap_or_else(|e| unreachable!("{e}"));
+            changed.extend(id);
+        }
+        let gone = scan.get(5).map(|i| i.conversation.id.clone()).unwrap_or_default();
+        assert!(s.set_archived(&gone, true).is_ok());
+        changed.insert(gone);
+        assert_eq!(changed.len(), 3);
+        let base = Some((scan.as_slice(), &changed));
+        let (patched, patched_scan) = compute_with(&s, FeedFilter::All, None, &spaces, None, base).unwrap_or_else(|e| unreachable!("{e}"));
+        let (full, full_scan) = compute_with(&s, FeedFilter::All, None, &spaces, None, None).unwrap_or_else(|e| unreachable!("{e}"));
+        let ids = |v: &[FeedItem]| v.iter().map(|i| i.conversation.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&patched_scan), ids(&full_scan));
+        assert_eq!(*patched_scan, *full_scan);
+        assert_eq!(patched.items, full.items);
+        assert_eq!(patched.badges, full.badges);
     }
 
     #[test]
