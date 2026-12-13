@@ -940,7 +940,9 @@ impl Workspace {
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
         let (live, failing) = m.live_summary();
-        let inbox_on = m.mode == Mode::Inbox && m.filter == FeedFilter::All && m.account_filter.is_none();
+        // The Birdsong row has its own highlight; while its chat is open, the feed row stays plain.
+        let companion_open = m.companion.as_ref().is_some_and(|(id, _)| m.selected.as_deref() == Some(id.as_str()));
+        let inbox_on = m.mode == Mode::Inbox && m.filter == FeedFilter::All && m.account_filter.is_none() && !companion_open;
         let pending = m.pending_outbox().count();
         let accounts: Vec<(String, String, String)> =
             m.statuses.iter().map(|s| (s.account.id.clone(), s.account.label.clone(), s.account.color_hex.clone())).collect();
