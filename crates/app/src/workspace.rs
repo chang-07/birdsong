@@ -1598,7 +1598,7 @@ impl Workspace {
     /// send button on the right.
     fn composer_card(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
-        let via = m.selected_conversation().map(|c| {
+        let via = m.selected_conversation().filter(|c| !m.source_info(c).name.is_empty()).map(|c| {
             let info = m.source_info(c);
             (info.name.clone(), if c.kind == AccountKind::Email { t.text4 } else { hex(&info.color) })
         });
