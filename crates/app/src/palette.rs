@@ -285,22 +285,36 @@ impl Render for Palette {
             .collect();
         let count = rows.len();
         let entity = cx.entity();
+        let shortcuts = cx.try_global::<crate::keymap::KeyBindings>().and_then(|k| k.hint(ShortcutAction::Shortcuts));
         div()
             .key_context("Palette")
             .on_action(cx.listener(|this, _: &Up, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &Confirm, _, cx| this.confirm(cx)))
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(PaletteEvent::Dismiss)))
-            .w(px(560.))
-            .rounded(px(14.))
+            .w(px(640.))
+            .rounded(px(12.))
             .bg(t.raised)
             .border_1()
             .border_color(t.border)
-            .shadow_2xl()
+            .when(!t.dark, |d| d.shadow_2xl())
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(div().p(px(10.)).border_b_1().border_color(t.divider).child(Input::new(&self.input).appearance(false)))
+            .child(
+                div()
+                    .h(px(50.))
+                    .pl(px(16.))
+                    .pr(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(t.divider)
+                    .child(svg().path("icons/search.svg").flex_none().size(px(16.)).text_color(t.text3))
+                    .child(div().flex_1().min_w_0().text_size(px(14.5)).child(Input::new(&self.input).appearance(false)))
+                    .child(crate::workspace::kbd(&t, "esc")),
+            )
             .child(
                 uniform_list("palette-rows", count, move |range, _, _| {
                     range
@@ -310,12 +324,12 @@ impl Render for Palette {
                             div().w_full().px(px(6.)).child(div()
                                 .id(i)
                                 .w_full()
-                                .h(px(34.))
+                                .h(px(36.))
                                 .px(px(10.))
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
-                                .rounded(px(7.))
+                                .rounded(px(8.))
                                 .when(on, |d| d.bg(t.selected))
                                 .when(!on, |d| d.hover(|s| s.bg(t.hover)))
                                 .cursor_pointer()
@@ -325,14 +339,39 @@ impl Render for Palette {
                                         p.confirm(cx);
                                     })
                                 })
-                                .child(div().flex_1().truncate().text_size(px(13.5)).child(title))
-                                .child(div().text_size(px(11.5)).text_color(t.text3).child(detail)))
+                                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(if is_keys(&detail) {
+                                    crate::workspace::kbd(&t, detail).into_any_element()
+                                } else {
+                                    div().flex_none().max_w(px(220.)).truncate().text_size(px(12.)).text_color(t.text3).child(detail).into_any_element()
+                                }))
                         })
                         .collect()
                 })
                 .track_scroll(&self.scroll)
-                .h(px((count.min(10) as f32) * 34. + 12.))
+                .h(px((count.min(12) as f32) * 36. + 12.))
                 .py(px(6.)),
             )
+            .child(
+                div()
+                    .h(px(36.))
+                    .px(px(16.))
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .border_t_1()
+                    .border_color(t.divider)
+                    .text_size(px(11.5))
+                    .text_color(t.text4)
+                    .child(div().flex().items_center().gap(px(5.)).child(crate::workspace::kbd(&t, "↑↓")).child("move"))
+                    .child(div().flex().items_center().gap(px(5.)).child(crate::workspace::kbd(&t, "↵")).child("open"))
+                    .child(div().flex_1())
+                    .children(shortcuts.map(|k| div().flex().items_center().gap(px(5.)).child(crate::workspace::kbd(&t, k)).child("all shortcuts"))),
+            )
     }
+}
+
+/// Whether an entry's detail is a key hint (drawn as a key chip) rather than words.
+fn is_keys(detail: &str) -> bool {
+    !detail.is_empty() && detail.chars().count() <= 6 && detail.chars().any(|c| matches!(c, '⌘' | '⌃' | '⌥' | '⇧' | '↵'))
 }
