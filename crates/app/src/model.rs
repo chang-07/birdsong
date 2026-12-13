@@ -1072,7 +1072,7 @@ pub(crate) fn compute(
         (Some(_), _) | (None, Members::All) => None,
         (None, m) => m.resolve(&store.accounts()?.into_iter().map(|a| (a.id, a.kind)).collect::<Vec<_>>()),
     };
-    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, limit: FEED_SCAN as i64 })?;
+    let everything = store.feed(&FeedQuery { filter: FeedFilter::All, account_id: None, account_ids: None, keep: None, limit: FEED_SCAN as i64 })?;
     let badges = badges(spaces, &everything, now);
     let plain = filter == FeedFilter::All && account.is_none();
     // Only the needs-you view filters after the query and so needs the longer
@@ -1081,7 +1081,7 @@ pub(crate) fn compute(
     let feed = if plain && scope.is_none() {
         everything
     } else {
-        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, limit: limit as i64 })?
+        store.feed(&FeedQuery { filter, account_id: account.clone(), account_ids: scope, keep: None, limit: limit as i64 })?
     };
     let mut shown: Vec<FeedItem> = if needs && plain {
         // The selected conversation stays listed after it stops needing you, in
