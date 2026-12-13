@@ -36,9 +36,7 @@ pub enum Command {
     Open(String),
     OpenChat(String),
     OpenSession(String),
-    Space(String),
-    EditSpaces,
-    NewSpace,
+    View(crate::views::View),
     Filter(FeedFilter),
     Approvals,
     ToggleSidebar,
@@ -104,13 +102,8 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
     out.extend([
         e("New ask".into(), hint(cx, S::NewAsk), Command::NewAsk),
     ]);
-    out.extend(m.spaces.list().iter().enumerate().map(|(i, s)| {
-        let keys = ShortcutAction::workspace(i).map(|a| hint(cx, a)).unwrap_or_default();
-        e(format!("Go to {}", s.name), keys, Command::Space(s.id.clone()))
-    }));
+    out.extend(crate::views::View::ALL.map(|v| e(format!("Go to {}", v.name()), hint(cx, S::view(v)), Command::View(v))));
     out.extend([
-        e("Edit workspaces".into(), String::new(), Command::EditSpaces),
-        e("New workspace".into(), String::new(), Command::NewSpace),
         e("Go to Calendar".into(), hint(cx, S::Calendar), Command::Calendar),
         e(
             "Drafts to approve".into(),
@@ -118,7 +111,6 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
             Command::Approvals,
         ),
         e("Search messages".into(), hint(cx, S::Search), Command::Search),
-        e("Show unread".into(), hint(cx, S::Unread), Command::Filter(FeedFilter::Unread)),
         e("Show archive".into(), hint(cx, S::Archived), Command::Filter(FeedFilter::Archived)),
         e("Accounts".into(), hint(cx, S::Accounts), Command::Accounts),
         e("Connect an account".into(), "Email, Beeper, iMessage".into(), Command::Connect),

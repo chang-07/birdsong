@@ -176,13 +176,12 @@ pub fn run(out: PathBuf, window: AnyWindowHandle, model: Entity<Model>, view: En
         log.phase("idle_before", "");
 
         // Browse: open conversations one after another, drawing each, across every
-        // workspace. This loads threads, avatars and previews the way scrolling would.
-        let spaces = model.read_with(cx, |m, _| (0..).take_while(|i| m.spaces.nth(*i).is_some()).count());
+        // view. This loads threads, avatars and previews the way scrolling would.
         let mut opened = 0usize;
         let mut worst = Duration::ZERO;
         let t = Instant::now();
-        'outer: for space in 0..spaces.max(1) {
-            model.update(cx, |m, cx| m.show_space_at(space, cx));
+        'outer: for view in crate::views::View::ALL {
+            model.update(cx, |m, cx| m.show_view(view, cx));
             exec.timer(Duration::from_millis(600)).await;
             let ids: Vec<String> = model.read_with(cx, |m, _| m.items.iter().map(|i| i.conversation.id.clone()).collect());
             for id in ids {
