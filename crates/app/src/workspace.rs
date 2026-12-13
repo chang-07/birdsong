@@ -1178,11 +1178,14 @@ impl Workspace {
         let header = m.selected_conversation().map(|c| {
             let info = m.source_info(c);
             let people = m.participants_line(c);
-            let (title, subtitle) = if c.kind == AccountKind::Email {
-                (if people.is_empty() { info.name.clone() } else { people }, info.name.clone())
+            // Mail shows the subject, as the list row does, with the account and the people under it.
+            let subtitle = [info.name.clone(), people.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let title = if !info.title.trim().is_empty() {
+                info.title.clone()
+            } else if !people.is_empty() {
+                people
             } else {
-                let sub = [info.name.clone(), people].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                (info.title.clone(), sub)
+                info.name.clone()
             };
             let faces: Vec<(String, String)> = match m.thread.as_ref().filter(|(t, _)| t.id == c.id) {
                 Some((_, msgs)) => crate::mention::people(msgs.iter().map(|m| (m.sender_name.as_str(), m.sender_handle.as_str(), m.outbound)), 3)
