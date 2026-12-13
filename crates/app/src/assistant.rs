@@ -1074,8 +1074,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                 .py(px(10.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(t.ai.opacity(0.22))
-                .bg(linear_gradient(180., linear_color_stop(t.ai.opacity(0.09), 0.), linear_color_stop(t.ai.opacity(0.015), 1.)))
+                .border_color(t.accent.opacity(0.22))
+                .bg(linear_gradient(180., linear_color_stop(t.accent.opacity(0.09), 0.), linear_color_stop(t.accent.opacity(0.015), 1.)))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1084,8 +1084,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(div().text_size(px(12.)).text_color(t.ai).child("✦"))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ai).child("Summary"))
+                        .child(div().text_size(px(12.)).text_color(t.accent).child("✦"))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child("Summary"))
                         .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} {}", if count == 1 { "message" } else { "messages" })))
                         .child(div().flex_1())
                         .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
@@ -1121,14 +1121,14 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
         .py(px(8.))
         .rounded(px(10.))
         .border_1()
-        .border_color(t.ai.opacity(0.22))
-        .bg(t.ai.opacity(0.05))
+        .border_color(t.accent.opacity(0.22))
+        .bg(t.accent.opacity(0.05))
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(div().text_size(px(12.)).text_color(t.ai).child("✦"));
+        .child(div().text_size(px(12.)).text_color(t.accent).child("✦"));
     let Some(item) = ghost else {
-        return row.child(div().text_size(px(13.)).text_color(t.ai).child("Drafting a reply…")).into_any_element();
+        return row.child(div().text_size(px(13.)).text_color(t.accent).child("Drafting a reply…")).into_any_element();
     };
     let (edit_m, discard_m, send_m, composer) = (model.clone(), model.clone(), model.clone(), composer.clone());
     let (edit_item, discard_id, send_id) = (item.clone(), item.id.clone(), item.id.clone());
@@ -1580,7 +1580,7 @@ impl AssistantView {
             .bg(t.page.opacity(if t.dark { 0.72 } else { 0.62 }))
             .border_1()
             .border_color(if t.dark { gpui_kit::white().opacity(0.10) } else { gpui_kit::white().opacity(0.5) })
-            .when(running || has_text, |d| d.border_color(t.ai.opacity(0.45)))
+            .when(running || has_text, |d| d.border_color(t.accent.opacity(0.45)))
             .shadow_2xl()
             .flex()
             .flex_col()

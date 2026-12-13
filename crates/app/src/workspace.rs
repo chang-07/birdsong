@@ -24,7 +24,7 @@ use crate::model::{Mode, Model, ModelEvent, PendingSend, PendingState};
 use crate::views::View;
 use crate::palette::{Command, Palette, PaletteEvent, Scope};
 use crate::sources::SourceInfo;
-use crate::theme::{Theme, hex, sender_color};
+use crate::theme::{Theme, hex, sender_tint};
 
 actions!(
     birdsong,
@@ -2370,7 +2370,7 @@ fn chat_bubble(
                     .pb(px(3.))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(sender_color(&msg.sender_handle))
+                    .text_color(sender_tint(&msg.sender_handle, t.dark).1)
                     .child(msg.sender_name.clone()),
             )
         })
