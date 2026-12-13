@@ -1111,7 +1111,8 @@ impl CalendarView {
             let max = self.scroll.max_offset().y;
             if self.scroll.bounds().size.height > px(0.) {
                 if max > px(0.) {
-                    self.scroll.set_offset(point(px(0.), -px(8. * HOUR_HEIGHT).min(max)));
+                    // Stop a little above 8 AM so its hour label, drawn 7 points above the line, is not cut off.
+                    self.scroll.set_offset(point(px(0.), -px(8. * HOUR_HEIGHT - 12.).min(max)));
                 }
                 self.scrolled = true;
             } else {
