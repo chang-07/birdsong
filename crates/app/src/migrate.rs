@@ -48,6 +48,7 @@ pub fn after_lock(instance_lock_held: bool) {
         }
     }
     crate::prefs::migrate_from_legacy_bundle();
+    crate::prefs::forget_retired();
 }
 
 /// Claude Code stores a session under `<claude>/projects/<working dir with every
