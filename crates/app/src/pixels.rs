@@ -6,6 +6,8 @@ use gpui_kit::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pattern {
+    /// The thread backdrop. The calm look draws none; the tests still render it.
+    #[cfg_attr(not(test), allow(dead_code))]
     Chat,
     Agent,
     Sidebar,

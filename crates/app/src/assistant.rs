@@ -1074,8 +1074,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                 .py(px(10.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(t.ai.opacity(0.22))
-                .bg(linear_gradient(180., linear_color_stop(t.ai.opacity(0.09), 0.), linear_color_stop(t.ai.opacity(0.015), 1.)))
+                .border_color(t.accent.opacity(0.22))
+                .bg(linear_gradient(180., linear_color_stop(t.accent.opacity(0.09), 0.), linear_color_stop(t.accent.opacity(0.015), 1.)))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1084,8 +1084,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(div().text_size(px(12.)).text_color(t.ai).child("✦"))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ai).child("Summary"))
+                        .child(div().text_size(px(12.)).text_color(t.accent).child("✦"))
+                        .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child("Summary"))
                         .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} {}", if count == 1 { "message" } else { "messages" })))
                         .child(div().flex_1())
                         .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
@@ -1105,6 +1105,9 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A draft the assistant wrote for this conversation, shown where your next bubble would
+/// go: a dashed accent bubble, labelled as not sent, with Discard, Edit and Approve & send.
+/// While the assistant writes one, the label says so.
 pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t: &Theme, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let Some(c) = m.selected_conversation() else { return div().into_any_element() };
@@ -1115,99 +1118,95 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
     if ghost.is_none() && !(drafting && empty) {
         return div().into_any_element();
     }
-    let row = div()
-        .mb(px(8.))
-        .px(px(12.))
-        .py(px(8.))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(t.ai.opacity(0.22))
-        .bg(t.ai.opacity(0.05))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(div().text_size(px(12.)).text_color(t.ai).child("✦"));
+    let label = |text: &'static str| {
+        div()
+            .pr(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.accent)
+            .child(svg().path("icons/feather.svg").size(px(12.)).text_color(t.accent))
+            .child(text)
+    };
+    let col = div().w_full().mb(px(12.)).flex().flex_col().items_end().gap(px(6.));
     let Some(item) = ghost else {
-        return row.child(div().text_size(px(13.)).text_color(t.ai).child("Drafting a reply…")).into_any_element();
+        return col.child(label("Birdsong is drafting a reply…")).into_any_element();
     };
     let (edit_m, discard_m, send_m, composer) = (model.clone(), model.clone(), model.clone(), composer.clone());
     let (edit_item, discard_id, send_id) = (item.clone(), item.id.clone(), item.id.clone());
-    let small = |id: &'static str, label: &'static str| {
+    let button = |id: &'static str, text: &'static str, bordered: bool| {
         div()
             .id(id)
-            .px(px(8.))
-            .h(px(24.))
+            .h(px(28.))
+            .px(px(10.))
             .flex()
             .items_center()
             .rounded(px(6.))
             .text_size(px(12.))
-            .text_color(t.text2)
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if bordered { t.text2 } else { t.text3 })
+            .when(bordered, |d| d.border_1().border_color(t.border))
             .hover(|s| s.bg(t.hover).text_color(t.text))
             .cursor_pointer()
-            .child(label)
+            .child(text)
     };
-    row.child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).text_color(t.text2).child(item.body.clone()))
-        .child(small("ghost-edit", "Edit").on_click(move |_, window, cx| {
-            let body = edit_item.body.clone();
-            composer.update(cx, |s, cx| {
-                s.set_value(body, window, cx);
-                s.focus(window, cx);
-            });
-            let id = edit_item.id.clone();
-            edit_m.update(cx, |m, cx| m.reject(&id, cx));
-        }))
-        .child(small("ghost-discard", "Discard").on_click(move |_, _, cx| {
-            let id = discard_id.clone();
-            discard_m.update(cx, |m, cx| m.reject(&id, cx));
-        }))
+    col.child(label("Draft by Birdsong · not sent"))
         .child(
             div()
-                .id("ghost-send")
-                .px(px(10.))
-                .h(px(24.))
+                .max_w(relative(0.72))
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(16.))
+                .border_1()
+                .border_dashed()
+                .border_color(t.accent.opacity(0.4))
+                .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
+                .text_size(px(13.5))
+                .line_height(px(19.5))
+                .text_color(t.text)
+                .child(item.body.clone()),
+        )
+        .child(
+            div()
                 .flex()
                 .items_center()
-                .rounded(px(6.))
-                .bg(t.primary)
-                .text_color(t.primary_fg)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .cursor_pointer()
-                .child("Send")
-                .on_click(move |_, _, cx| {
-                    let id = send_id.clone();
-                    send_m.update(cx, |m, cx| m.approve(id, cx));
-                }),
+                .gap(px(6.))
+                .child(button("ghost-discard", "Discard", false).on_click(move |_, _, cx| {
+                    let id = discard_id.clone();
+                    discard_m.update(cx, |m, cx| m.reject(&id, cx));
+                }))
+                .child(button("ghost-edit", "Edit", true).on_click(move |_, window, cx| {
+                    let body = edit_item.body.clone();
+                    composer.update(cx, |s, cx| {
+                        s.set_value(body, window, cx);
+                        s.focus(window, cx);
+                    });
+                    let id = edit_item.id.clone();
+                    edit_m.update(cx, |m, cx| m.reject(&id, cx));
+                }))
+                .child(
+                    div()
+                        .id("ghost-send")
+                        .h(px(28.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(t.primary)
+                        .hover(|s| s.opacity(0.9))
+                        .text_color(t.primary_fg)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .child("Approve & send")
+                        .on_click(move |_, _, cx| {
+                            let id = send_id.clone();
+                            send_m.update(cx, |m, cx| m.approve(id, cx));
+                        }),
+                ),
         )
-        .into_any_element()
-}
-
-fn sidebar_row(t: &Theme, id: SharedString, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(28.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .rounded(px(6.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if on { t.text } else { t.text2 })
-        .when(on, |d| d.bg(t.nav_active))
-        .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
-        .cursor_pointer()
-}
-
-pub fn sidebar_new_ask(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
-    let m = model.read(cx);
-    let on = m.mode == Mode::Assistant && m.assistant.read(cx).turns.is_empty();
-    let hint = cx.try_global::<crate::keymap::KeyBindings>().and_then(|k| k.hint(crate::keymap::ShortcutAction::NewAsk));
-    let model = model.clone();
-    sidebar_row(t, "nav-new-ask".into(), on)
-        .child(svg().path("icons/sparkles.svg").flex_none().size(px(16.)).text_color(if on { t.text } else { t.text3 }))
-        .child(div().flex_1().child("New ask"))
-        .children(hint.map(|h| div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(h)))
-        .on_click(move |_, _, cx| new_ask(&model, cx))
         .into_any_element()
 }
 
@@ -1254,7 +1253,9 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
     }
     let mut col = div().id("assistant-history").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
     for (label, sessions) in groups.into_iter().filter(|g| !g.1.is_empty()) {
-        col = col.child(div().pt(px(14.)).pb(px(4.)).px(px(8.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text3).child(label));
+        col = col.child(
+            div().h(px(26.)).mt(px(14.)).flex_none().px(px(8.)).flex().items_center().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(label),
+        );
         for s in sessions {
             let on = active.as_deref() == Some(s.id.as_str());
             let group = SharedString::from(format!("hist-{}", s.id));
@@ -1275,7 +1276,7 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
                     .cursor_pointer()
                     .on_click(move |_, _, cx| open_session(&open_m, &open_id, cx))
                     .child(div().flex_1().min_w_0().truncate().text_color(if on { t.text } else { t.text2 }).child(s.title.clone()))
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text3).child(short_time(s.updated_at)))
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text4).child(short_time(s.updated_at)))
                     .child(
                         div()
                             .id(SharedString::from(format!("del-{}", s.id)))
@@ -1580,7 +1581,7 @@ impl AssistantView {
             .bg(t.page.opacity(if t.dark { 0.72 } else { 0.62 }))
             .border_1()
             .border_color(if t.dark { gpui_kit::white().opacity(0.10) } else { gpui_kit::white().opacity(0.5) })
-            .when(running || has_text, |d| d.border_color(t.ai.opacity(0.45)))
+            .when(running || has_text, |d| d.border_color(t.accent.opacity(0.45)))
             .shadow_2xl()
             .flex()
             .flex_col()
