@@ -1086,7 +1086,7 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                         .gap(px(7.))
                         .child(div().text_size(px(12.)).text_color(t.ai).child("✦"))
                         .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.ai).child("Summary"))
-                        .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} messages")))
+                        .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} {}", if count == 1 { "message" } else { "messages" })))
                         .child(div().flex_1())
                         .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
                         .child(icon_button(t, "summary-close".into(), "✕", move |_, _, cx| {
@@ -1757,8 +1757,10 @@ impl AssistantView {
     fn render_draft(&self, t: &Theme, item: &OutboxItem) -> AnyElement {
         let email = item.envelope.is_some();
         let network = item.network.clone().unwrap_or_default();
+        // Without a network the title has no prefix to strip; a bare " · " would show as a stray dot.
+        let source_title = if network.is_empty() { item.conversation_title.clone() } else { format!("{network} · {}", item.conversation_title) };
         let info = SourceInfo::of(
-            &format!("{network} · {}", item.conversation_title),
+            &source_title,
             if email { AccountKind::Email } else { AccountKind::Matrix },
             if email { &item.account_id } else { &network },
             "#8A8A8A",
