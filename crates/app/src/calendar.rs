@@ -637,13 +637,42 @@ fn letter_badge(letter: &'static str, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn event_chip(id: SharedString, e: &Event, compact: bool, join: Option<JoinLink>, t: &Theme) -> Stateful<Div> {
-    let tip = format!("{}\n{}", e.title, e.calendar);
+/// How much text an event block has room for. A block shows only whole lines: a
+/// line that does not fit is left out, never cut through the middle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChipFit {
+    /// One line: the title, cut short with an ellipsis.
+    Line,
+    /// The title on one line and the time under it.
+    TitleAndTime,
+    /// A title of up to two lines and the time under it.
+    Full,
+}
+
+impl ChipFit {
+    /// `height` is the block's height in points; `lanes` is how many events share its
+    /// day column. In a shared column a long word would break across lines, so the
+    /// title stays on one line there.
+    fn for_block(height: f32, lanes: usize) -> Self {
+        // Two lines need 4 + 16 + 1 + 15 + 4 points of padding and text, plus the border.
+        if height < 44. {
+            Self::Line
+        } else if height < 68. || lanes > 1 {
+            Self::TitleAndTime
+        } else {
+            Self::Full
+        }
+    }
+}
+
+fn event_chip(id: SharedString, e: &Event, fit: ChipFit, join: Option<JoinLink>, t: &Theme) -> Stateful<Div> {
+    let tip = format!("{}\n{}\n{}", e.title, chip_subtitle(e), e.calendar);
+    let compact = fit == ChipFit::Line;
     div()
         .id(id)
         .size_full()
         .px(px(7.))
-        .py(px(if compact { 2. } else { 5. }))
+        .py(px(if compact { 2. } else { 4. }))
         .rounded(px(7.))
         .bg(tint(&e.color_hex, 0.22))
         .border_1()
@@ -658,11 +687,12 @@ fn event_chip(id: SharedString, e: &Event, compact: bool, join: Option<JoinLink>
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(t.text)
-                .when(compact, |d| d.truncate())
-                .when(!compact, |d| d.line_clamp(2))
+                .line_height(px(16.))
+                .when(fit != ChipFit::Full, |d| d.truncate())
+                .when(fit == ChipFit::Full, |d| d.line_clamp(2))
                 .child(e.title.clone()),
         )
-        .when(!compact, |d| d.child(div().text_size(px(11.5)).text_color(t.text2).truncate().child(chip_subtitle(e))))
+        .when(!compact, |d| d.child(div().text_size(px(11.5)).line_height(px(15.)).text_color(t.text2).truncate().child(chip_subtitle(e))))
         .when_some(join, |d, link| {
             d.cursor_pointer().on_click(move |_, _, cx| cx.open_url(&link.url))
         })
@@ -900,7 +930,7 @@ impl CalendarView {
                     let (start, end) = day_bounds(day);
                     div().flex_1().min_w_0().px(px(2.)).flex().flex_col().gap(px(3.)).children(
                         self.events.iter().enumerate().filter(|(_, e)| all_day_on(e, start, end)).map(|(i, e)| {
-                            div().h(px(20.)).child(event_chip(format!("allday-{d}-{i}").into(), e, true, join_link(e), t))
+                            div().h(px(20.)).child(event_chip(format!("allday-{d}-{i}").into(), e, ChipFit::Line, join_link(e), t))
                         }),
                     )
                 }))
@@ -963,7 +993,7 @@ impl CalendarView {
                             .child(event_chip(
                                 format!("event-{d}-{}", p.index).into(),
                                 e,
-                                p.height < 40.,
+                                ChipFit::for_block(p.height - 2., p.lanes),
                                 join_link(e),
                                 t,
                             )),
@@ -1153,6 +1183,16 @@ mod tests {
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn event_blocks_show_only_whole_lines() {
+        use super::ChipFit;
+        assert!(ChipFit::for_block(0.5 * HOUR_HEIGHT - 2., 1) == ChipFit::Line);
+        assert!(ChipFit::for_block(0.75 * HOUR_HEIGHT - 2., 1) == ChipFit::Line);
+        assert!(ChipFit::for_block(HOUR_HEIGHT - 2., 1) == ChipFit::TitleAndTime);
+        assert!(ChipFit::for_block(1.5 * HOUR_HEIGHT - 2., 1) == ChipFit::Full);
+        assert!(ChipFit::for_block(1.5 * HOUR_HEIGHT - 2., 2) == ChipFit::TitleAndTime);
     }
 
     #[test]
