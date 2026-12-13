@@ -412,7 +412,13 @@ impl Store {
         let mut clauses = vec![if q.filter == FeedFilter::Archived { "c.archived = 1" } else { "c.archived = 0" }];
         let mut values: Vec<Value> = Vec::new();
         if q.filter == FeedFilter::Unread {
-            clauses.push("unread_count > 0");
+            match &q.keep {
+                Some(id) => {
+                    clauses.push("(unread_count > 0 OR c.id = ?)");
+                    values.push(Value::Text(id.clone()));
+                }
+                None => clauses.push("unread_count > 0"),
+            }
         }
         if let Some(id) = &q.account_id {
             clauses.push("c.account_id = ?");
@@ -632,14 +638,18 @@ impl Store {
 
     pub fn counts(&self) -> Result<InboxCounts> {
         self.read(|c| {
-            let total = c.query_row("SELECT COUNT(*) FROM conversations WHERE archived = 0", [], |r| r.get(0))?;
-            let unread = c.query_row(
-                "SELECT COUNT(DISTINCT m.conversation_id) FROM messages m
-                 JOIN conversations c ON c.id = m.conversation_id WHERE m.read = 0 AND c.archived = 0",
+            let (total, mail_total) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations WHERE archived = 0",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            Ok(InboxCounts { total, unread })
+            let (unread, mail_unread) = c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations c
+                 WHERE c.archived = 0 AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.read = 0)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(InboxCounts { total, unread, mail_total, mail_unread })
         })
     }
 
