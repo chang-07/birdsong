@@ -1,4 +1,4 @@
-use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb, rgba};
+use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb};
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -16,13 +16,16 @@ pub struct Theme {
     pub border: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
+    /// Lines and hover fills carry alpha, so they read the same on `sidebar` and `page`.
     /// Sidebar row hover and active fills: neutral, so the active row does not read as content selection.
     pub nav_hover: Hsla,
     pub nav_active: Hsla,
     pub highlight: Hsla,
     pub amber: Hsla,
     pub live: Hsla,
-    pub ai: Hsla,
+    /// The one accent: unread, focus, your own bubbles and the assistant. Soft fills
+    /// and dashed draft borders use it with opacity.
+    pub accent: Hsla,
     pub bubble_in: Hsla,
     pub bubble_out: Hsla,
     pub bubble_out_text: Hsla,
@@ -49,63 +52,63 @@ impl Theme {
         Self {
             dark: false,
             page: c(0xFFFFFF),
-            sidebar: c(0xF7F7F7),
-            field: c(0xF4F4F4),
+            sidebar: c(0xF3F3F5),
+            field: c(0xF5F5F7),
             raised: c(0xFFFFFF),
-            muted: c(0xF0F0F0),
-            text: c(0x0A0A0A),
-            text2: c(0x5C5C5C),
-            text3: c(0x707070),
-            text4: c(0xB0B0B0),
-            divider: c(0xEBEBEB),
-            border: c(0xDEDEDE),
-            hover: c(0xF5F5F5),
-            selected: c(0xEDEDED),
-            nav_hover: c(0xEEEEEF),
-            nav_active: c(0xE6E6E8),
+            muted: c(0xEFEFF2),
+            text: c(0x17171A),
+            text2: c(0x4A4A53),
+            text3: c(0x5E5E69),
+            text4: c(0x6A6A75),
+            divider: a(0x000000, 0.07),
+            border: a(0x000000, 0.11),
+            hover: a(0x000000, 0.035),
+            selected: a(0x000000, 0.06),
+            nav_hover: a(0x000000, 0.04),
+            nav_active: a(0x000000, 0.07),
             highlight: a(0x000000, 0.05),
-            amber: c(0xB7791F),
-            live: c(0x16A34A),
-            ai: c(0x6D5BD0),
-            bubble_in: c(0xF0F0F0),
-            bubble_out: c(0x0A0A0A),
-            bubble_out_text: c(0xFFFFFF),
-            primary: c(0x0A0A0A),
+            amber: c(0xA85B0A),
+            live: c(0x15803D),
+            accent: c(0x0B7499),
+            bubble_in: c(0xEFEFF2),
+            bubble_out: c(0xD9EFF7),
+            bubble_out_text: c(0x0C2A36),
+            primary: c(0x17171A),
             primary_fg: c(0xFFFFFF),
-            destructive: c(0xDC2626),
-            scrim: rgba(0x00000059).into(),
+            destructive: c(0xC62828),
+            scrim: a(0x000000, 0.35),
         }
     }
 
     pub fn dark() -> Self {
         Self {
             dark: true,
-            page: c(0x000000),
-            sidebar: c(0x0A0A0A),
-            field: c(0x141414),
-            raised: c(0x0B0B0B),
-            muted: c(0x1A1A1A),
-            text: c(0xECECEC),
-            text2: c(0xA3A3A3),
-            text3: c(0x7A7A7A),
-            text4: c(0x4D4D4D),
-            divider: c(0x1C1C1C),
-            border: c(0x262626),
-            hover: c(0x111111),
-            selected: c(0x1A1A1A),
-            nav_hover: c(0x161617),
-            nav_active: c(0x222324),
-            highlight: a(0xFFFFFF, 0.055),
-            amber: c(0xF5B544),
-            live: c(0x34D399),
-            ai: c(0xBBA8FF),
-            bubble_in: c(0x1A1A1A),
-            bubble_out: c(0xF5F5F5),
-            bubble_out_text: c(0x0A0A0A),
-            primary: c(0xF5F5F5),
-            primary_fg: c(0x000000),
-            destructive: c(0xF87171),
-            scrim: rgba(0x0000008C).into(),
+            page: c(0x111114),
+            sidebar: c(0x0B0B0D),
+            field: c(0x18181C),
+            raised: c(0x17171B),
+            muted: c(0x1D1D22),
+            text: c(0xEDEDF0),
+            text2: c(0xB4B4BE),
+            text3: c(0x9494A0),
+            text4: c(0x7D7D88),
+            divider: a(0xFFFFFF, 0.06),
+            border: a(0xFFFFFF, 0.10),
+            hover: a(0xFFFFFF, 0.04),
+            selected: a(0xFFFFFF, 0.07),
+            nav_hover: a(0xFFFFFF, 0.04),
+            nav_active: a(0xFFFFFF, 0.08),
+            highlight: a(0xFFFFFF, 0.05),
+            amber: c(0xF2A94A),
+            live: c(0x3ECF8E),
+            accent: c(0x55BDE0),
+            bubble_in: c(0x1D1D22),
+            bubble_out: c(0x123847),
+            bubble_out_text: c(0xE9F6FB),
+            primary: c(0xEDEDF0),
+            primary_fg: c(0x0B0B0D),
+            destructive: c(0xF47C7C),
+            scrim: a(0x000000, 0.55),
         }
     }
 
@@ -140,9 +143,13 @@ pub fn sender_hue(handle: &str) -> f32 {
     (hash % 360) as f32 / 360.0
 }
 
-pub fn sender_color(handle: &str) -> Hsla {
-    let (h, s, v) = (sender_hue(handle), 0.48_f32, 0.86_f32);
-    let l = v * (1.0 - s / 2.0);
-    let sl = if l == 0.0 || l == 1.0 { 0.0 } else { (v - l) / l.min(1.0 - l) };
-    gpui_kit::hsla(h, sl, l, 1.0)
+/// A person's tint, as their avatar shows it: `(fill, text)`. Deep fill and light text
+/// in dark mode, pale fill and dark text in light mode. Sender names use the text color.
+pub fn sender_tint(handle: &str, dark: bool) -> (Hsla, Hsla) {
+    let h = sender_hue(handle);
+    if dark {
+        (gpui_kit::hsla(h, 0.32, 0.22, 1.), gpui_kit::hsla(h, 0.6, 0.8, 1.))
+    } else {
+        (gpui_kit::hsla(h, 0.5, 0.9, 1.), gpui_kit::hsla(h, 0.45, 0.3, 1.))
+    }
 }
