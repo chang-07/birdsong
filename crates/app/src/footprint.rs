@@ -107,6 +107,27 @@ fn sender(m: &birdsong_core::Message) -> (&str, &str, bool) {
 
 #[test]
 #[ignore]
+fn footprint_feed_patch() {
+    let Some(store) = store() else { return };
+    let spaces = crate::spaces::Spaces::seeded();
+    let (_, scan) = crate::model::compute_with(&store, FeedFilter::All, None, &spaces, None, None).unwrap_or_else(|e| unreachable!("{e}"));
+    let changed: std::collections::HashSet<String> = scan.iter().skip(3).step_by(7).take(5).map(|i| i.conversation.id.clone()).collect();
+    let base = || Some((scan.as_slice(), &changed));
+    let runs = 30;
+    report("feed snapshot, full scan", &measure(runs, || crate::model::compute_with(&store, FeedFilter::All, None, &spaces, None, None)));
+    report("feed snapshot, 5 rows patched", &measure(runs, || crate::model::compute_with(&store, FeedFilter::All, None, &spaces, None, base())));
+    report("feed snapshot, full scan, cold cache", &measure(runs, || {
+        store.release_memory();
+        crate::model::compute_with(&store, FeedFilter::All, None, &spaces, None, None)
+    }));
+    report("feed snapshot, 5 rows patched, cold cache", &measure(runs, || {
+        store.release_memory();
+        crate::model::compute_with(&store, FeedFilter::All, None, &spaces, None, base())
+    }));
+}
+
+#[test]
+#[ignore]
 fn footprint_feed() {
     let Some(store) = store() else { return };
     let spaces = crate::spaces::Spaces::seeded();
