@@ -1422,14 +1422,14 @@ impl Workspace {
         let empty = m.is_loaded() && count == 0;
         let filtered = m.account_filter.is_some() || m.filter != FeedFilter::All;
         let needs_you = m.spaces.current().is_some_and(|s| s.needs_you);
-        let empty_text = if searching {
-            ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim()))
+        let (empty_icon, empty_text) = if searching {
+            ("search-x", ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim())))
         } else if m.filter == FeedFilter::Archived {
-            ("Nothing archived".into(), String::new())
+            ("archive", ("Nothing archived".into(), "Conversations you archive wait here.".into()))
         } else if needs_you && !filtered {
-            ("Nobody is waiting on you".into(), "Conversations leave the inbox once you reply.".into())
+            ("circle-check", ("Nobody is waiting on you".into(), "Conversations leave the inbox once you reply.".into()))
         } else {
-            ("Nothing here yet".into(), "New messages from this workspace's accounts land here.".into())
+            ("inbox", ("Nothing here yet".into(), "New messages from this workspace's accounts land here.".into()))
         };
         let switcher = self.render_switcher(t, !filtered && !searching, cx);
         div()
@@ -1451,8 +1451,22 @@ impl Workspace {
                     .justify_center()
                     .gap(px(5.))
                     .px(px(24.))
-                    .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child(empty_text.0))
-                    .child(div().text_size(px(13.)).text_color(t.text3).child(empty_text.1))
+                    .pb(px(40.))
+                    .child(
+                        div()
+                            .mb(px(8.))
+                            .size(px(40.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.field)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg().path(format!("icons/{empty_icon}.svg")).size(px(18.)).text_color(t.text3)),
+                    )
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child(empty_text.0))
+                    .child(div().text_size(px(12.5)).text_color(t.text3).text_center().child(empty_text.1))
                     .into_any_element()
             } else {
                 self.conversations.clone().cached(StyleRefinement::default().flex_1().w_full()).into_any_element()
