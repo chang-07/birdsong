@@ -80,10 +80,13 @@ for i in $(seq 1 "$RUNS"); do
     echo "Run $i/$RUNS on $HOST…"
     PROFILE_THIS="${BENCH_PROFILE:-}"
     [ "$i" = "${BENCH_PROFILE_RUN:-0}" ] && PROFILE_THIS=1
-    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' SAMPLE_AT='${BENCH_SAMPLE_AT:-}' DEACTIVATE='${BENCH_DEACTIVATE:-}' EXTRA_ENV='${BENCH_ENV:-}' zsh -s" <<'REMOTE_SCRIPT'
+    ssh "$HOST" "REMOTE='$REMOTE' FIXTURE='$FIXTURE' VISITS='${BIRDSONG_BENCH_VISITS:-300}' IDLE='${BIRDSONG_BENCH_IDLE_MS:-30000}' PROFILE='$PROFILE_THIS' SAMPLE='${BENCH_SAMPLE:-}' SAMPLE_AT='${BENCH_SAMPLE_AT:-}' DEACTIVATE='${BENCH_DEACTIVATE:-}' LIVE='${BENCH_LIVE_INTERVAL:-}' EXTRA_ENV='${BENCH_ENV:-}' zsh -s" <<'REMOTE_SCRIPT'
 set -e
 D="$HOME/$REMOTE"
 rm -rf "$D/home" && cp -R "$HOME/$FIXTURE/home" "$D/home"
+# BENCH_LIVE_INTERVAL=<s> makes every demo account deliver a message that often, to
+# put hours of incoming traffic through the store in minutes.
+[ -n "$LIVE" ] && sed -i '' -E "s/\"liveInterval\": [0-9.]+/\"liveInterval\": $LIVE/g" "$D/home/config.json"
 rm -f "$D/run.jsonl" "$D/sample-at.txt" "$D/sample-idle.txt" "$D/sample-browsing.txt" "$D/sample-scrolling.txt"
 (caffeinate -u -t 3600 >/dev/null 2>&1 &)
 MSL=()
