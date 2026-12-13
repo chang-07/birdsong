@@ -1203,6 +1203,7 @@ pub fn sidebar_new_ask(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
     let on = m.mode == Mode::Assistant && m.assistant.read(cx).turns.is_empty();
     let model = model.clone();
     sidebar_row(t, "nav-new-ask".into(), on)
+        .child(svg().path("icons/sparkles.svg").flex_none().size(px(15.)).text_color(if on { t.text } else { t.text3 }))
         .child(div().flex_1().child("New ask"))
         .child(div().text_size(px(11.)).text_color(t.text4).child("⌘1"))
         .on_click(move |_, _, cx| new_ask(&model, cx))

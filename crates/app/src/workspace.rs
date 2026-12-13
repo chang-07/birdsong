@@ -949,7 +949,7 @@ impl Workspace {
         let account_filter = m.account_filter.clone();
         let feed_badge = m.badge(m.spaces.active_id());
         let feed_name: SharedString = m.spaces.current().map_or_else(|| "Inbox".to_string(), |s| s.name.clone()).into();
-        let row = |id: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>| {
+        let row = |id: &'static str, icon: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>| {
             div()
                 .id(id)
                 .h(px(30.))
@@ -963,6 +963,7 @@ impl Workspace {
                 .when(on, |d| d.bg(t.selected))
                 .hover(|s| s.bg(t.hover))
                 .cursor_pointer()
+                .child(svg().path(format!("icons/{icon}.svg")).flex_none().size(px(15.)).text_color(if on { t.text } else { t.text3 }))
                 .child(div().flex_1().child(label))
                 .children(trailing)
         };
@@ -1002,17 +1003,18 @@ impl Workspace {
             )
             .child(crate::assistant::sidebar_new_ask(&self.model, t, cx))
             .child(
-                row("nav-inbox", feed_name, inbox_on, (feed_badge > 0).then(|| count(feed_badge)))
+                row("nav-inbox", "inbox", feed_name, inbox_on, (feed_badge > 0).then(|| count(feed_badge)))
                     .on_click(cx.listener(|this, _, _, cx| this.model.update(cx, |m, cx| m.show_feed(cx)))),
             )
             .children(m.companion.clone().map(|(id, unread)| {
                 let on = m.mode == Mode::Inbox && m.selected.as_deref() == Some(id.as_str());
-                row("nav-birdsong", "Birdsong".into(), on, (unread > 0).then(|| count(unread as usize)))
+                row("nav-birdsong", "feather", "Birdsong".into(), on, (unread > 0).then(|| count(unread as usize)))
                     .on_click(cx.listener(move |this, _, w, cx| this.run(Command::OpenChat(id.clone()), w, cx)))
             }))
             .child(
                 row(
                     "nav-unread",
+                    "circle-dot",
                     "Unread".into(),
                     m.mode == Mode::Inbox && m.filter == FeedFilter::Unread,
                     (m.unread_total > 0).then(|| count(m.unread_total as usize)),
@@ -1022,6 +1024,7 @@ impl Workspace {
             .child(
                 row(
                     "nav-drafts",
+                    "pen-line",
                     "Drafts to approve".into(),
                     false,
                     (pending > 0).then(|| {
@@ -1039,13 +1042,14 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.run(Command::Approvals, w, cx))),
             )
             .child(
-                row("nav-archive", "Archive".into(), m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
+                row("nav-archive", "archive", "Archive".into(), m.mode == Mode::Inbox && m.filter == FeedFilter::Archived, None)
                     .on_click(cx.listener(|this, _, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx))),
             )
             .child(crate::assistant::sidebar_history(&self.model, t, cx))
             .child(
                 row(
                     "nav-calendar",
+                    "calendar",
                     "Calendar".into(),
                     m.mode == Mode::Calendar,
                     self.calendar.read(cx).next_event_label().map(|n| {
@@ -1081,7 +1085,8 @@ impl Workspace {
                         .when(on, |d| d.bg(t.selected))
                         .hover(|s| s.bg(t.hover))
                         .cursor_pointer()
-                        .child(div().size(px(7.)).rounded_full().bg(hex(&color)))
+                        // Centered in a 15-point slot, so the dots line up with the icons above.
+                        .child(div().w(px(15.)).flex_none().flex().justify_center().child(div().size(px(7.)).rounded_full().bg(hex(&color))))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let t = target.clone();
