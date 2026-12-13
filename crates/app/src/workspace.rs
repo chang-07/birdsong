@@ -1574,39 +1574,86 @@ impl Workspace {
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
                     .children(self.reply_banner(t, cx))
                     .children(self.attachment_tray(t, cx))
-                    .child(
-                        div()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.page)
-                            .px(px(4.))
-                            .py(px(2.))
-                            .flex()
-                            .items_end()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("attach")
-                                    .flex_none()
-                                    .mb(px(5.))
-                                    .size(px(26.))
-                                    .rounded(px(13.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(17.))
-                                    .text_color(t.text3)
-                                    .hover(|s| s.bg(t.hover).text_color(t.text))
-                                    .cursor_pointer()
-                                    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Attach a photo or file").build(w, cx))
-                                    .child("+")
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
-                            )
-                            .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer).appearance(false))),
-                    ),
+                    .child(self.composer_card(t, cx)),
             )
             .into_any_element()
+    }
+
+    /// The composer, laid out like T3 Code's: the text on top, and a toolbar row under
+    /// it with attach and the sending account on the left, the send hint and a round
+    /// send button on the right.
+    fn composer_card(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = self.model.read(cx);
+        let via = m.selected_conversation().map(|c| {
+            let info = m.source_info(c);
+            (info.name.clone(), if c.kind == AccountKind::Email { t.text4 } else { hex(&info.color) })
+        });
+        let footer_icon = |id: &'static str, icon: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .size(px(26.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(t.hover))
+                .cursor_pointer()
+                .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        };
+        div()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.raised)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .child(div().px(px(10.)).pt(px(6.)).min_w_0().child(Textarea::new(&self.composer).appearance(false)))
+            .child(
+                div()
+                    .h(px(36.))
+                    .pl(px(6.))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(footer_icon("attach", "paperclip", "Attach a photo or file").on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
+                    .children(via.map(|(name, color)| {
+                        div()
+                            .flex_none()
+                            .h(px(22.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(t.muted)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(t.text2)
+                            .child(div().size(px(6.)).rounded_full().bg(color))
+                            .child(name)
+                    }))
+                    .child(div().flex_1())
+                    .child(div().flex_none().pr(px(4.)).text_size(px(11.)).text_color(t.text4).child("↵ to send"))
+                    .child(
+                        div()
+                            .id("send")
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded_full()
+                            .bg(t.primary)
+                            .hover(|s| s.opacity(0.85))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(svg().path("icons/arrow-up.svg").size(px(14.)).text_color(t.primary_fg))
+                            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Send").build(w, cx))
+                            .on_click(cx.listener(|this, _, w, cx| this.send(w, cx))),
+                    ),
+            )
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
