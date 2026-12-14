@@ -552,14 +552,6 @@ impl Model {
         cx.notify();
     }
 
-    pub fn set_account_filter(&mut self, id: Option<String>, cx: &mut Context<Self>) {
-        self.mode = Mode::Inbox;
-        self.account_filter = id;
-        self.inbox_keep = None;
-        self.reload(cx);
-        cx.notify();
-    }
-
     pub fn selected_conversation(&self) -> Option<&Conversation> {
         self.thread.as_ref().map(|(c, _)| c)
     }

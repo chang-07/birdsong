@@ -23,12 +23,13 @@ pub struct Theme {
     pub highlight: Hsla,
     pub amber: Hsla,
     pub live: Hsla,
-    /// The one accent: unread, focus, your own bubbles and the assistant. Soft fills
-    /// and dashed draft borders use it with opacity.
+    /// The one accent, used sparingly: the unread dot, focus and links. Everything
+    /// else is grey.
     pub accent: Hsla,
     pub bubble_in: Hsla,
     pub bubble_out: Hsla,
     pub bubble_out_text: Hsla,
+    /// The fill of the one main action in a view (Send, Approve). Other buttons are grey.
     pub primary: Hsla,
     pub primary_fg: Hsla,
     pub destructive: Hsla,
@@ -69,11 +70,11 @@ impl Theme {
             highlight: a(0x000000, 0.05),
             amber: c(0xA85B0A),
             live: c(0x15803D),
-            accent: c(0x0B7499),
-            bubble_in: c(0xEFEFF2),
-            bubble_out: c(0xD9EFF7),
-            bubble_out_text: c(0x0C2A36),
-            primary: c(0x17171A),
+            accent: c(0x5E6AD2),
+            bubble_in: c(0xF1F1F3),
+            bubble_out: c(0xE4E4E8),
+            bubble_out_text: c(0x17171A),
+            primary: c(0x5E6AD2),
             primary_fg: c(0xFFFFFF),
             destructive: c(0xC62828),
             scrim: a(0x000000, 0.35),
@@ -101,12 +102,12 @@ impl Theme {
             highlight: a(0xFFFFFF, 0.05),
             amber: c(0xF2A94A),
             live: c(0x3ECF8E),
-            accent: c(0x55BDE0),
-            bubble_in: c(0x1D1D22),
-            bubble_out: c(0x123847),
-            bubble_out_text: c(0xE9F6FB),
-            primary: c(0xEDEDF0),
-            primary_fg: c(0x0B0B0D),
+            accent: c(0x7C86E8),
+            bubble_in: c(0x1B1B20),
+            bubble_out: c(0x2A2A31),
+            bubble_out_text: c(0xEDEDF0),
+            primary: c(0x5E6AD2),
+            primary_fg: c(0xFFFFFF),
             destructive: c(0xF47C7C),
             scrim: a(0x000000, 0.55),
         }
@@ -135,6 +136,8 @@ pub fn tint(s: &str, alpha: f32) -> Hsla {
     h
 }
 
+/// A stable hue for a handle; the demo fixtures colour their placeholder photos with it.
+#[cfg_attr(not(feature = "snapshot"), allow(dead_code))]
 pub fn sender_hue(handle: &str) -> f32 {
     let mut hash: u32 = 2_166_136_261;
     for b in handle.bytes() {
@@ -143,13 +146,8 @@ pub fn sender_hue(handle: &str) -> f32 {
     (hash % 360) as f32 / 360.0
 }
 
-/// A person's tint, as their avatar shows it: `(fill, text)`. Deep fill and light text
-/// in dark mode, pale fill and dark text in light mode. Sender names use the text color.
-pub fn sender_tint(handle: &str, dark: bool) -> (Hsla, Hsla) {
-    let h = sender_hue(handle);
-    if dark {
-        (gpui_kit::hsla(h, 0.32, 0.22, 1.), gpui_kit::hsla(h, 0.6, 0.8, 1.))
-    } else {
-        (gpui_kit::hsla(h, 0.5, 0.9, 1.), gpui_kit::hsla(h, 0.45, 0.3, 1.))
-    }
+/// The fill and text of an initials avatar. Grey for everyone: photos carry the
+/// colour, and a list of initials should not look like a row of badges.
+pub fn avatar_tint(dark: bool) -> (Hsla, Hsla) {
+    if dark { (c(0x26262C), c(0xB4B4BE)) } else { (c(0xE6E6EA), c(0x4A4A53)) }
 }

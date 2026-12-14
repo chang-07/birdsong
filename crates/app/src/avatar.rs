@@ -12,7 +12,7 @@ use crate::zoom::px;
 use parking_lot::Mutex;
 
 use crate::sources::{SourceInfo, initials};
-use crate::theme::{Theme, hex, sender_tint};
+use crate::theme::{Theme, avatar_tint};
 
 /// Avatars are drawn at most 30 pt (60 px on Retina, more when zoomed in), so every
 /// picture is shrunk once to a 128 px square and cached on disk. GPUI then decodes a
@@ -240,10 +240,9 @@ fn request(handle: String) {
     });
 }
 
-/// A disc with the initials, tinted with the person's hue: a deep tint with light text in
-/// dark mode, a pale tint with dark text in light mode.
-fn initials_disc(name: &str, handle: &str, size: f32, dark: bool) -> Div {
-    let (bg, fg) = sender_tint(handle, dark);
+/// A grey disc with the initials.
+fn initials_disc(name: &str, _handle: &str, size: f32, dark: bool) -> Div {
+    let (bg, fg) = avatar_tint(dark);
     div()
         .size_full()
         .rounded_full()
@@ -252,7 +251,7 @@ fn initials_disc(name: &str, handle: &str, size: f32, dark: bool) -> Div {
         .items_center()
         .justify_center()
         .text_size(px((size * 0.38).round()))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(initials(name))
 }
@@ -276,20 +275,9 @@ pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&Sou
     div().size(px(size)).flex_none().relative().child(face).children(badge_dot(t, size, badge))
 }
 
-/// The account color as a small dot on the avatar's corner, ringed with the panel color.
-fn badge_dot(t: &Theme, size: f32, badge: Option<&SourceInfo>) -> Option<Div> {
-    badge.map(|b| {
-        let s = (size * 0.27).round().max(8.);
-        div()
-            .absolute()
-            .right(px(-3.))
-            .bottom(px(-3.))
-            .size(px(s + 4.))
-            .rounded_full()
-            .bg(hex(&b.color))
-            .border_2()
-            .border_color(t.page)
-    })
+/// Rows no longer carry the account colour as a dot: the thread header names the account.
+fn badge_dot(_t: &Theme, _size: f32, _badge: Option<&SourceInfo>) -> Option<Div> {
+    None
 }
 
 pub fn chat_avatar(t: &Theme, title: &str, external_id: &str, faces: &[(String, String)], size: f32, badge: Option<&SourceInfo>) -> AnyElement {

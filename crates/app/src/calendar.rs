@@ -548,8 +548,8 @@ impl CalendarView {
 fn pill(id: &'static str, label: &'static str, filled: bool, t: &Theme) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(28.))
-        .px(px(10.))
+        .h(px(26.))
+        .px(px(9.))
         .flex()
         .items_center()
         .rounded(px(6.))
@@ -571,12 +571,10 @@ fn icon_button(id: &'static str, glyph: &'static str, help: &'static str, t: &Th
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .text_size(px(16.))
-        .text_color(t.text3)
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
         .tooltip(move |w, cx| Tooltip::new(help).build(w, cx))
-        .child(glyph)
+        .child(svg().path(format!("icons/{glyph}.svg")).size(px(14.)).text_color(t.text3))
 }
 
 fn calendar_glyph(t: &Theme, size: f32) -> Div {
@@ -675,10 +673,10 @@ fn event_chip(id: SharedString, e: &Event, fit: ChipFit, join: Option<JoinLink>,
         .size_full()
         .px(px(7.))
         .py(px(if compact { 2. } else { 4. }))
-        .rounded(px(6.))
-        .bg(tint(&e.color_hex, if t.dark { 0.16 } else { 0.10 }))
-        .border_1()
-        .border_color(tint(&e.color_hex, if t.dark { 0.38 } else { 0.34 }))
+        .rounded(px(4.))
+        .bg(t.muted)
+        .border_l_2()
+        .border_color(tint(&e.color_hex, 0.85))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -828,8 +826,8 @@ impl CalendarView {
         });
         div()
             .flex_none()
-            .h(px(48.))
-            .pl(px(if sidebar_hidden { 76. } else { 20. }))
+            .h(px(44.))
+            .pl(px(if sidebar_hidden { 76. } else { 16. }))
             .pr(px(8.))
             .border_b_1()
             .border_color(t.divider)
@@ -837,8 +835,8 @@ impl CalendarView {
             .items_center()
             .gap(px(10.))
             .window_control_area(WindowControlArea::Drag)
-            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(month_title(self.week_start)))
-            .child(div().text_size(px(12.)).text_color(t.text3).child(range_title(self.week_start)))
+            .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(month_title(self.week_start)))
+            .child(div().text_size(px(12.)).text_color(t.text4).child(range_title(self.week_start)))
             .child(div().flex_1())
             .when(self.linking, |d| d.child(Spinner::new().small().color(t.text3)))
             .when(!errors.is_empty(), |d| {
@@ -862,12 +860,12 @@ impl CalendarView {
                     .items_center()
                     .gap(px(4.))
                     .child(
-                        icon_button("prev-week", "‹", "Previous week", t)
+                        icon_button("prev-week", "chevron-left", "Previous week", t)
                             .on_click(cx.listener(|v, _, _, cx| v.shift_week(-1, cx))),
                     )
                     .child(pill("this-week", "Today", true, t).on_click(cx.listener(|v, _, _, cx| v.shift_week(0, cx))))
                     .child(
-                        icon_button("next-week", "›", "Next week", t)
+                        icon_button("next-week", "chevron-right", "Next week", t)
                             .on_click(cx.listener(|v, _, _, cx| v.shift_week(1, cx))),
                     ),
             )
@@ -1022,11 +1020,12 @@ impl CalendarView {
             .border_color(t.divider)
             .child(
                 div()
+                    .h(px(44.))
+                    .flex_none()
                     .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(8.))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text)
                     .child("Coming up"),
             )
@@ -1052,7 +1051,7 @@ impl CalendarView {
                             .cursor_pointer()
                             .tooltip(|w, cx| Tooltip::new("Ask the assistant about this event").build(w, cx))
                             .on_click(cx.listener(move |v, _, _, cx| v.ask(prompt.clone(), cx)))
-                            .child(div().mt(px(5.)).size(px(8.)).flex_none().rounded_full().bg(hex(&e.color_hex)))
+                            .child(div().mt(px(6.)).size(px(6.)).flex_none().rounded_full().bg(hex(&e.color_hex)))
                             .child(
                                 div()
                                     .flex_1()

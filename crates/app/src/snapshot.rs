@@ -34,34 +34,6 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         };
         refresh(cx);
         wait(400).await;
-        if std::env::var_os("BIRDSONG_BACKDROP_SHEET").is_some() {
-            let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
-            model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
-            wait(500).await;
-            let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
-            if let Some(id) = first {
-                model.update(cx, |m, cx| m.select(&id, cx));
-            }
-            wait(600).await;
-            for v in crate::pixels::VARIANTS {
-                crate::pixels::set_variant(v);
-                refresh(cx);
-                wait(250).await;
-                shot(&format!("v-{}-chat", v.name()), cx);
-            }
-            cx.update(|cx| crate::assistant::new_ask(&model, cx));
-            wait(400).await;
-            cx.update(|cx| crate::assistant::seed_preview(&model, cx));
-            wait(500).await;
-            for v in crate::pixels::VARIANTS {
-                crate::pixels::set_variant(v);
-                refresh(cx);
-                wait(250).await;
-                shot(&format!("v-{}-agent", v.name()), cx);
-            }
-            cx.update(|cx| cx.quit());
-            return;
-        }
         if std::env::var_os("BIRDSONG_AGENT_PROBE").is_some() {
             agent_probe(window, &model, cx).await;
             cx.update(|cx| cx.quit());

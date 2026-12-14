@@ -22,13 +22,10 @@ mod media;
 mod mention;
 mod migrate;
 mod model;
-mod moonrise;
 mod notify;
 mod onboarding;
 mod palette;
-mod pixels;
 mod prefs;
-mod quill;
 mod setup;
 mod shortcuts;
 #[cfg(feature = "snapshot")]
