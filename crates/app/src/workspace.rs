@@ -967,7 +967,7 @@ impl Workspace {
 
     fn render_sidebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
-        let (live, failing) = m.live_summary();
+        let (_, failing) = m.live_summary();
         let keys = cx.try_global::<crate::keymap::KeyBindings>();
         let hint = |a: crate::keymap::ShortcutAction| keys.and_then(|k| k.hint(a));
         // The Birdsong row has its own highlight; while its chat is open, the feed row stays plain.
@@ -1049,40 +1049,15 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_end()
+                    .gap(px(2.))
+                    .child(icon_button(t, "nav-new-ask", "square-pen", "New ask", cx.listener(|this, _, w, cx| this.run(Command::NewAsk, w, cx))).when_some(
+                        new_ask_hint,
+                        |d, h| {
+                            let tip = SharedString::from(format!("New ask  {h}"));
+                            d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                        },
+                    ))
                     .child(icon_button(t, "hide-sidebar", "panel-left", "Hide sidebar", cx.listener(|this, _, w, cx| this.run(Command::ToggleSidebar, w, cx)))),
-            )
-            .child(
-                div()
-                    .h(px(40.))
-                    .mb(px(8.))
-                    .flex_none()
-                    .pl(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .size(px(24.))
-                            .flex_none()
-                            .rounded(px(7.))
-                            .bg(t.text)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(crate::quill::mark(14., t.sidebar)),
-                    )
-                    .child(div().flex_1().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Birdsong"))
-                    .child(icon_button(
-                        t,
-                        "nav-new-ask",
-                        "square-pen",
-                        "New ask",
-                        cx.listener(|this, _, w, cx| this.run(Command::NewAsk, w, cx)),
-                    ).when_some(new_ask_hint, |d, h| {
-                        let tip = SharedString::from(format!("New ask  {h}"));
-                        d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-                    })),
             )
             .child(
                 div().mb(px(8.)).flex_none().child(
@@ -1114,21 +1089,7 @@ impl Workspace {
                     "pen-line",
                     "Drafts to approve".into(),
                     false,
-                    (pending > 0).then(|| {
-                        div()
-                            .flex_none()
-                            .px(px(6.))
-                            .h(px(17.))
-                            .flex()
-                            .items_center()
-                            .rounded_full()
-                            .bg(t.amber.opacity(if t.dark { 0.14 } else { 0.10 }))
-                            .text_color(t.amber)
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(pending.to_string())
-                            .into_any_element()
-                    }),
+                    (pending > 0).then(|| count(pending)),
                     hint(crate::keymap::ShortcutAction::Approvals),
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.run(Command::Approvals, w, cx))),
@@ -1188,7 +1149,7 @@ impl Workspace {
                         }))
                 },
             )))
-            .child(
+            .children((failing > 0).then(|| {
                 div()
                     .id("sources-status")
                     .cursor_pointer()
@@ -1202,23 +1163,10 @@ impl Workspace {
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(12.))
-                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(
-                        div().size(px(6.)).rounded_full().bg(if failing == 0 { t.live } else { t.destructive }),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if failing == 0 { t.text3 } else { t.destructive })
-                            .child(if failing == 0 {
-                                format!("{live} sources · live")
-                            } else {
-                                format!("{failing} need attention")
-                            }),
-                    )
-                    .children(hint(crate::keymap::ShortcutAction::Accounts).map(|h| kbd(t, h))),
-            )
+                    .text_color(t.destructive)
+                    .child(svg().path("icons/circle-alert.svg").flex_none().size(px(15.)).text_color(t.destructive))
+                    .child(div().flex_1().min_w_0().truncate().child(format!("{failing} need attention")))
+            }))
     }
 
     fn render_inbox(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1261,14 +1209,16 @@ impl Workspace {
                     }
                     menu = menu.separator();
                 }
-                menu.item(item(if m.unread { "Mark read" } else { "Mark unread" }, |m, cx| m.update(cx, |m, cx| m.toggle_read(cx))))
-                    .item(PopupMenuItem::new(if m.archived { "Move to Inbox" } else { "Archive" }).on_click({
+                menu = menu.item(item(if m.unread { "Mark read" } else { "Mark unread" }, |m, cx| m.update(cx, |m, cx| m.toggle_read(cx))));
+                if m.archive {
+                    menu = menu.item(PopupMenuItem::new(if m.archived { "Move to Inbox" } else { "Archive" }).on_click({
                         let workspace = workspace.clone();
                         move |_, _, cx| {
                             let _ = workspace.update(cx, |w, cx| w.archive(cx));
                         }
-                    }))
-                    .item(item(if m.muted { "Unmute" } else { "Mute" }, |m, cx| m.update(cx, |m, cx| m.toggle_muted(cx))))
+                    }));
+                }
+                menu.item(item(if m.muted { "Unmute" } else { "Mute" }, |m, cx| m.update(cx, |m, cx| m.toggle_muted(cx))))
             })
     }
 
@@ -1329,8 +1279,6 @@ impl Workspace {
         let hint = |a: crate::keymap::ShortcutAction| keys.and_then(|k| k.hint(a));
         let suggest = info.glyph != "@" && !companion;
         let room = thread_width - 16. - 8. - 26. - 10. - TITLE_MIN;
-        // Labelled: Summarize and Suggest a reply with their keys, a rule, three icons.
-        let labelled = !companion && room >= 250. + if suggest { 170. } else { 0. };
         let icons = room >= 3. * TOOL_SLOT + if companion { 0. } else if suggest { 2. * TOOL_SLOT } else { TOOL_SLOT };
         let pad = if m.sidebar_hidden && m.mode != Mode::Inbox { 76. } else { 16. };
         Some(
@@ -1361,42 +1309,22 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap(px(2.))
-                        .when(labelled, |d| {
-                            d.child(labelled_button(t, "tb-summarize", "Summarize", "text-align-start", hint(crate::keymap::ShortcutAction::Summarize), cx.listener(
+                        .when(icons && !companion, |d| {
+                            d.child(tool_button(t, "tb-summarize", with_key("Summarize", hint(crate::keymap::ShortcutAction::Summarize)), "text-align-start", cx.listener(
                                 |this, _, _, cx| crate::assistant::toggle_summary(&this.model, cx),
                             )))
                             .when(suggest, |d| {
-                                d.child(labelled_button(t, "tb-suggest", "Suggest a reply", "sparkles", hint(crate::keymap::ShortcutAction::SuggestReply), cx.listener(
-                                    |this, _, _, cx| crate::assistant::suggest_reply(&this.model, cx),
-                                )))
-                            })
-                            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(t.border))
-                        })
-                        .when(!labelled && icons && !companion, |d| {
-                            d.child(tool_button(t, "tb-summarize", "Summarize", "text-align-start", cx.listener(
-                                |this, _, _, cx| crate::assistant::toggle_summary(&this.model, cx),
-                            )))
-                            .when(suggest, |d| {
-                                d.child(tool_button(t, "tb-suggest", "Suggest a reply", "sparkles", cx.listener(
+                                d.child(tool_button(t, "tb-suggest", with_key("Suggest a reply", hint(crate::keymap::ShortcutAction::SuggestReply)), "sparkles", cx.listener(
                                     |this, _, _, cx| crate::assistant::suggest_reply(&this.model, cx),
                                 )))
                             })
                         })
-                        .map(|d| {
-                            if icons {
-                                d.child(tool_button(t, "tb-read", if unread { "Mark read" } else { "Mark unread" }, if unread { "mail-open" } else { "mail" }, cx.listener(
-                                    |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx)),
-                                )))
-                                .child(tool_button(t, "tb-archive", if archived { "Move to Inbox" } else { "Archive" }, if archived { "inbox" } else { "archive" }, cx.listener(
-                                    |this, _, _, cx| this.archive(cx),
-                                )))
-                                .child(tool_button(t, "tb-mute", if muted { "Unmute" } else { "Mute" }, if muted { "bell" } else { "bell-off" }, cx.listener(
-                                    |this, _, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx)),
-                                )))
-                            } else {
-                                d.child(self.more_menu(MoreMenu { unread, archived, muted, assist: !companion, suggest }, cx))
-                            }
-                        }),
+                        .when(icons, |d| {
+                            d.child(tool_button(t, "tb-archive", if archived { "Move to Inbox" } else { "Archive" }, if archived { "inbox" } else { "archive" }, cx.listener(
+                                |this, _, _, cx| this.archive(cx),
+                            )))
+                        })
+                        .child(self.more_menu(MoreMenu { unread, archived, muted, assist: !companion && !icons, suggest, archive: !icons }, cx)),
                 ),
         )
     }
@@ -1999,22 +1927,8 @@ impl Workspace {
                             .border_b_1()
                             .border_color(t.divider)
                             .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Drafts to approve"))
-                            .when(!items.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(7.))
-                                        .h(px(18.))
-                                        .flex()
-                                        .items_center()
-                                        .rounded_full()
-                                        .bg(t.amber.opacity(if t.dark { 0.14 } else { 0.10 }))
-                                        .text_color(t.amber)
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(format!("{} waiting", items.len())),
-                                )
-                            })
+                            .when(!items.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(items.len().to_string())))
+                            .child(div().flex_1())
                             .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text3).child("Nothing is sent until you approve it.")),
                     )
                     .child(
@@ -2026,7 +1940,7 @@ impl Workspace {
                             .when(items.is_empty(), |d| {
                                 d.child(div().py(px(24.)).text_center().text_color(t.text3).child("Nothing waiting. Drafts the assistant writes land here."))
                             })
-                            .children(items.into_iter().enumerate().map(|(ix, item)| {
+                            .children(items.into_iter().map(|item| {
                         let (approve_id, reject_id) = (item.id.clone(), item.id.clone());
                         let (edit_id, edit_body) = (item.id.clone(), item.body.clone());
                         let editor = editing.as_ref().filter(|(id, _)| *id == item.id).map(|(_, s)| s.clone());
@@ -2035,7 +1949,7 @@ impl Workspace {
                         div()
                             .rounded(px(12.))
                             .border_1()
-                            .border_color(if ix == 0 { t.accent.opacity(0.4) } else { t.border })
+                            .border_color(t.border)
                             .bg(t.raised)
                             .flex()
                             .flex_col()
@@ -2048,9 +1962,7 @@ impl Workspace {
                                     .gap(px(10.))
                                     .child(avatar(t, &to, &item.conversation_external_id, 24., None))
                                     .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(to.clone()))
-                                    .child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(item.network.clone().unwrap_or_else(|| "Message".into())))
-                                    .child(div().flex_1())
-                                    .child(div().flex_none().text_size(px(11.5)).text_color(t.amber).child("Waiting for you")),
+                                    .child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(item.network.clone().unwrap_or_else(|| "Message".into()))),
                             )
                             .child(
                                 div()
@@ -2080,8 +1992,8 @@ impl Workspace {
                                                     .rounded(px(16.))
                                                     .border_1()
                                                     .border_dashed()
-                                                    .border_color(t.accent.opacity(0.4))
-                                                    .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
+                                                    .border_color(t.text4)
+                                                    .bg(t.muted)
                                                     .text_size(px(13.5))
                                                     .line_height(px(19.5))
                                                     .child(item.body.clone()),
@@ -2143,15 +2055,17 @@ struct MoreMenu {
     muted: bool,
     assist: bool,
     suggest: bool,
+    archive: bool,
 }
 
 fn tool_button(
     t: &Theme,
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     icon: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
         .flex_none()
@@ -2163,37 +2077,16 @@ fn tool_button(
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
         .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3))
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
         .on_click(on_click)
 }
 
-/// A quiet header action with its label and, when it has one, its key.
-fn labelled_button(
-    t: &Theme,
-    id: &'static str,
-    label: &'static str,
-    icon: &'static str,
-    key: Option<String>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_none()
-        .h(px(28.))
-        .px(px(7.))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .rounded(px(6.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.text3)
-        .hover(|s| s.bg(t.hover).text_color(t.text))
-        .cursor_pointer()
-        .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3))
-        .child(label)
-        .children(key.map(|k| kbd(t, k)))
-        .on_click(on_click)
+/// A tooltip label with the action's key after it, when it has one.
+fn with_key(label: &'static str, key: Option<String>) -> SharedString {
+    match key {
+        Some(k) => format!("{label}  {k}").into(),
+        None => label.into(),
+    }
 }
 
 /// A 28 pt icon button for the sidebar and pane headers.
