@@ -71,6 +71,8 @@ pub fn bind_keys(cx: &mut App) {
 pub struct Workspace {
     model: Entity<Model>,
     search: Entity<InputState>,
+    /// The search field shows only while it is in use; a search icon stands in for it.
+    search_open: bool,
     composer: Entity<TextareaState>,
     pub(crate) outbox_edit: Option<(String, Entity<TextareaState>)>,
     keyboard_nav: bool,
@@ -148,11 +150,17 @@ impl Workspace {
             cx.background_spawn(async { crate::background::trim_heap() }).await;
         })
         .detach();
-        subs.push(cx.subscribe(&search, |this, s, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
+        subs.push(cx.subscribe(&search, |this, s, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
                 let text = s.read(cx).value().to_string();
                 this.model.update(cx, |m, cx| m.set_search(text, cx));
             }
+            // An empty field that loses focus folds back into its icon.
+            InputEvent::Blur if s.read(cx).value().is_empty() => {
+                this.search_open = false;
+                cx.notify();
+            }
+            _ => {}
         }));
         subs.push(cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::PressEnter { secondary: false, shift: false } => {
@@ -251,6 +259,7 @@ impl Workspace {
             images,
             model,
             search,
+            search_open: false,
             composer,
             outbox_edit: None,
             keyboard_nav: false,
@@ -702,7 +711,9 @@ impl Workspace {
                     m.mode = Mode::Inbox;
                     cx.notify();
                 });
+                self.search_open = true;
                 self.search.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
             }
             Command::Accounts => self.accounts.update(cx, |a, cx| a.open_accounts(window, cx)),
             Command::Connect => self.accounts.update(cx, |a, cx| a.show_onboarding(1, window, cx)),
@@ -773,6 +784,7 @@ impl Workspace {
             true
         });
         if !handled {
+            self.search_open = false;
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.model.update(cx, |m, cx| m.set_search(String::new(), cx));
         }
@@ -977,7 +989,10 @@ impl Workspace {
         let accounts: Vec<(String, String, String)> =
             m.statuses.iter().map(|s| (s.account.id.clone(), s.account.label.clone(), s.account.color_hex.clone())).collect();
         let account_filter = m.account_filter.clone();
-        let search_hint = hint(crate::keymap::ShortcutAction::Search).filter(|_| m.search.is_empty());
+        let searching = self.search_open || !m.search.is_empty();
+        let search_tip = with_key("Search", hint(crate::keymap::ShortcutAction::Search));
+        let model = self.model.clone();
+        let workspace = cx.entity().downgrade();
         let new_ask_hint = hint(crate::keymap::ShortcutAction::NewAsk);
         // A nav row: icon, label, then a count that gives way to the row's key while hovered.
         let row = |id: &'static str, icon: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>, key: Option<String>| {
@@ -1019,19 +1034,6 @@ impl Workspace {
         let count = |n: usize| {
             div().flex_none().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text3).child(n.to_string()).into_any_element()
         };
-        let section = |label: &'static str| {
-            div()
-                .h(px(26.))
-                .mt(px(14.))
-                .flex_none()
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text4)
-                .child(label)
-        };
         div()
             .w(px(SIDEBAR_WIDTH))
             .h_full()
@@ -1050,6 +1052,11 @@ impl Workspace {
                     .items_center()
                     .justify_end()
                     .gap(px(2.))
+                    .when(!searching, |d| {
+                        d.child(icon_button(t, "nav-search", "search", "Search", cx.listener(|this, _, w, cx| this.run(Command::Search, w, cx))).tooltip(
+                            move |w, cx| gpui_kit::component::tooltip::Tooltip::new(search_tip.clone()).build(w, cx),
+                        ))
+                    })
                     .child(icon_button(t, "nav-new-ask", "square-pen", "New ask", cx.listener(|this, _, w, cx| this.run(Command::NewAsk, w, cx))).when_some(
                         new_ask_hint,
                         |d, h| {
@@ -1059,15 +1066,11 @@ impl Workspace {
                     ))
                     .child(icon_button(t, "hide-sidebar", "panel-left", "Hide sidebar", cx.listener(|this, _, w, cx| this.run(Command::ToggleSidebar, w, cx)))),
             )
-            .child(
-                div().mb(px(8.)).flex_none().child(
-                    Input::new(&self.search)
-                        .small()
-                        .cleanable(true)
-                        .prefix(svg().path("icons/search.svg").size(px(14.)).text_color(t.text3))
-                        .when_some(search_hint, |i, hint| i.suffix(kbd(t, hint))),
-                ),
-            )
+            .when(searching, |d| {
+                d.child(div().mb(px(8.)).flex_none().child(
+                    Input::new(&self.search).small().cleanable(true).prefix(svg().path("icons/search.svg").size(px(14.)).text_color(t.text3)),
+                ))
+            })
             .children(views.into_iter().map(|(v, on, n)| {
                 let (id, key) = match v {
                     View::Inbox => ("nav-inbox", crate::keymap::ShortcutAction::Inbox),
@@ -1119,36 +1122,54 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
             )
             .child(crate::assistant::sidebar_history(&self.model, t, cx))
-            .child(section("Accounts"))
-            .child(div().id("accounts").flex_1().min_h_0().overflow_y_scroll().children(accounts.into_iter().map(
-                |(id, label, color)| {
-                    let on = account_filter.as_deref() == Some(id.as_str());
-                    let target = id.clone();
-                    div()
-                        .id(SharedString::from(format!("acct-{id}")))
-                        .h(px(28.))
-                        .mb(px(1.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(6.))
-                        .text_color(if on { t.text } else { t.text2 })
-                        .when(on, |d| d.bg(t.nav_active).font_weight(FontWeight::MEDIUM))
-                        .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
-                        .cursor_pointer()
-                        // Centered in a 16-point slot, so the dots line up with the icons above.
-                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(div().size(px(8.)).rounded_full().bg(hex(&color))))
-                        .child(div().truncate().child(label))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let t = target.clone();
-                            this.model.update(cx, |m, cx| {
-                                let next = if m.account_filter.as_deref() == Some(t.as_str()) { None } else { Some(t) };
-                                m.set_account_filter(next, cx)
+            .child(div().flex_1().min_h_0())
+            .child({
+                // One row for every account: the dots, then what the feed is filtered to.
+                let current = account_filter.as_ref().and_then(|id| accounts.iter().find(|a| &a.0 == id));
+                let label: SharedString = match current {
+                    Some((_, label, _)) => label.clone().into(),
+                    None if accounts.len() == 1 => "1 account".into(),
+                    None => format!("{} accounts", accounts.len()).into(),
+                };
+                let dots: Vec<String> = match current {
+                    Some((_, _, color)) => vec![color.clone()],
+                    None => accounts.iter().take(5).map(|a| a.2.clone()).collect(),
+                };
+                let filtered = current.is_some();
+                Button::new("accounts-menu")
+                    .ghost()
+                    .small()
+                    .w_full()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(12.))
+                            .text_color(if filtered { t.text } else { t.text3 })
+                            .child(div().flex_none().flex().items_center().gap(px(3.)).children(dots.iter().map(|c| div().size(px(8.)).rounded_full().bg(hex(c)))))
+                            .child(div().flex_1().min_w_0().truncate().text_left().child(label))
+                            .child(svg().path("icons/chevron-down.svg").flex_none().size(px(13.)).text_color(t.text4)),
+                    )
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let pick = |label: String, id: Option<String>, on: bool| {
+                            let model = model.clone();
+                            PopupMenuItem::new(label).checked(on).on_click(move |_, _, cx| {
+                                let id = id.clone();
+                                model.update(cx, |m, cx| m.set_account_filter(id, cx))
                             })
+                        };
+                        menu = menu.item(pick("All accounts".into(), None, account_filter.is_none()));
+                        for (id, label, _) in &accounts {
+                            menu = menu.item(pick(label.clone(), Some(id.clone()), account_filter.as_deref() == Some(id.as_str())));
+                        }
+                        let workspace = workspace.clone();
+                        menu.separator().item(PopupMenuItem::new("Manage accounts…").on_click(move |_, w, cx| {
+                            let _ = workspace.update(cx, |this, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx)));
                         }))
-                },
-            )))
+                    })
+            })
             .children((failing > 0).then(|| {
                 div()
                     .id("sources-status")
