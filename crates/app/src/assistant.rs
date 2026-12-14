@@ -1081,8 +1081,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                 .py(px(12.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(t.accent.opacity(0.4))
-                .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
+                .border_color(t.border)
+                .bg(t.raised)
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -1091,8 +1091,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(svg().path("icons/feather.svg").size(px(13.)).text_color(t.accent))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child("Summary"))
+                        .child(svg().path("icons/feather.svg").size(px(13.)).text_color(t.text3))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child("Summary"))
                         .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} {}", if count == 1 { "message" } else { "messages" })))
                         .child(div().flex_1())
                         .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
@@ -1113,7 +1113,7 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
 }
 
 /// A draft the assistant wrote for this conversation, shown where your next bubble would
-/// go: a dashed accent bubble, labelled as not sent, with Discard, Edit and Approve & send.
+/// go: a dashed grey bubble, labelled as not sent, with Discard, Edit and Approve & send.
 /// While the assistant writes one, the label says so.
 pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t: &Theme, cx: &App) -> AnyElement {
     let m = model.read(cx);
@@ -1133,8 +1133,8 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
             .gap(px(6.))
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(t.accent)
-            .child(svg().path("icons/feather.svg").size(px(12.)).text_color(t.accent))
+            .text_color(t.text3)
+            .child(svg().path("icons/feather.svg").size(px(12.)).text_color(t.text3))
             .child(text)
     };
     let col = div().w_full().mb(px(12.)).flex().flex_col().items_end().gap(px(6.));
@@ -1168,8 +1168,8 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
                 .rounded(px(16.))
                 .border_1()
                 .border_dashed()
-                .border_color(t.accent.opacity(0.4))
-                .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
+                .border_color(t.text4)
+                .bg(t.muted)
                 .text_size(px(13.5))
                 .line_height(px(19.5))
                 .text_color(t.text)
@@ -1855,8 +1855,8 @@ impl AssistantView {
                                         .rounded(px(16.))
                                         .border_1()
                                         .border_dashed()
-                                        .border_color(t.accent.opacity(0.4))
-                                        .bg(t.accent.opacity(if t.dark { 0.10 } else { 0.08 }))
+                                        .border_color(t.text4)
+                                        .bg(t.muted)
                                         .text_size(px(13.5))
                                         .line_height(px(19.5))
                                         .child(item.body.clone()),
