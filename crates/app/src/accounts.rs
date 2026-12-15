@@ -203,6 +203,17 @@ impl AccountsUi {
         let rt = self.model.read(cx).engine.runtime().clone();
         let count = self.book.accounts().len();
         let setup = cx.new(|cx| Setup::new(rt, choice, count, window, cx));
+        self.show_setup(setup, window, cx);
+    }
+
+    /// Signs in to a bridge account again. It keeps its id, so its messages stay.
+    pub fn sign_in_again(&mut self, account: AccountConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let rt = self.model.read(cx).engine.runtime().clone();
+        let setup = cx.new(|cx| Setup::renew(rt, account, window, cx));
+        self.show_setup(setup, window, cx);
+    }
+
+    fn show_setup(&mut self, setup: Entity<Setup>, window: &mut Window, cx: &mut Context<Self>) {
         self._subs.push(cx.subscribe_in(&setup, window, |this, _, ev: &SetupEvent, window, cx| match ev {
             SetupEvent::Added(config) => this.add_account((**config).clone(), cx),
             SetupEvent::Close => this.close_setup(window, cx),
@@ -293,11 +304,24 @@ impl AccountsUi {
 
     pub fn remove_account(&mut self, id: &str, cx: &mut Context<Self>) {
         let saved = self.book.remove(id);
+        let bridge = saved.as_ref().ok().cloned().flatten().filter(|a| a.kind == ConfigKind::Bridge);
         self.model.update(cx, |m, cx| {
             if let Err(e) = saved {
                 m.error = Some(format!("Couldn't save the account list: {e:#}"));
             }
             m.engine.remove_account(id);
+            if let Some(account) = bridge {
+                // Signing out can take a while, and the account is gone from the app already.
+                let signing_out = m.engine.runtime().spawn(async move { birdsong_bridge_client::remove(&account).await });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Err(e)) = signing_out.await else { return };
+                    let _ = this.update(cx, |m, cx| {
+                        m.error = Some(format!("{e:#}"));
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             if m.account_filter.as_deref() == Some(id) {
                 m.account_filter = None;
             }
@@ -441,7 +465,8 @@ impl AccountsUi {
     fn render_row(&self, t: &Theme, config: AccountConfig, status: Option<AccountStatus>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = config.id.clone();
         let failing = status.as_ref().is_some_and(|s| s.state == ConnectorState::Error);
-        let (remove, keys, retry) = (config.clone(), config.clone(), id.clone());
+        let signed_out = failing && config.kind == ConfigKind::Bridge && status.as_ref().is_some_and(signed_out);
+        let (remove, keys, retry, again) = (config.clone(), config.clone(), id.clone(), config.clone());
         let badge = |text: &'static str, fg: Hsla, bg: Hsla| {
             div().px(px(5.)).py(px(1.5)).rounded(px(3.)).bg(bg).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(fg).child(text)
         };
@@ -500,7 +525,12 @@ impl AccountsUi {
                             }),
                     ),
             )
-            .when(failing, |d| {
+            .when(signed_out, |d| {
+                d.child(button(t, SharedString::from(format!("again-{id}")), "Sign in again", Kind::Ghost, false, cx.listener(
+                    move |this, _, w, cx| this.sign_in_again(again.clone(), w, cx),
+                )))
+            })
+            .when(failing && !signed_out, |d| {
                 d.child(button(t, SharedString::from(format!("retry-{id}")), "Reconnect", Kind::Ghost, false, cx.listener(
                     move |this, _, _, cx| this.reconnect(&retry, cx),
                 )))
@@ -522,10 +552,14 @@ impl AccountsUi {
             .p(px(20.))
             .gap(px(10.))
             .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Remove this account?"))
-            .child(div().text_size(px(12.5)).text_color(t.text2).child(format!(
-                "{} will be signed out, its saved password deleted, and its messages removed from Birdsong. Nothing on the server is touched.",
-                account.label
-            )))
+            .child(div().text_size(px(12.5)).text_color(t.text2).child(if account.kind == ConfigKind::Bridge {
+                format!("Birdsong will sign out of {} and delete its messages from this Mac. Your chats stay in {0}.", account.label)
+            } else {
+                format!(
+                    "{} will be signed out, its saved password deleted, and its messages removed from Birdsong. Nothing on the server is touched.",
+                    account.label
+                )
+            }))
             .child(
                 div()
                     .pt(px(6.))
@@ -542,6 +576,12 @@ impl AccountsUi {
                     }))),
             )
     }
+}
+
+/// The network ended the session, so only a new sign-in helps.
+pub fn signed_out(status: &AccountStatus) -> bool {
+    let detail = status.detail.as_deref().unwrap_or_default().to_lowercase();
+    status.state == ConnectorState::Error && ["signed out", "logged out", "sign in again"].iter().any(|p| detail.contains(p))
 }
 
 fn state_color(t: &Theme, state: ConnectorState) -> Hsla {
@@ -675,6 +715,40 @@ pub fn status_banner(t: &Theme, status: &Status) -> Div {
         .gap(px(7.))
         .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(hex(color)).child(mark))
         .child(div().flex_1().text_size(px(12.5)).text_color(t.text2).child(text))
+}
+
+#[cfg(feature = "snapshot")]
+impl AccountsUi {
+    pub fn stage_bridge(&mut self, network: &str, fake: crate::bridge_login::Fake, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_setup(None, window, cx);
+        if let Some(setup) = self.setup.clone() {
+            setup.update(cx, |s, cx| s.fake_bridge(network, fake, window, cx));
+        }
+    }
+
+    /// The accounts sheet with one bridge account that the network signed out.
+    pub fn stage_signed_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unstage(window, cx);
+        let Some(network) = birdsong_bridge_client::network("whatsapp") else { return };
+        let config = crate::bridge_login::bridge_config(network, "whatsapp-demo", "+1 555 010 0100");
+        let status = AccountStatus {
+            account: config.account(),
+            state: ConnectorState::Error,
+            detail: Some("WhatsApp signed you out. Sign in again to keep getting messages.".into()),
+        };
+        self.book.config.accounts.push(config);
+        self.model.update(cx, |m, _| m.statuses.push(status));
+        self.open_accounts(window, cx);
+    }
+
+    pub fn unstage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup = None;
+        self.onboarding = None;
+        self.accounts_open = false;
+        self.book.config.accounts.retain(|a| a.kind != ConfigKind::Bridge);
+        self.model.update(cx, |m, _| m.statuses.retain(|s| s.account.id != "whatsapp-demo"));
+        self.after_close(window, cx);
+    }
 }
 
 #[cfg(feature = "snapshot")]

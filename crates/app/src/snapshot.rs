@@ -82,6 +82,11 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             cx.update(|cx| cx.quit());
             return;
         }
+        if let Some(request) = std::env::var_os("BIRDSONG_WEB_LOGIN_PROBE") {
+            web_login_probe(&dir, request.as_ref(), cx).await;
+            cx.update(|cx| cx.quit());
+            return;
+        }
         shot("1-inbox", cx);
         // Open the first unread conversation: once read, it stays listed while open.
         let first_unread = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
@@ -348,9 +353,168 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(200).await;
         shot("16-chats-all-read", cx);
         crate::accounts::snapshot_scenes(window, &ws, &model, &shot, cx).await;
+        bridge_scenes(window, &ws, &shot, cx).await;
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+/// Signing in to chat networks, with made-up steps and no helper behind them.
+async fn bridge_scenes(window: AnyWindowHandle, ws: &Entity<Workspace>, shot: &impl Fn(&str, &mut AsyncApp), cx: &mut AsyncApp) {
+    use birdsong_bridge_client::{CookieRequest, Field, FieldOption, Flow, Step};
+
+    use crate::bridge_login::Fake;
+
+    let exec = cx.background_executor().clone();
+    let ui = ws.read_with(cx, |w, _| w.accounts.clone());
+    let flow = |id: &str, name: &str, description: &str| Flow { id: id.into(), name: name.into(), description: description.into() };
+    let field = |kind: &str, name: &str, description: &str| Field {
+        id: kind.into(),
+        name: name.into(),
+        description: description.into(),
+        kind: kind.into(),
+        ..Default::default()
+    };
+    let steps = || {
+        vec![
+            (
+                "3-methods",
+                "whatsapp",
+                Fake::Methods(vec![
+                    flow("qr", "QR code", "Scan a code with WhatsApp on your phone"),
+                    flow("phone", "Phone number", "Enter a code in WhatsApp on your phone"),
+                ]),
+            ),
+            (
+                "4-qr",
+                "whatsapp",
+                Fake::Step(Step::Qr {
+                    instructions: "Open WhatsApp on your phone, go to Linked devices and scan this code.".into(),
+                    data: "2@demoDEMOdemo0123456789+/".repeat(9),
+                    image_url: None,
+                }),
+            ),
+            (
+                "5-code",
+                "whatsapp",
+                Fake::Step(Step::Code {
+                    instructions: "Enter this code in WhatsApp on your phone.".into(),
+                    data: "ABCD-1234".into(),
+                    image_url: None,
+                }),
+            ),
+            (
+                "6-input",
+                "telegram",
+                Fake::Step(Step::Input {
+                    instructions: "Telegram sent a code to your other devices.".into(),
+                    fields: vec![
+                        field("phone_number", "Phone number", "With the country code"),
+                        field("password", "Password", ""),
+                        Field {
+                            options: ["Text message", "Phone call"].map(|o| FieldOption { value: o.into(), label: o.into() }).into(),
+                            ..field("select", "Get the code by", "")
+                        },
+                    ],
+                }),
+            ),
+            (
+                "7-browser",
+                "linkedin",
+                Fake::Step(Step::Browser {
+                    instructions: String::new(),
+                    cookies: CookieRequest { url: "https://www.linkedin.com/login".into(), ..Default::default() },
+                }),
+            ),
+            ("8-error", "signal", Fake::Failed("Signal didn't accept the code in time. Codes last one minute.".into())),
+        ]
+    };
+    for (theme, suffix) in [(Theme::light(), ""), (Theme::dark(), "-dark")] {
+        let take = async |name: &str, cx: &mut AsyncApp| {
+            exec.timer(Duration::from_millis(350)).await;
+            let _ = window.update(cx, |_, w, _| w.refresh());
+            exec.timer(Duration::from_millis(150)).await;
+            shot(&format!("bridge-{name}{suffix}"), cx);
+        };
+        let _ = window.update(cx, |_, w, cx| {
+            crate::apply_theme(theme, w, cx);
+            ui.update(cx, |a, cx| a.show_onboarding(1, w, cx));
+        });
+        take("1-onboarding", cx).await;
+        let _ = window.update(cx, |_, w, cx| {
+            ui.update(cx, |a, cx| {
+                a.unstage(w, cx);
+                a.open_setup(None, w, cx);
+            })
+        });
+        take("2-networks", cx).await;
+        for (name, network, fake) in steps() {
+            let _ = window.update(cx, |_, w, cx| ui.update(cx, |a, cx| a.stage_bridge(network, fake, w, cx)));
+            take(name, cx).await;
+        }
+        let _ = window.update(cx, |_, w, cx| ui.update(cx, |a, cx| a.stage_signed_out(w, cx)));
+        take("9-signed-out", cx).await;
+        let _ = window.update(cx, |_, w, cx| ui.update(cx, |a, cx| a.unstage(w, cx)));
+    }
+}
+
+/// Runs the real sign-in window against the request in a JSON file and writes what it
+/// collected to `web-login.json`. For local test pages only: the values land on disk.
+async fn web_login_probe(dir: &std::path::Path, request: &std::path::Path, cx: &mut AsyncApp) {
+    let parsed = std::fs::read(request).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let Some(request): Option<birdsong_bridge_client::CookieRequest> = parsed else { return eprintln!("web login probe: bad request file") };
+    let local = request.url.starts_with("http://127.0.0.1:") || request.url.starts_with("http://localhost:");
+    if !local {
+        return eprintln!("web login probe: only local pages");
+    }
+    let titles = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let close_after = std::env::var("BIRDSONG_WEB_LOGIN_CLOSE").ok().and_then(|v| v.parse::<u32>().ok());
+    let seen = titles.clone();
+    let _watch = cx.spawn(async move |cx| {
+        for tick in 0..10_000_u32 {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            for (title, window) in login_windows() {
+                if !seen.borrow().contains(&title) {
+                    seen.borrow_mut().push(title);
+                }
+                if tick == 5 {
+                    press_select_all(&window);
+                }
+                if close_after == Some(tick) {
+                    window.performClose(None);
+                }
+            }
+        }
+    });
+    let result = cx.update(|cx| crate::web_login::collect(request, "Sign in to Probe", cx)).await;
+    let left = login_windows().len();
+    let titles = titles.borrow().clone();
+    let json = match result {
+        Ok(fields) => serde_json::json!({ "fields": fields, "titles": titles, "windows_left": left }),
+        Err(e) => serde_json::json!({
+            "error": format!("{e:#}"), "closed": e.is::<crate::web_login::Closed>(), "titles": titles, "windows_left": left,
+        }),
+    };
+    let _ = std::fs::write(dir.join("web-login.json"), json.to_string());
+}
+
+/// ⌘A, which like paste only works if the sign-in window routes it to the page.
+fn press_select_all(window: &objc2_app_kit::NSWindow) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+    let a = NSString::from_str("a");
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::new(0., 0.), NSEventModifierFlags::Command, 0., window.windowNumber(), None, &a, &a, false, 0,
+    );
+    if let Some(event) = event {
+        window.performKeyEquivalent(&event);
+    }
+}
+
+fn login_windows() -> Vec<(String, objc2::rc::Retained<objc2_app_kit::NSWindow>)> {
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return Vec::new() };
+    let windows = objc2_app_kit::NSApplication::sharedApplication(mtm).windows();
+    windows.iter().map(|w| (w.title().to_string(), w)).filter(|(t, w)| t.contains("Sign in to Probe") && w.isVisible()).collect()
 }
 
 fn capture(dir: &std::path::Path, name: &str, window: AnyWindowHandle, cx: &mut AsyncApp) {
