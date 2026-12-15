@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use birdsong_core::Attachment;
@@ -32,6 +33,37 @@ static BEEPER: RwLock<Option<(String, String)>> = RwLock::new(None);
 
 pub(crate) fn set_beeper(base_url: &str, token: &str) {
     *BEEPER.write() = Some((base_url.to_string(), token.to_string()));
+}
+
+/// Turns a `bridge://<account id>/<media id>` address into a file on disk, by asking the
+/// account's chat-network helper for it.
+pub type OpenBridge = fn(String) -> Pin<Box<dyn Future<Output = anyhow::Result<PathBuf>> + Send>>;
+
+const BRIDGE: &str = "bridge://";
+static OPEN_BRIDGE: OnceLock<OpenBridge> = OnceLock::new();
+
+/// Called by the bridge crate, which depends on this one.
+pub fn set_bridge(open: OpenBridge) {
+    let _ = OPEN_BRIDGE.set(open);
+}
+
+/// The bytes behind a `bridge://` address, or `None` when `url` is something else.
+pub(crate) async fn read_bridge(url: &str, max: usize) -> Option<anyhow::Result<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    if !url.starts_with(BRIDGE) {
+        return None;
+    }
+    Some(
+        async {
+            let open = OPEN_BRIDGE.get().ok_or_else(|| anyhow::anyhow!("no chat network is connected"))?;
+            let file = tokio::fs::File::open(open(url.to_string()).await?).await?;
+            let mut data = Vec::new();
+            file.take(max as u64 + 1).read_to_end(&mut data).await?;
+            anyhow::ensure!(data.len() <= max, "the file is too large");
+            Ok(data)
+        }
+        .await,
+    )
 }
 
 /// Where to download `url` from, and the token to send if it is not the caller's.
@@ -186,9 +218,14 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
     if file.is_file() {
         return Ok(file);
     }
-    let (url, own) = source(url_str)?;
-    let bearer = own.or_else(|| bearer.map(str::to_string)).or_else(|| url.host_str().and_then(token_for));
-    let result = download(url, bearer.as_deref()).await;
+    let result = match read_bridge(url_str, MAX_MEDIA).await {
+        Some(read) => read,
+        None => {
+            let (url, own) = source(url_str)?;
+            let bearer = own.or_else(|| bearer.map(str::to_string)).or_else(|| url.host_str().and_then(token_for));
+            download(url, bearer.as_deref()).await
+        }
+    };
     INFLIGHT.lock().remove(url_str);
     let raw = match result {
         Ok(r) => r,

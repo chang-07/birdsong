@@ -21,6 +21,8 @@ pub enum ConfigKind {
     Beeper,
     Imessage,
     Applemail,
+    /// A chat network reached through the `birdsong-bridge` helper; see `network`.
+    Bridge,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +72,9 @@ pub struct AccountConfig {
     pub presents_as: Option<AccountKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_interval: Option<f64>,
+    /// For `ConfigKind::Bridge`: the network's id, such as `whatsapp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
 }
 
 impl AccountConfig {
@@ -80,7 +85,7 @@ impl AccountConfig {
     pub fn account_kind(&self) -> AccountKind {
         match self.kind {
             ConfigKind::Imap | ConfigKind::Applemail => AccountKind::Email,
-            ConfigKind::Matrix | ConfigKind::Beeper | ConfigKind::Imessage => AccountKind::Matrix,
+            ConfigKind::Matrix | ConfigKind::Beeper | ConfigKind::Imessage | ConfigKind::Bridge => AccountKind::Matrix,
             ConfigKind::Demo => self.presents_as.unwrap_or(AccountKind::Email),
         }
     }

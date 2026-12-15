@@ -18,11 +18,13 @@ pub const AVATAR_CAP: u64 = 100 * 1024 * 1024;
 pub const PREVIEW_CAP: u64 = 50 * 1024 * 1024;
 pub const THUMB_CAP: u64 = 256 * 1024 * 1024;
 pub const AVATAR_THUMB_CAP: u64 = 32 * 1024 * 1024;
+/// What one chat-network helper downloaded. The app keeps its own copy in `media/`.
+pub const BRIDGE_MEDIA_CAP: u64 = 100 * 1024 * 1024;
 
 /// Directories Birdsong owns inside the support dir, created 0700 on startup.
 const CACHE_DIRS: [&str; 4] = ["media", "avatars", "requests", "link-previews"];
 /// Other directories that may exist and must be private when they do.
-const OTHER_DIRS: [&str; 3] = ["secrets", "crypto", "assistant"];
+const OTHER_DIRS: [&str; 4] = ["secrets", "crypto", "assistant", "bridges"];
 /// Top-level files that must be 0600 (the SQLite sidecars appear and vanish).
 const PRIVATE_FILES: [&str; 13] = [
     "birdsong.sqlite",
@@ -205,6 +207,11 @@ pub fn maintain(support: &Path) -> Evicted {
         all.files += e.files;
         all.bytes += e.bytes;
     }
+    for account in fs::read_dir(support.join("bridges")).into_iter().flatten().flatten() {
+        let e = evict_lru(&account.path().join("media"), BRIDGE_MEDIA_CAP, &[]);
+        all.files += e.files;
+        all.bytes += e.bytes;
+    }
     if all.files > 0 {
         tracing::info!("cache cleanup removed {} files ({} bytes)", all.files, all.bytes);
     }
@@ -384,7 +391,10 @@ mod tests {
         let support = tmp.path();
         fs::create_dir_all(support.join("link-previews")).unwrap();
         file_at(&support.join("link-previews/a"), 10, 100);
+        fs::create_dir_all(support.join("bridges/acct/media")).unwrap();
+        fs::write(support.join("bridges/acct/media/a"), b"x").unwrap();
         assert_eq!(maintain(support), Evicted::default());
+        assert_eq!(mode(&support.join("bridges/acct/media/a")), 0o600);
         assert_eq!(mode(&support.join("link-previews")), 0o700);
     }
 
