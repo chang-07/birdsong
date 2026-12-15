@@ -45,3 +45,7 @@ pub fn available() -> bool {
     use std::os::unix::fs::PermissionsExt;
     binary().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
+
+pub(crate) fn missing(network: &Network) -> anyhow::Error {
+    anyhow::anyhow!("This copy of Birdsong has no chat network helper, so it can't connect to {}. Install Birdsong again.", network.name)
+}

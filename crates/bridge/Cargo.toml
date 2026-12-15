@@ -6,6 +6,12 @@ edition.workspace = true
 [lib]
 name = "birdsong_bridge_client"
 
+# The helper the tests talk to. Not part of the app.
+[[bin]]
+name = "birdsong-fake-bridge"
+path = "fake/main.rs"
+test = false
+
 [dependencies]
 birdsong-core.workspace = true
 birdsong-matrix = { path = "../matrix" }
