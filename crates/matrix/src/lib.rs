@@ -37,6 +37,7 @@ pub fn connector(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
                     config.label
                 )
             })?;
+            client.serve_media();
             Ok(Arc::new(BeeperConnector::new(config.account(), client)))
         }
         other => anyhow::bail!("birdsong-matrix does not handle {other:?} accounts"),
