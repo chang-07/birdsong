@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use birdsong_mail::AppCredentials;
 use birdsong_core::{AccountConfig, AccountStatus, AuthMethod, ConfigKind, Configuration, ConnectorState, paths};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::Sizable;
@@ -73,6 +74,17 @@ impl AccountBook {
         self.config.write(&self.path)
     }
 
+    /// Takes over a change to one account that is already on disk, in its place in the
+    /// list. False if the account is no longer there.
+    fn adopt(&mut self, account: &AccountConfig) -> anyhow::Result<bool> {
+        let Some(slot) = self.config.accounts.iter_mut().find(|a| a.id == account.id) else { return Ok(false) };
+        *slot = account.clone();
+        // Written again in case another change was saved from the old copy meanwhile.
+        self.ready_to_save()?;
+        self.config.write(&self.path)?;
+        Ok(true)
+    }
+
     pub fn remove(&mut self, id: &str) -> anyhow::Result<Option<AccountConfig>> {
         self.ready_to_save()?;
         let removed = self.config.accounts.iter().position(|a| a.id == id).map(|i| self.config.accounts.remove(i));
@@ -141,11 +153,29 @@ pub fn mark_onboarded(dir: &Path) -> std::io::Result<()> {
     std::fs::write(onboarded_marker(dir), b"1")
 }
 
+fn load_apps() -> (AppCredentials, AppCredentials) {
+    (AppCredentials::load(&AppCredentials::default_path()), AppCredentials::built_in())
+}
+
 pub enum AccountsEvent {
     Closed,
 }
 
 impl EventEmitter<AccountsEvent> for AccountsUi {}
+
+/// An account moving to Birdsong's own sign-in, or how that ended.
+struct Move {
+    account_id: String,
+    status: Status,
+    /// Stops the sign-in while the browser is still open.
+    stop: Option<tokio::task::AbortHandle>,
+}
+
+impl Move {
+    fn running(&self) -> bool {
+        matches!(self.status, Status::Working(_))
+    }
+}
 
 pub struct AccountsUi {
     model: Entity<Model>,
@@ -158,6 +188,9 @@ pub struct AccountsUi {
     setup: Option<Entity<Setup>>,
     keys: Option<Entity<KeyImport>>,
     pending_removal: Option<AccountConfig>,
+    moving: Option<Move>,
+    /// The person's own OAuth registrations, and the ones this build came with.
+    apps: (AppCredentials, AppCredentials),
     _subs: Vec<Subscription>,
 }
 
@@ -179,6 +212,8 @@ impl AccountsUi {
             setup: None,
             keys: None,
             pending_removal: None,
+            moving: None,
+            apps: load_apps(),
             _subs: subs,
         }
     }
@@ -189,6 +224,10 @@ impl AccountsUi {
 
     pub fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.accounts_open = true;
+        self.apps = load_apps();
+        if self.moving.as_ref().is_some_and(|m| !m.running()) {
+            self.moving = None;
+        }
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -222,6 +261,66 @@ impl AccountsUi {
         }));
         self.keys = Some(keys);
         cx.notify();
+    }
+
+    /// Signs in again through Birdsong's own registration. The account keeps working
+    /// as it is until that has succeeded.
+    fn move_sign_in(&mut self, account: AccountConfig, cx: &mut Context<Self>) {
+        if self.moving.as_ref().is_some_and(Move::running) {
+            return;
+        }
+        let rt = self.model.read(cx).engine.runtime().clone();
+        let apps = self.apps.0.or_built_in(&self.apps.1);
+        let path = self.book.path.clone();
+        let id = account.id.clone();
+        let task = rt.spawn(async move {
+            let secrets = birdsong_mail::credentials::core_secrets();
+            birdsong_mail::move_account(&account, &apps, &crate::setup::system_opener(), &secrets, &path).await
+        });
+        self.moving = Some(Move {
+            account_id: id.clone(),
+            status: Status::Working("Finish signing in in your browser…".into()),
+            stop: Some(task.abort_handle()),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let status = match result {
+                    Ok(Ok(config)) => this.finish_move(&config, cx),
+                    Ok(Err(e)) => Some(Status::Failure(format!("{e:#}"))),
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Status::Failure(format!("The move stopped unexpectedly: {e}"))),
+                };
+                this.moving = status.map(|status| Move { account_id: id, status, stop: None });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn finish_move(&mut self, config: &AccountConfig, cx: &mut Context<Self>) -> Option<Status> {
+        match self.book.adopt(config) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => tracing::warn!("could not rewrite the account list after a move: {e:#}"),
+        }
+        let started = self.model.update(cx, |m, cx| {
+            let started = m.engine.add_and_start(config);
+            m.statuses = crate::companion::statuses(&m.engine);
+            cx.notify();
+            started
+        });
+        Some(match started {
+            Ok(()) => Status::Success("This account now uses Birdsong's own sign-in.".into()),
+            Err(e) => Status::Failure(format!("{e:#}")),
+        })
+    }
+
+    fn stop_move(&mut self) {
+        if let Some(stop) = self.moving.as_ref().and_then(|m| m.stop.as_ref()) {
+            stop.abort();
+        }
     }
 
     fn close_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,6 +540,23 @@ impl AccountsUi {
     fn render_row(&self, t: &Theme, config: AccountConfig, status: Option<AccountStatus>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = config.id.clone();
         let failing = status.as_ref().is_some_and(|s| s.state == ConnectorState::Error);
+        let moving = self.moving.as_ref().filter(|m| m.account_id == id);
+        let offer_move = !moving.is_some_and(Move::running) && birdsong_mail::can_move(&config, &self.apps.0, &self.apps.1);
+        let busy = self.moving.as_ref().is_some_and(Move::running);
+        let to_move = config.clone();
+        let move_status = moving.map(|m| {
+            div()
+                .pt(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(status_banner(t, &m.status))
+                .when(m.running(), |d| {
+                    d.child(div().flex().child(button(t, "move-stop", "Cancel", Kind::Link, false, cx.listener(|this, _, _, _| {
+                        this.stop_move()
+                    }))))
+                })
+        });
         let (remove, keys, retry) = (config.clone(), config.clone(), id.clone());
         let badge = |text: &'static str, fg: Hsla, bg: Hsla| {
             div().px(px(5.)).py(px(1.5)).rounded(px(3.)).bg(bg).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(fg).child(text)
@@ -498,7 +614,18 @@ impl AccountsUi {
                             .when(!config.can_send() && config.kind == ConfigKind::Imap, |d| {
                                 d.child(div().flex_none().text_color(t.text3).child("· receive only"))
                             }),
-                    ),
+                    )
+                    .when(offer_move, |d| {
+                        d.child(div().flex().pt(px(2.)).child(button(
+                            t,
+                            SharedString::from(format!("move-{id}")),
+                            "Move to Birdsong's sign-in",
+                            Kind::Link,
+                            busy,
+                            cx.listener(move |this, _, _, cx| this.move_sign_in(to_move.clone(), cx)),
+                        )))
+                    })
+                    .children(move_status),
             )
             .when(failing, |d| {
                 d.child(button(t, SharedString::from(format!("retry-{id}")), "Reconnect", Kind::Ghost, false, cx.listener(
@@ -674,7 +801,7 @@ pub fn status_banner(t: &Theme, status: &Status) -> Div {
         .items_start()
         .gap(px(7.))
         .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(hex(color)).child(mark))
-        .child(div().flex_1().text_size(px(12.5)).text_color(t.text2).child(text))
+        .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text2).child(text))
 }
 
 #[cfg(feature = "snapshot")]
@@ -716,6 +843,32 @@ pub async fn snapshot_scenes(
         ("acct-3-accounts-error", Box::new(|a, w, cx| {
             a.onboarding = None;
             a.open_accounts(w, cx);
+        })),
+        ("acct-3b-accounts-move", Box::new(|a, _, cx| {
+            let mut other = crate::setup::local_config("demo-school", ConfigKind::Imap, "School", "pat@school.example");
+            other.auth = Some(AuthMethod::Oauth);
+            other.oauth_provider = Some("microsoft".into());
+            other.oauth_client_id = Some("another-app".into());
+            let mut refused = other.clone();
+            refused.id = "demo-work".into();
+            refused.label = "Work".into();
+            refused.address = "pat@work.example".into();
+            a.moving = Some(Move {
+                account_id: refused.id.clone(),
+                status: Status::Failure(
+                    "Your school or company has to approve Birdsong before you can sign in. Ask its IT admin to approve the app \
+                     “Birdsong” for mail, then try again. (AADSTS90094) “Work” is unchanged and keeps its current sign-in."
+                        .into(),
+                ),
+                stop: None,
+            });
+            // Only in memory; nothing saves the list during these scenes.
+            a.book.config.accounts.splice(0..0, [other, refused]);
+            a.apps = (
+                AppCredentials::default(),
+                AppCredentials { microsoft_client_id: Some("birdsong".into()), ..Default::default() },
+            );
+            cx.notify();
         })),
         ("acct-4-add-account", Box::new(|a, w, cx| a.open_setup(None, w, cx))),
         ("acct-5-add-account-form", Box::new(|a, w, cx| {
@@ -780,6 +933,22 @@ mod tests {
         assert_eq!(book.remove("b").unwrap().map(|a| a.id), Some("b".into()));
         assert!(book.remove("missing").unwrap().is_none());
         assert_eq!(AccountBook::load(path).accounts().len(), 1);
+    }
+
+    #[test]
+    fn a_moved_account_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut book = AccountBook::load(path.clone());
+        book.upsert(demo("a")).unwrap();
+        book.upsert(demo("b")).unwrap();
+        let mut moved = demo("a");
+        moved.oauth_client_id = Some("ours".into());
+        assert!(book.adopt(&moved).unwrap());
+        assert!(!book.adopt(&demo("gone")).unwrap());
+        let saved = AccountBook::load(path);
+        let ids: Vec<_> = saved.accounts().iter().map(|a| (a.id.as_str(), a.oauth_client_id.as_deref())).collect();
+        assert_eq!(ids, [("a", Some("ours")), ("b", None)]);
     }
 
     #[test]
