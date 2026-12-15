@@ -57,6 +57,7 @@ fn factory(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
         ConfigKind::Applemail => birdsong_mail::apple_mail(config),
         ConfigKind::Imessage | ConfigKind::Demo => birdsong_local::connector(config),
         ConfigKind::Matrix | ConfigKind::Beeper => birdsong_matrix::connector(config),
+        ConfigKind::Bridge => birdsong_bridge_client::connector(config),
     }
 }
 
