@@ -215,6 +215,15 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("3-mail", cx);
+        // Mail whose HTML is built from layout tables.
+        let invoice = model.read_with(cx, |m, _| m.items.iter().find(|i| i.conversation.title.contains("2941")).map(|i| i.conversation.id.clone()));
+        if let Some(id) = invoice {
+            model.update(cx, |m, cx| m.select(&id, cx));
+        }
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("3-mail-html", cx);
         let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.toggle_palette_for_snapshot(w, cx)));
         wait(400).await;
         shot("4-palette", cx);

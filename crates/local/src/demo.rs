@@ -11,6 +11,23 @@ use parking_lot::Mutex;
 const MINUTE: Millis = 60_000;
 pub const DEFAULT_LIVE_INTERVAL: f64 = 45.0;
 
+const INVOICE: &str = "<thread-invoice-2941@demo>";
+/// Built the way billing mail usually is: hidden preview text, nested layout tables, a
+/// logo, a button and a tracking pixel.
+const INVOICE_HTML: &str = r#"<html><head><title>Invoice 2941 is ready</title></head><body>
+<div style="display:none;max-height:0;overflow:hidden">Your invoice for July is attached. &zwnj;&nbsp;&zwnj;&nbsp;</div>
+<table role="presentation" width="100%"><tr><td align="center"><table role="presentation" width="600">
+<tr><td><img src="https://northwind.example/logo.png" alt="Northwind" width="120"></td></tr>
+<tr><td><h1 style="font-size:32px">Your July invoice</h1>
+<p>Hi there,</p><p>Your invoice for July is attached. No action is needed if you are on <b>autopay</b>.</p></td></tr>
+<tr><td><table role="presentation"><tr><td>Amount due</td><td><b>$48.00</b></td></tr><tr><td>Due date</td><td>August 14</td></tr></table></td></tr>
+<tr><td><table><thead><tr><th>Item</th><th>Qty</th><th>Amount</th></tr></thead><tbody>
+<tr><td>Team plan</td><td>4 seats</td><td>$40.00</td></tr><tr><td>Extra storage</td><td>100 GB</td><td>$8.00</td></tr></tbody></table></td></tr>
+<tr><td><a href="https://northwind.example/invoices/2941"><table role="presentation"><tr><td style="font-weight:bold">View invoice</td></tr></table></a></td></tr>
+<tr><td><p>Questions? Reply to this mail:</p><ul><li>Billing answers within one day.</li><li>Receipts are kept for seven years.</li></ul></td></tr>
+<tr><td><a href="https://northwind.example/help">Help</a></td><td>|</td><td><a href="https://northwind.example/unsubscribe">Unsubscribe</a></td></tr>
+</table></td></tr></table><img src="https://northwind.example/open.gif" width="1" height="1"></body></html>"#;
+
 pub struct DemoConnector {
     account: Account,
     live_interval: f64,
@@ -62,7 +79,7 @@ impl DemoConnector {
             outbound: s.outbound,
             read: s.outbound,
             attachments: s.attachments,
-            html: None,
+            html: (s.thread == INVOICE).then(|| INVOICE_HTML.to_string()),
         }
     }
 
@@ -106,7 +123,7 @@ impl DemoConnector {
         }
         let standup: &[&str] = &["dana@demo.example", "omar@demo.example", "$me"];
         let mut invoice = spec(
-            "<thread-invoice-2941@demo>", "Invoice 2941 is ready", &["billing@northwind.example", "$me"],
+            INVOICE, "Invoice 2941 is ready", &["billing@northwind.example", "$me"],
             "billing@northwind.example", "Northwind Billing", 180,
             "Your invoice for July is attached. No action is needed if you are on autopay.", false,
         );

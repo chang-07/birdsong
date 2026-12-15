@@ -225,7 +225,7 @@ impl Model {
         let task = cx.background_executor().spawn(async move {
             let snap = compute(&store, view, filter, account, keep);
             let page = page_for.map(|(id, from)| {
-                let page = store.conversation_window(&id, from.as_deref(), THREAD_PAGE);
+                let page = read_thread(&store, &id, from.as_deref());
                 Prefetched { id, page, selection_gen }
             });
             (snap, page)
@@ -368,7 +368,7 @@ impl Model {
         let generation = self.selection_gen;
         let store = self.store.clone();
         let from = self.thread_request().and_then(|(_, from)| from);
-        let task = cx.background_executor().spawn(async move { store.conversation_window(&id, from.as_deref(), THREAD_PAGE) });
+        let task = cx.background_executor().spawn(async move { read_thread(&store, &id, from.as_deref()) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |m, cx| {
@@ -970,6 +970,16 @@ impl Model {
 enum EngineReload {
     Idle,
     Running { queued: Option<bool> },
+}
+
+/// A page of a thread, with the newest mail's HTML made ready to lay out. Parsing can
+/// take a few milliseconds, so this runs off the main thread.
+fn read_thread(store: &Store, id: &str, from: Option<&str>) -> Result<Option<ThreadPage>, birdsong_core::StoreError> {
+    let mut page = store.conversation_window(id, from, THREAD_PAGE)?;
+    for m in page.iter_mut().flat_map(|p| &mut p.messages) {
+        m.html = m.html.take().and_then(|h| birdsong_mail::reader::readable(&h));
+    }
+    Ok(page)
 }
 
 /// A freshly loaded window of a thread, keeping the older messages that were

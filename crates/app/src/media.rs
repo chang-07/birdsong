@@ -277,7 +277,8 @@ pub fn attachments(t: &Theme, owner: &str, list: &[Attachment], tinted: bool) ->
             .gap(px(6.))
             .children(list.iter().enumerate().map(|(i, a)| {
                 let id = SharedString::from(format!("att-{owner}-{i}"));
-                if a.is_image() { inline_image(t, id, a).into_any_element() } else { chip(t, id, a, tinted).into_any_element() }
+                // Mail images have no address to load from; a chip says so, a frame would look broken.
+                if a.is_image() && key(a).is_some() { inline_image(t, id, a).into_any_element() } else { chip(t, id, a, tinted).into_any_element() }
             }))
             .into_any_element(),
     )
