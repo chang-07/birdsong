@@ -1,16 +1,16 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use birdsong_core::secrets::{self, Purpose};
 use birdsong_core::{AccountConfig, AuthMethod, ConfigKind, ServerConfig};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::autodiscovery;
+use crate::clients::{AppCredentials, nonempty};
 use crate::connector::imap_security_for_port;
-use crate::credentials::{ResolvedSecret, SecretStore};
+use crate::credentials::{Grant, ResolvedSecret, SecretStore};
 use crate::imap::ImapClient;
 use crate::net::Security;
-use crate::oauth::{OAuthClient, OAuthProvider, OAuthTokens, UrlOpener};
+use crate::oauth::{OAuthClient, OAuthError, OAuthProvider, OAuthTokens, UrlOpener};
 use crate::smtp::{SmtpClient, security_for_port};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -87,74 +87,6 @@ pub(crate) async fn test_mail_with(
     result
 }
 
-/// The installation's OAuth app registrations. The Swift app kept these in
-/// UserDefaults; here they live in a small JSON file next to config.json.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppCredentials {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub google_client_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub google_client_secret: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub microsoft_client_id: Option<String>,
-}
-
-impl AppCredentials {
-    pub fn default_path() -> PathBuf {
-        birdsong_core::paths::support_dir().join("oauth-clients.json")
-    }
-
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        {
-            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(self)?)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(tmp, path)?;
-        Ok(())
-    }
-
-    pub fn google_configured(&self) -> bool {
-        nonempty(&self.google_client_id).is_some() && nonempty(&self.google_client_secret).is_some()
-    }
-
-    pub fn set_google(&mut self, client_id: &str, client_secret: &str) -> anyhow::Result<()> {
-        let id = client_id.trim();
-        let secret = client_secret.trim();
-        if id.is_empty() || secret.is_empty() {
-            anyhow::bail!("Enter both the client ID and the client secret.");
-        }
-        if !id.ends_with(".apps.googleusercontent.com") {
-            anyhow::bail!(
-                "That does not look like a Google client ID \u{2014} it should end in .apps.googleusercontent.com"
-            );
-        }
-        self.google_client_id = Some(id.into());
-        self.google_client_secret = Some(secret.into());
-        Ok(())
-    }
-
-    pub fn set_microsoft(&mut self, client_id: &str) {
-        let id = client_id.trim();
-        self.microsoft_client_id = (!id.is_empty()).then(|| id.into());
-    }
-}
-
-fn nonempty(v: &Option<String>) -> Option<&str> {
-    v.as_deref().filter(|s| !s.is_empty())
-}
-
 #[derive(Debug, Clone)]
 pub struct Connected {
     pub config: AccountConfig,
@@ -198,6 +130,11 @@ fn server(host: &str, port: u16, user: &str) -> ServerConfig {
     ServerConfig { host: host.into(), port: Some(i64::from(port)), user: user.into(), password: None }
 }
 
+/// For a sign-in that waits on an admin: the accounts already here are as they were.
+fn nothing_added(e: OAuthError) -> anyhow::Error {
+    if e.needs_admin() { anyhow::anyhow!("{e} No account was added, and the ones you have are unchanged.") } else { e.into() }
+}
+
 /// Google sign-in: browser consent, then the address comes from the id_token.
 pub async fn connect_google(
     apps: &AppCredentials,
@@ -209,7 +146,7 @@ pub async fn connect_google(
     };
     let client_secret = nonempty(&apps.google_client_secret).map(String::from);
     let client = OAuthClient::new(OAuthProvider::google(), client_id, client_secret.clone());
-    let tokens = client.authorize(None, open).await?;
+    let tokens = client.authorize(None, open).await.map_err(nothing_added)?;
     let Some(refresh) = tokens.refresh_token.clone() else {
         anyhow::bail!(
             "Google returned no refresh token, so the sign-in would not survive a restart. Remove Birdsong (or your app's name) at myaccount.google.com/permissions and try again."
@@ -228,7 +165,9 @@ pub async fn connect_google(
         );
     }
     let id = AccountConfig::make_id("gmail", &address);
-    secrets.set(&secrets::key(&id, Purpose::OauthRefresh), &refresh)?;
+    let grant = Grant { client_id: client_id.into(), client_secret: client_secret.clone(), refresh_token: refresh };
+    secrets.set(&secrets::key(&id, Purpose::OauthRefresh), &grant.encode()?)?;
+    // Linking a calendar reads this copy.
     if let Some(s) = &client_secret {
         secrets.set(&secrets::key(&id, Purpose::OauthClientSecret), s)?;
     }
@@ -251,7 +190,10 @@ pub async fn connect_microsoft(
     };
     let email = address.trim().to_lowercase();
     let tokens: OAuthTokens =
-        OAuthClient::new(OAuthProvider::microsoft(), client_id, None).authorize(Some(&email), open).await?;
+        OAuthClient::new(OAuthProvider::microsoft(), client_id, None)
+            .authorize(Some(&email), open)
+            .await
+            .map_err(nothing_added)?;
     let Some(refresh) = tokens.refresh_token.clone() else {
         anyhow::bail!("Microsoft returned no refresh token. Check that offline_access is in the app's API permissions.")
     };
@@ -265,7 +207,8 @@ pub async fn connect_microsoft(
         );
     }
     let id = AccountConfig::make_id("outlook", &email);
-    secrets.set(&secrets::key(&id, Purpose::OauthRefresh), &refresh)?;
+    let grant = Grant { client_id: client_id.into(), client_secret: None, refresh_token: refresh };
+    secrets.set(&secrets::key(&id, Purpose::OauthRefresh), &grant.encode()?)?;
     let mut config = base_config(id, "Outlook", &email);
     config.auth = Some(AuthMethod::Oauth);
     config.oauth_provider = Some("microsoft".into());
@@ -346,19 +289,17 @@ pub async fn connect_password(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::credentials::tests::MemorySecrets;
+    use crate::oauth::tests::refusing_browser;
 
-    #[test]
-    fn app_credentials_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("oauth-clients.json");
-        let mut a = AppCredentials::default();
-        assert!(a.set_google("nope", "s").is_err());
-        a.set_google(" 123.apps.googleusercontent.com ", "sec").unwrap();
-        a.set_microsoft("ms-id");
-        a.save(&path).unwrap();
-        let b = AppCredentials::load(&path);
-        assert_eq!(a, b);
-        assert!(b.google_configured());
-        assert_eq!(AppCredentials::load(&dir.path().join("missing")), AppCredentials::default());
+    #[tokio::test]
+    async fn a_first_sign_in_that_needs_an_admin_adds_nothing() {
+        let apps = AppCredentials { microsoft_client_id: Some("ours".into()), ..Default::default() };
+        let store = Arc::new(MemorySecrets::default());
+        let secrets: Arc<dyn SecretStore> = store.clone();
+        let open = refusing_browser("consent_required", "AADSTS65001: not consented");
+        let e = connect_microsoft(&apps, "pat@example.test", &open, &secrets).await.unwrap_err().to_string();
+        assert!(e.contains("IT admin to approve") && e.contains("unchanged"), "{e}");
+        assert!(store.0.lock().is_empty());
     }
 }

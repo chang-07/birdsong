@@ -209,7 +209,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let token = |secs: i64| {
             calls.set(calls.get() + 1);
-            Ok(OAuthTokens { access_token: format!("t{}", calls.get()), refresh_token: None, expires_at: chrono::Utc::now() + chrono::Duration::seconds(secs), email: None })
+            Ok(OAuthTokens { access_token: format!("t{}", calls.get()), refresh_token: None, expires_at: chrono::Utc::now() + chrono::Duration::seconds(secs), email: None, addresses: Vec::new() })
         };
         assert_eq!(cache.access_token("a", || token(3600)).unwrap(), "t1");
         assert_eq!(cache.access_token("a", || token(3600)).unwrap(), "t1");

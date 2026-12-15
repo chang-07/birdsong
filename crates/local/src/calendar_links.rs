@@ -12,7 +12,6 @@ use serde_json::Value;
 
 use crate::calendar::{Event, UNTITLED, sort_events};
 
-pub const MICROSOFT_PUBLIC_CLIENT: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
 pub const FILE_NAME: &str = "calendars.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
