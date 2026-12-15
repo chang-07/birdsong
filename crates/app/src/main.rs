@@ -6,6 +6,7 @@ mod bubble;
 mod background;
 #[cfg(feature = "bench")]
 mod bench;
+mod bridge_login;
 mod calendar;
 mod companion;
 mod components;
@@ -36,6 +37,7 @@ mod snapshot;
 mod sources;
 mod views;
 mod theme;
+mod web_login;
 mod workspace;
 mod zoom;
 
