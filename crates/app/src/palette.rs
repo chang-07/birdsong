@@ -113,7 +113,7 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
         e("Search messages".into(), hint(cx, S::Search), Command::Search),
         e("Show archive".into(), hint(cx, S::Archived), Command::Filter(FeedFilter::Archived)),
         e("Accounts".into(), hint(cx, S::Accounts), Command::Accounts),
-        e("Connect an account".into(), "Email, Beeper, iMessage".into(), Command::Connect),
+        e("Connect an account".into(), "Email, WhatsApp, iMessage".into(), Command::Connect),
         e("Keyboard shortcuts".into(), hint(cx, S::Shortcuts), Command::Shortcuts),
         e("Show / hide sidebar".into(), hint(cx, S::ToggleSidebar), Command::ToggleSidebar),
     ]);

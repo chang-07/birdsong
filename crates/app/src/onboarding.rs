@@ -8,11 +8,15 @@ use gpui_kit::*;
 use crate::zoom::px;
 
 use crate::accounts::{AccountsUi, Kind, button, wide};
-use crate::setup::Choice;
-use crate::theme::{Theme, hex};
+use crate::setup::{Choice, mark};
+use crate::theme::Theme;
 
 const EMAIL: [Choice; 6] = [Choice::AppleMail, Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
-const CHATS: [Choice; 2] = [Choice::Beeper, Choice::Imessage];
+
+/// Beeper comes last: nobody needs it, but some people already have it.
+fn chats() -> Vec<Choice> {
+    std::iter::once(Choice::Imessage).chain(Choice::networks()).chain([Choice::Matrix, Choice::Beeper]).collect()
+}
 
 #[derive(Clone)]
 pub struct Onboarding {
@@ -38,6 +42,7 @@ pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
         Choice::Icloud => host(&|h| h.contains("mail.me.com")),
         Choice::Fastmail => host(&|h| h == "imap.fastmail.com"),
         Choice::OtherEmail => false,
+        Choice::Network(id) => accounts.iter().any(|a| a.kind == ConfigKind::Bridge && a.network.as_deref() == Some(id)),
     }
 }
 
@@ -130,7 +135,7 @@ impl Onboarding {
                     )),
             )
             .child(section(t, "Email", &EMAIL, accounts, cx))
-            .child(section(t, "Chats", &CHATS, accounts, cx))
+            .child(section(t, "Chats", &chats(), accounts, cx))
             .when(!none, |d| {
                 d.child(
                     div()
@@ -222,7 +227,7 @@ fn section(t: &Theme, title: &'static str, choices: &[Choice], accounts: &[Accou
         .flex_col()
         .gap(px(8.))
         .child(div().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text3).child(title))
-        .child(div().grid().grid_cols(2).gap(px(8.)).children(tiles))
+        .child(div().grid().grid_cols(3).gap(px(8.)).children(tiles))
 }
 
 fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
@@ -230,8 +235,8 @@ fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>
         .id(SharedString::from(format!("tile-{}", choice.key())))
         .w_full()
         .min_w_0()
-        .p(px(10.))
-        .rounded(px(11.))
+        .p(px(8.))
+        .rounded(px(8.))
         .bg(t.field)
         .border_1()
         .border_color(t.border)
@@ -241,29 +246,15 @@ fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>
         .items_center()
         .gap(px(11.))
         .on_click(cx.listener(move |this, _, w, cx| this.open_setup(Some(choice), w, cx)))
-        .child(
-            div()
-                .size(px(30.))
-                .flex_none()
-                .rounded(px(8.))
-                .bg(hex(choice.color_hex()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(gpui_kit::white())
-                .child(choice.glyph()),
-        )
+        .child(mark(t, choice))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(choice.title()))
-                .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(choice.subtitle())),
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .child(choice.title()),
         )
         .child(
             div()
@@ -322,6 +313,10 @@ mod tests {
         assert!(!is_connected(Choice::Outlook, &accounts));
         assert!(!is_connected(Choice::Imessage, &accounts));
         assert!(!is_connected(Choice::OtherEmail, &accounts));
+        let signal = birdsong_bridge_client::network("signal").unwrap();
+        let accounts = [crate::bridge_login::bridge_config(signal, "signal-1", "+1 555 010 0100")];
+        assert!(is_connected(Choice::Network("signal"), &accounts));
+        assert!(!is_connected(Choice::Network("slack"), &accounts));
     }
 
     #[test]

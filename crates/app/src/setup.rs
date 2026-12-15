@@ -12,8 +12,9 @@ use gpui_kit::*;
 use crate::zoom::px;
 use tokio::runtime::Handle;
 
+use crate::bridge_login::{BridgeEvent, BridgeLogin};
 use crate::accounts::{Kind, button, card, field, note, status_banner, step_row, suggested_color, wide};
-use crate::theme::{Theme, hex};
+use crate::theme::Theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
@@ -26,20 +27,17 @@ pub enum Choice {
     Beeper,
     Imessage,
     Matrix,
+    /// A chat network Birdsong signs in to itself, by id.
+    Network(&'static str),
 }
 
 impl Choice {
-    pub const ALL: [Choice; 9] = [
-        Choice::Gmail,
-        Choice::Outlook,
-        Choice::Icloud,
-        Choice::Fastmail,
-        Choice::OtherEmail,
-        Choice::AppleMail,
-        Choice::Beeper,
-        Choice::Imessage,
-        Choice::Matrix,
-    ];
+    pub const EMAIL: [Choice; 6] =
+        [Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail, Choice::AppleMail];
+
+    pub fn networks() -> impl Iterator<Item = Choice> {
+        birdsong_bridge_client::NETWORKS.iter().map(|n| Choice::Network(n.id))
+    }
 
     pub fn key(self) -> &'static str {
         match self {
@@ -52,6 +50,7 @@ impl Choice {
             Self::Beeper => "beeper",
             Self::Imessage => "imessage",
             Self::Matrix => "matrix",
+            Self::Network(id) => id,
         }
     }
 
@@ -66,6 +65,7 @@ impl Choice {
             Self::Matrix => "Matrix",
             Self::Beeper => "Beeper",
             Self::Imessage => "iMessage",
+            Self::Network(id) => birdsong_bridge_client::network(id).map_or(id, |n| n.name),
         }
     }
 
@@ -78,19 +78,39 @@ impl Choice {
             Self::OtherEmail => "Any IMAP provider, found automatically",
             Self::AppleMail => "Every account in Mail on this Mac, no sign-in",
             Self::Matrix => "matrix.org or your own homeserver",
-            Self::Beeper => "WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal…",
+            Self::Beeper => "Already use Beeper? Read its chats from Beeper Desktop",
             Self::Imessage => "Messages on this Mac",
+            Self::Network(_) => "",
         }
     }
 
+    /// Initials rather than logos, which belong to the networks.
     pub fn glyph(self) -> &'static str {
         match self {
-            Self::Gmail | Self::Outlook | Self::Fastmail | Self::OtherEmail => "@",
+            Self::Gmail => "G",
+            Self::Outlook => "O",
+            Self::Fastmail => "F",
+            Self::OtherEmail => "@",
             Self::Icloud => "☁",
             Self::Matrix => "[m]",
             Self::Beeper => "B",
             Self::Imessage => "i",
             Self::AppleMail => "✉",
+            Self::Network(id) => match id {
+                "whatsapp" => "W",
+                "instagram" => "I",
+                "messenger" => "M",
+                "signal" => "S",
+                "discord" => "D",
+                "telegram" => "T",
+                "slack" => "#",
+                "linkedin" => "in",
+                "twitter" => "X",
+                "gmessages" => "GM",
+                "gvoice" => "GV",
+                "bluesky" => "Bs",
+                _ => "•",
+            },
         }
     }
 
@@ -105,6 +125,7 @@ impl Choice {
             Self::Beeper => "#7B61FF",
             Self::Imessage => "#34C759",
             Self::AppleMail => "#3B82F6",
+            Self::Network(id) => birdsong_bridge_client::network(id).map_or("#787774", |n| n.color),
         }
     }
 
@@ -116,7 +137,7 @@ impl Choice {
             Self::Outlook => "you@outlook.com",
             Self::OtherEmail => "you@example.com",
             Self::Matrix => "@you:matrix.org",
-            Self::Beeper | Self::Imessage | Self::AppleMail => "",
+            Self::Beeper | Self::Imessage | Self::AppleMail | Self::Network(_) => "",
         }
     }
 
@@ -126,7 +147,7 @@ impl Choice {
             Self::Icloud => Some("https://account.apple.com"),
             Self::Fastmail => Some("https://app.fastmail.com/settings/security/apppasswords"),
             Self::Outlook => Some("https://account.microsoft.com/security"),
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => None,
+            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail | Self::Network(_) => None,
         }
     }
 
@@ -140,7 +161,7 @@ impl Choice {
             Self::Icloud => "icloud.com",
             Self::Fastmail => "fastmail.com",
             Self::Outlook => "outlook.com",
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => "example.com",
+            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail | Self::Network(_) => "example.com",
         }
     }
 }
@@ -160,6 +181,24 @@ pub enum Flow {
     Beeper,
     Imessage,
     AppleMail,
+    Bridge,
+}
+
+/// The small neutral square that stands for an account type.
+pub fn mark(t: &Theme, choice: Choice) -> Div {
+    let glyph = choice.glyph();
+    div()
+        .size(px(24.))
+        .flex_none()
+        .rounded(px(6.))
+        .bg(t.muted)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(if glyph.chars().count() > 1 { 10. } else { 12. }))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.text2)
+        .child(glyph)
 }
 
 pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
@@ -169,6 +208,7 @@ pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
         Choice::Beeper => Flow::Beeper,
         Choice::Imessage => Flow::Imessage,
         Choice::AppleMail => Flow::AppleMail,
+        Choice::Network(_) => Flow::Bridge,
         _ => Flow::Password,
     }
 }
@@ -374,6 +414,9 @@ pub struct Setup {
     connecting: bool,
     job: u64,
     status: Option<Status>,
+    bridge: Option<(Entity<BridgeLogin>, Subscription)>,
+    /// The account this signs in to again, rather than a new one.
+    renewing: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -432,12 +475,46 @@ impl Setup {
             connecting: false,
             job: 0,
             status: None,
+            bridge: None,
+            renewing: false,
             _subs: subs,
         };
         if let Some(c) = initial {
             s.select(c, window, cx);
         }
         s
+    }
+
+    /// Signs in to a bridge account again, keeping its id and so its messages.
+    pub fn renew(rt: Handle, account: AccountConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut s = Self::new(rt.clone(), None, 0, window, cx);
+        if let Some(network) = account.network.as_deref().and_then(birdsong_bridge_client::network) {
+            s.choice = Some(Choice::Network(network.id));
+            s.renewing = true;
+            let login = cx.new(|cx| BridgeLogin::new(rt, network, Some(account), window, cx));
+            s.attach(login, window, cx);
+        }
+        s
+    }
+
+    fn attach(&mut self, login: Entity<BridgeLogin>, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.subscribe_in(&login, window, |this, _, ev: &BridgeEvent, _, cx| match ev {
+            BridgeEvent::Connected(config) => {
+                let who = if config.address.is_empty() { config.label.clone() } else { config.address.clone() };
+                this.succeed((**config).clone(), format!("Connected as {who}. Your chats are loading."), cx);
+            }
+        });
+        self.bridge = Some((login, sub));
+        cx.notify();
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn fake_bridge(&mut self, id: &str, fake: crate::bridge_login::Fake, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(network) = birdsong_bridge_client::network(id) else { return };
+        self.choice = Some(Choice::Network(network.id));
+        let rt = self.rt.clone();
+        let login = cx.new(|cx| BridgeLogin::fake(rt, network, fake, window, cx));
+        self.attach(login, window, cx);
     }
 
     fn value(&self, input: &Entity<InputState>, cx: &App) -> String {
@@ -453,6 +530,7 @@ impl Setup {
         self.job += 1;
         self.choice = Some(choice);
         self.status = None;
+        self.bridge = None;
         self.connecting = false;
         self.show_server_fields = false;
         self.use_app_password = false;
@@ -471,6 +549,13 @@ impl Setup {
         if choice == Choice::AppleMail {
             self.mail_access = applemail_access();
         }
+        if let Choice::Network(id) = choice
+            && let Some(network) = birdsong_bridge_client::network(id)
+        {
+            let rt = self.rt.clone();
+            let login = cx.new(|cx| BridgeLogin::new(rt, network, None, window, cx));
+            self.attach(login, window, cx);
+        }
         let focus = match flow(choice, false) {
             Flow::Password => Some(self.f.address.clone()),
             Flow::Microsoft if !self.editing_microsoft => Some(self.f.ms_address.clone()),
@@ -486,6 +571,7 @@ impl Setup {
     fn back(&mut self, cx: &mut Context<Self>) {
         self.job += 1;
         self.choice = None;
+        self.bridge = None;
         self.status = None;
         self.connecting = false;
         self.show_server_fields = false;
@@ -757,7 +843,7 @@ impl Render for Setup {
         let show_connect = self.current_flow() == Some(Flow::Password);
         let ready = can_connect(&self.value(&self.f.address, cx), &self.value(&self.f.password, cx), self.connecting);
         card(&t, "setup-card", 480.)
-            .h(px(if self.choice.is_none() { 580. } else { 540. }))
+            .h(px(if self.choice.is_none() { 640. } else { 540. }))
             .child(self.render_header(&t, cx))
             .child(div().id("setup-body").flex_1().min_h_0().overflow_y_scroll().child(body))
             .child(
@@ -786,7 +872,10 @@ impl Render for Setup {
 
 impl Setup {
     fn render_header(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let title = self.choice.map_or_else(|| "Add an account".to_string(), |c| format!("Connect {}", c.title()));
+        let title = self.choice.map_or_else(
+            || "Add an account".to_string(),
+            |c| if self.renewing { format!("Sign in to {} again", c.title()) } else { format!("Connect {}", c.title()) },
+        );
         div()
             .px(px(18.))
             .py(px(13.))
@@ -795,7 +884,7 @@ impl Setup {
             .flex()
             .items_center()
             .gap(px(10.))
-            .when(self.choice.is_some(), |d| {
+            .when(self.choice.is_some() && !self.renewing, |d| {
                 d.child(
                     div()
                         .id("setup-back")
@@ -817,56 +906,52 @@ impl Setup {
     }
 
     fn render_providers(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(3.)).children(Choice::ALL.into_iter().flat_map(|c| {
-            let heading = match c {
-                Choice::Gmail => Some("Email"),
-                Choice::Beeper => Some("Chats"),
-                _ => None,
-            };
-            let head = heading.map(|h| {
+        let heading = |text: &'static str, top: f32| {
+            div().px(px(10.)).pt(px(top)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(text)
+        };
+        let email: Vec<_> = Choice::EMAIL.into_iter().map(|c| self.provider(t, c, cx)).collect();
+        let networks: Vec<_> = Choice::networks().map(|c| self.provider(t, c, cx)).collect();
+        let others: Vec<_> = [Choice::Matrix, Choice::Beeper].into_iter().map(|c| self.provider(t, c, cx)).collect();
+        div()
+            .px(px(12.))
+            .py(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(heading("Chats", 2.))
+            .child(self.provider(t, Choice::Imessage, cx))
+            .child(div().grid().grid_cols(2).gap(px(2.)).children(networks))
+            .children(others)
+            .child(heading("Email", 12.))
+            .children(email)
+    }
+
+    fn provider(&self, t: &Theme, c: Choice, cx: &mut Context<Self>) -> Stateful<Div> {
+        let detail = c.subtitle();
+        div()
+            .id(SharedString::from(format!("provider-{}", c.key())))
+            .min_w_0()
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(7.))
+            .hover(|s| s.bg(t.hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(11.))
+            .on_click(cx.listener(move |this, _, w, cx| this.select(c, w, cx)))
+            .child(mark(t, c))
+            .child(
                 div()
-                    .px(px(10.))
-                    .pt(px(if c == Choice::Gmail { 2. } else { 12. }))
-                    .pb(px(2.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text4)
-                    .child(h)
-                    .into_any_element()
-            });
-            let row = div()
-                .id(SharedString::from(format!("provider-{}", c.key())))
-                .px(px(10.))
-                .py(px(9.))
-                .rounded(px(7.))
-                .hover(|s| s.bg(t.hover))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(11.))
-                .on_click(cx.listener(move |this, _, w, cx| this.select(c, w, cx)))
-                .child(
-                    div()
-                        .w(px(20.))
-                        .flex_none()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(hex(c.color_hex()))
-                        .child(c.glyph()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(c.title()))
-                        .child(div().text_size(px(12.5)).text_color(t.text3).child(c.subtitle())),
-                )
-                .child(div().text_size(px(12.)).text_color(t.text3).child("›"))
-                .into_any_element();
-            head.into_iter().chain(std::iter::once(row))
-        }))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(c.title()))
+                    .when(!detail.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).truncate().child(detail))),
+            )
+            .when(!detail.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.text3).child("›")))
     }
 
     fn render_form(&self, t: &Theme, choice: Choice, cx: &mut Context<Self>) -> AnyElement {
@@ -877,6 +962,7 @@ impl Setup {
             Flow::Imessage => self.render_imessage(t, cx),
             Flow::AppleMail => self.render_applemail(t, cx),
             Flow::Password => self.render_password(t, choice, cx),
+            Flow::Bridge => div().children(self.bridge.as_ref().map(|(b, _)| b.clone())).into_any_element(),
         };
         div()
             .p(px(18.))
@@ -1119,18 +1205,17 @@ impl Setup {
             .flex_col()
             .gap(px(14.))
             .child(div().text_size(px(13.)).text_color(t.text2).child(
-                "Beeper Desktop bridges WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal, Telegram and more. Birdsong talks to it on this Mac, so your chats never pass through another server.",
+                "If you already use Beeper Desktop, Birdsong can read the chats it has on this Mac. You don't need it otherwise: Birdsong connects to each network itself.",
             ))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(step_row(t, 1, "Install Beeper Desktop and sign in to the networks you use."))
+                    .child(step_row(t, 1, "Open Beeper Desktop on this Mac and leave it running."))
                     .child(step_row(t, 2, "In Beeper, open Settings → Developers and turn on the Desktop API."))
                     .child(step_row(t, 3, "Create an access token there and paste it below.")),
             )
-            .child(Self::link(t, "beeper-dl", "Download Beeper Desktop", "https://www.beeper.com/download").text_size(px(12.5)))
             .child(field(t, "", &self.f.beeper_token, true))
             .child(wide(button(
                 t,
@@ -1256,6 +1341,7 @@ mod tests {
         assert_eq!(flow(Choice::Outlook, false), Flow::Microsoft);
         assert_eq!(flow(Choice::Outlook, true), Flow::Password);
         assert_eq!(flow(Choice::Beeper, true), Flow::Beeper);
+        assert_eq!(flow(Choice::Network("signal"), false), Flow::Bridge);
         assert_eq!(flow(Choice::Imessage, false), Flow::Imessage);
         assert_eq!(flow(Choice::Matrix, false), Flow::Password);
         assert_eq!(flow(Choice::Icloud, false), Flow::Password);
@@ -1354,9 +1440,10 @@ mod tests {
         assert_eq!(mail_label(Choice::Fastmail), Some("Fastmail"));
         assert_eq!(Choice::Gmail.password_label(), "App password");
         assert_eq!(Choice::OtherEmail.password_label(), "Password");
-        for c in Choice::ALL {
+        for c in Choice::EMAIL.into_iter().chain(Choice::networks()).chain([Choice::Imessage, Choice::Matrix, Choice::Beeper]) {
             assert!(c.color_hex().starts_with('#'));
             assert!(!c.title().is_empty());
+            assert_ne!(c.glyph(), "•", "{} has no mark", c.title());
         }
         assert!(birdsong_mail::autodiscovery::built_in(&format!("x@{}", Choice::Fastmail.default_domain())).is_some());
     }
