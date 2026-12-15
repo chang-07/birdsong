@@ -659,3 +659,32 @@ fn upkeep_compacts_a_mostly_empty_file_and_search_still_works() {
     assert!(s.maintain().unwrap());
     assert_eq!(s.search("quarterly", 10).unwrap().len(), 1);
 }
+
+#[test]
+fn bridge_accounts_are_chats_and_old_configs_still_load() {
+    let old: crate::Configuration = serde_json::from_str(r#"{"accounts":[{"id":"b","kind":"beeper","label":"Beeper","address":"beeper"}]}"#).unwrap();
+    assert_eq!(old.accounts[0].network, None);
+    assert!(!serde_json::to_string(&old).unwrap().contains("network"));
+    let new: crate::AccountConfig =
+        serde_json::from_str(r#"{"id":"w","kind":"bridge","label":"WhatsApp","address":"+1 555","network":"whatsapp"}"#).unwrap();
+    assert_eq!((new.kind, new.account_kind(), new.network.as_deref()), (crate::ConfigKind::Bridge, AccountKind::Matrix, Some("whatsapp")));
+    assert!(serde_json::to_string(&new).unwrap().contains(r#""network":"whatsapp""#));
+}
+
+#[test]
+fn reading_up_to_a_message_leaves_later_ones_and_other_chats() {
+    let store = Store::in_memory().unwrap();
+    store.upsert_account(&Account { id: "a".into(), kind: AccountKind::Matrix, label: "A".into(), self_handle: "me".into(), color_hex: "#000000".into() }).unwrap();
+    for (id, chat, at) in [("1", "c", 10), ("2", "c", 20), ("3", "c", 30), ("4", "d", 5)] {
+        let m = IncomingMessage { external_id: id.into(), thread_key: chat.into(), thread_title: chat.into(), participants: vec!["old".into()], sent_at: at, body: "x".into(), ..Default::default() };
+        store.ingest("a", AccountKind::Matrix, &m).unwrap();
+    }
+    let chat = store.conversation_by_external("a", "c").unwrap().unwrap();
+    assert_eq!(store.mark_read_through("a", "2").unwrap(), Some(chat.id));
+    assert_eq!(store.mark_read_through("a", "2").unwrap(), None);
+    assert_eq!(store.mark_read_through("a", "unknown").unwrap(), None);
+    let unread = |id: &str| store.conversation_by_external("a", id).unwrap().unwrap().unread_count;
+    assert_eq!((unread("c"), unread("d")), (1, 1));
+    store.set_participants("a", "c", &["new".into()]).unwrap();
+    assert_eq!(store.conversation_by_external("a", "c").unwrap().unwrap().participants, ["new"]);
+}

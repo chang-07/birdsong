@@ -91,6 +91,14 @@ pub async fn fetch(handle: &str) -> anyhow::Result<Option<PathBuf>> {
     if file.is_file() {
         return Ok(Some(file));
     }
+    if let Some(read) = crate::media::read_bridge(&s.url, MAX_AVATAR).await {
+        let data = read?;
+        if data.is_empty() {
+            return Ok(None);
+        }
+        crate::media::write_atomic(&dir, &file, &data).await?;
+        return Ok(Some(file));
+    }
     let url = url::Url::parse(&s.url)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Ok(None);

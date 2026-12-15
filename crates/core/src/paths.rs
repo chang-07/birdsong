@@ -78,6 +78,11 @@ pub fn avatars() -> PathBuf {
     support_dir().join("avatars")
 }
 
+/// Where the chat-network helpers keep their state, one folder per account.
+pub fn bridges() -> PathBuf {
+    support_dir().join("bridges")
+}
+
 pub fn link_previews() -> PathBuf {
     support_dir().join("link-previews")
 }

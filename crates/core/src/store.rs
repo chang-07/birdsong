@@ -837,6 +837,30 @@ impl Store {
         })
     }
 
+    /// Marks a message and everything before it in its conversation read. Returns the
+    /// conversation's id only when something changed.
+    pub fn mark_read_through(&self, account_id: &str, external_id: &str) -> Result<Option<String>> {
+        self.write(|c| {
+            let at: Option<(String, Millis)> = c
+                .prepare_cached("SELECT conversation_id, sent_at FROM messages WHERE account_id = ?1 AND external_id = ?2")?
+                .query_row([account_id, external_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let Some((conv, at)) = at else { return Ok(None) };
+            let changed = c
+                .prepare_cached("UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0 AND sent_at <= ?2")?
+                .execute(params![conv, at])?;
+            Ok((changed > 0).then_some(conv))
+        })
+    }
+
+    /// Replaces who is in a conversation, where `ingest` only ever adds people.
+    pub fn set_participants(&self, account_id: &str, external_id: &str, people: &[String]) -> Result<()> {
+        self.exec(
+            "UPDATE conversations SET participants = ?1 WHERE account_id = ?2 AND external_id = ?3 AND participants != ?1",
+            params![serde_json::to_string(people)?, account_id, external_id],
+        )
+    }
+
     pub fn remove_message(&self, account_id: &str, external_id: &str) -> Result<Option<String>> {
         self.write(|c| {
             let conv: Option<String> = c
