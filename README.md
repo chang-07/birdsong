@@ -12,6 +12,7 @@ It is a Rust workspace with a GPUI front end. It began as a Swift app called Omn
 | Apple Mail | Reads the mail Mail.app already has in `~/Library/Mail`. Needs Full Disk Access. |
 | iMessage and SMS | Reads `~/Library/Messages/chat.db` (Full Disk Access). Sends by asking Messages to send (Automation). |
 | Beeper | Talks to Beeper Desktop's local API (`localhost:23373`) with an access token you create in Beeper's developer settings. Reaches WhatsApp, Instagram, Messenger, LinkedIn, Signal and the other networks Beeper bridges. |
+| Chat networks without Beeper | WhatsApp, Instagram, Messenger, Signal, Discord, Telegram, Slack, LinkedIn, X, Google Messages, Google Voice and Bluesky, through a helper program in the app (`birdsong-bridge`), one process per account. |
 | Matrix | Any homeserver, with end-to-end encryption. |
 | Calendar | The Calendar app, Google Calendar, or Outlook. Read-only. |
 | Demo | Two accounts with scripted messages, for trying the app without credentials. |
@@ -28,6 +29,8 @@ open out/Birdsong.app
 ```
 
 The script builds `crates/app` as the bundle executable (`Contents/MacOS/Birdsong`) and puts the command-line tool next to it as `Contents/MacOS/birdsong-cli`. The old names `OmniboxCLI` and `omnibox` are kept there as symlinks. It signs with the first valid Apple Development identity it finds, or with `BIRDSONG_SIGN_IDENTITY` if set. With an ad-hoc signature, macOS forgets the permissions below on every rebuild.
+
+If `bridge/build.sh` exists, the script also builds the chat network helper, which needs Go, and puts it at `Contents/MacOS/birdsong-bridge`. Set `BIRDSONG_SKIP_BRIDGE=1` to leave it out.
 
 The script installs nothing outside the output folder. To also install the command-line tool as `~/.local/bin/birdsong` (with `~/.local/bin/omnibox` as a link to it), run it with `BIRDSONG_INSTALL=1`.
 
@@ -47,6 +50,7 @@ Everything is under `~/Library/Application Support/Birdsong/`:
 - `config.json`: the account list (no secrets).
 - `birdsong.sqlite`: the message store and the outbox.
 - `secrets/`: passwords, OAuth refresh tokens and Matrix tokens, one file each, mode 0600.
+- `bridges/<account id>/`: one folder per chat network account, with its sign-in and the helper's database. Mode 0700.
 - `media/`, `avatars/`, `link-previews/`, `crypto/`: caches and Matrix key state.
 
 Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script do this so they never touch your real data.
@@ -88,7 +92,7 @@ The assistant runs the `claude` command (Claude Code) on your Mac. When you ask 
 
 - **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on from the Birdsong menu.
 - **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off from the Birdsong menu if you do not want that.
-- Birdsong has no server of its own. It talks to your mail, Matrix and Beeper providers directly, and the database stays on your Mac.
+- Birdsong has no server of its own. It talks to your mail, Matrix, Beeper and chat network providers directly, and the database stays on your Mac.
 
 ## Layout
 
@@ -97,6 +101,7 @@ The assistant runs the `claude` command (Claude Code) on your Mac. When you ask 
 | `crates/core` | Store, outbox, config, secrets, the sync engine. |
 | `crates/mail` | IMAP, SMTP, MIME, OAuth, Apple Mail. |
 | `crates/matrix` | Matrix client, end-to-end encryption, Beeper. |
+| `crates/bridge` | Runs the chat network helper and stores what it reports. The protocol is in [bridge/PROTOCOL.md](bridge/PROTOCOL.md). |
 | `crates/local` | iMessage, contacts, calendar, demo accounts. |
 | `crates/cli` | The `birdsong` command and MCP server. |
 | `crates/app` | The GPUI app. |

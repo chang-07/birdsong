@@ -11,6 +11,8 @@
 #                            ~/.local/bin/omnibox as a symlink to it (off by default;
 #                            building never touches anything outside <output-dir>)
 #   BIRDSONG_SIGN_IDENTITY   override the signing identity
+#   BIRDSONG_SKIP_BRIDGE=1   leave out the chat network helper (Contents/MacOS/birdsong-bridge),
+#                            which needs Go; accounts that use it then show an error
 #   BIRDSONG_APP_FEATURES    extra cargo features for birdsong-app, e.g. "snapshot"
 #   CARGO_TARGET_DIR         build somewhere other than <repo>/target
 set -euo pipefail
@@ -49,12 +51,29 @@ for bin in "$APP_BIN" "$CLI_BIN"; do
     fi
 done
 
+# The chat network helper is a separate Go program (AGPL-3.0, see bridge/PROTOCOL.md).
+BRIDGE_BIN=""
+if [ "${BIRDSONG_SKIP_BRIDGE:-0}" != 1 ] && [ -f "$ROOT/bridge/build.sh" ]; then
+    echo "Building the chat network helper…"
+    BRIDGE_BIN="$TARGET/release/birdsong-bridge"
+    bash "$ROOT/bridge/build.sh" "$BRIDGE_BIN"
+    if [ ! -x "$BRIDGE_BIN" ]; then
+        echo "error: bridge/build.sh made no executable at $BRIDGE_BIN (BIRDSONG_SKIP_BRIDGE=1 builds without it)" >&2
+        exit 1
+    fi
+fi
+
 EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST" 2>/dev/null || echo Birdsong)"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$APP_BIN" "$APP/Contents/MacOS/$EXECUTABLE"
 cp "$CLI_BIN" "$APP/Contents/MacOS/birdsong-cli"
+HELPERS=("$APP/Contents/MacOS/birdsong-cli")
+if [ -n "$BRIDGE_BIN" ]; then
+    cp "$BRIDGE_BIN" "$APP/Contents/MacOS/birdsong-bridge"
+    HELPERS+=("$APP/Contents/MacOS/birdsong-bridge")
+fi
 # Compatibility names for the Swift-era bundle layout and the `omnibox` command.
 ln -s birdsong-cli "$APP/Contents/MacOS/OmniboxCLI"
 ln -s birdsong-cli "$APP/Contents/MacOS/omnibox"
@@ -84,11 +103,11 @@ pick_identity() {
 }
 IDENTITY="${BIRDSONG_SIGN_IDENTITY:-$(pick_identity)}"
 if [ -n "$IDENTITY" ] \
-    && codesign --force --sign "$IDENTITY" --timestamp=none "$APP/Contents/MacOS/birdsong-cli" >/dev/null 2>&1 \
+    && codesign --force --sign "$IDENTITY" --timestamp=none "${HELPERS[@]}" >/dev/null 2>&1 \
     && codesign --force --sign "$IDENTITY" --timestamp=none "$APP" >/dev/null 2>&1; then
     echo "Signed with $(security find-identity -v -p codesigning | awk -v id="$IDENTITY" '$2 == id {sub(/^[^"]*"/, ""); sub(/"$/, ""); print; exit}')"
 else
-    { codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/birdsong-cli" \
+    { codesign --force --sign - --timestamp=none "${HELPERS[@]}" \
         && codesign --force --sign - --timestamp=none "$APP"; } >/dev/null 2>&1 \
         || echo "warning: could not sign the bundle" >&2
     echo "warning: ad-hoc signed; Full Disk Access resets on every rebuild" >&2
