@@ -29,6 +29,8 @@ open out/Birdsong.app
 
 The script builds `crates/app` as the bundle executable (`Contents/MacOS/Birdsong`) and puts the command-line tool next to it as `Contents/MacOS/birdsong-cli`. The old names `OmniboxCLI` and `omnibox` are kept there as symlinks. It signs with the first valid Apple Development identity it finds, or with `BIRDSONG_SIGN_IDENTITY` if set. With an ad-hoc signature, macOS forgets the permissions below on every rebuild.
 
+To build in Birdsong's own Google and Microsoft sign-in, put the ids in `~/.config/birdsong/oauth.env` first; see [docs/oauth-registration.md](docs/oauth-registration.md). Without them, each person enters their own client ID in the app.
+
 The script installs nothing outside the output folder. To also install the command-line tool as `~/.local/bin/birdsong` (with `~/.local/bin/omnibox` as a link to it), run it with `BIRDSONG_INSTALL=1`.
 
 ## Tests
@@ -46,7 +48,7 @@ Everything is under `~/Library/Application Support/Birdsong/`:
 
 - `config.json`: the account list (no secrets).
 - `birdsong.sqlite`: the message store and the outbox.
-- `secrets/`: passwords, OAuth refresh tokens and Matrix tokens, one file each, mode 0600.
+- `secrets/`: passwords, OAuth refresh tokens (each with the client ID it belongs to) and Matrix tokens, one file each, mode 0600.
 - `media/`, `avatars/`, `link-previews/`, `crypto/`: caches and Matrix key state.
 
 Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script do this so they never touch your real data.
@@ -88,6 +90,7 @@ The assistant runs the `claude` command (Claude Code) on your Mac. When you ask 
 
 - **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on from the Birdsong menu.
 - **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off from the Birdsong menu if you do not want that.
+- **Mail server lookup.** For a provider that is not built in, Birdsong asks the mail domain itself for its settings, then the public database at `autoconfig.thunderbird.net`. It sends only the domain, never the address.
 - Birdsong has no server of its own. It talks to your mail, Matrix and Beeper providers directly, and the database stays on your Mac.
 
 ## Layout
