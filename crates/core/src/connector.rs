@@ -139,7 +139,8 @@ impl Context {
         }
     }
 
-    fn changed(&self, id: Option<String>) {
+    /// Tells the app that a conversation (or, with `None`, anything) changed in the store.
+    pub fn changed(&self, id: Option<String>) {
         let _ = self.events.send(EngineEvent::Changed(id));
     }
 }
