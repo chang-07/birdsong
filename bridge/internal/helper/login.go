@@ -258,7 +258,7 @@ func (h *Helper) protocolStep(s *signIn, step *bridgev2.LoginStep) (*loginStep, 
 		}
 	case step.Type == bridgev2.LoginStepTypeCookies && step.CookiesParams != nil:
 		out.Step = "browser"
-		if strings.Contains(out.Instructions, "cookies") {
+		if strings.Contains(out.Instructions, "JSON object") {
 			// Written for people who copy cookies by hand. The app has a browser window.
 			out.Instructions = "Sign in to " + h.network.Name + "."
 		}
