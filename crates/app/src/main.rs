@@ -36,6 +36,7 @@ mod snapshot;
 mod sources;
 mod views;
 mod theme;
+mod web_login;
 mod workspace;
 mod zoom;
 
