@@ -5,7 +5,7 @@ use std::time::Duration;
 use birdsong_core::{AccountConfig, AuthMethod, ConfigKind, Configuration, Millis, now_millis, paths, secrets};
 use birdsong_local::calendar::{self, CalendarAccess, Event};
 use birdsong_local::calendar_join::{JoinLink, join_link};
-use birdsong_local::calendar_links::{CalendarLink, CalendarLinks, MICROSOFT_PUBLIC_CLIENT, Provider, Tokens};
+use birdsong_local::calendar_links::{CalendarLink, CalendarLinks, Provider, Tokens};
 use chrono::{Datelike, Local, NaiveDate, NaiveTime, TimeZone, Weekday};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -281,26 +281,27 @@ struct Credentials {
     secret: Option<String>,
 }
 
-fn credentials(provider: Provider, hint: Option<&AccountConfig>, google: &[AccountConfig]) -> Option<Credentials> {
+/// The app registration to link a calendar with: the one mail sign-in uses, or else
+/// the one the mail account already has.
+fn credentials(
+    provider: Provider,
+    hint: Option<&AccountConfig>,
+    google: &[AccountConfig],
+    apps: &birdsong_mail::AppCredentials,
+) -> Option<Credentials> {
+    let text = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
     match provider {
         Provider::Google => {
-            let apps = birdsong_mail::AppCredentials::load(&birdsong_mail::AppCredentials::default_path());
             let fallback = hint.or(google.first());
-            let client_id = apps
-                .google_client_id
-                .filter(|s| !s.is_empty())
+            let client_id = text(&apps.google_client_id)
                 .or_else(|| hint.and_then(|h| h.oauth_client_id.clone()))
                 .or_else(|| google.first().and_then(|a| a.oauth_client_id.clone()))?;
-            let secret = apps
-                .google_client_secret
-                .filter(|s| !s.is_empty())
+            let secret = text(&apps.google_client_secret)
                 .or_else(|| fallback.and_then(|a| secrets::get_for(&a.id, secrets::Purpose::OauthClientSecret)));
             Some(Credentials { client_id, secret })
         }
         Provider::Microsoft => Some(Credentials {
-            client_id: hint
-                .and_then(|h| h.oauth_client_id.clone())
-                .unwrap_or_else(|| MICROSOFT_PUBLIC_CLIENT.to_string()),
+            client_id: text(&apps.microsoft_client_id).or_else(|| hint.and_then(|h| h.oauth_client_id.clone()))?,
             secret: None,
         }),
     }
@@ -318,6 +319,7 @@ async fn sign_in(
         token_endpoint: o.token_endpoint.into(),
         scope: o.scope.into(),
         sends_scope_on_refresh: o.sends_scope_on_refresh,
+        ..birdsong_mail::OAuthProvider::named(Some(provider.as_str()))
     };
     let client = birdsong_mail::OAuthClient::new(oauth, creds.client_id.clone(), creds.secret.clone());
     let opener: birdsong_mail::UrlOpener = Arc::new(|url: &str| {
@@ -498,8 +500,13 @@ impl CalendarView {
         if self.linking {
             return;
         }
-        let Some(creds) = credentials(provider, hint.as_ref(), &self.google) else {
-            self.report("Set up Google sign-in in Accounts first, then link Google Calendar.".into(), cx);
+        let Some(creds) = credentials(provider, hint.as_ref(), &self.google, &birdsong_mail::AppCredentials::in_effect())
+        else {
+            let (service, calendar) = match provider {
+                Provider::Google => ("Google", "Google Calendar"),
+                Provider::Microsoft => ("Microsoft", "Outlook Calendar"),
+            };
+            self.report(format!("Set up {service} sign-in in Accounts first, then link {calendar}."), cx);
             return;
         };
         self.linking = true;
@@ -1165,7 +1172,7 @@ impl Render for CalendarView {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::{
-        Configuration, Event, MICROSOFT_PUBLIC_CLIENT, Millis, NaiveDate, Provider, agenda_subtitle, all_day_on,
+        Configuration, Event, Millis, NaiveDate, Provider, agenda_subtitle, all_day_on,
         chip_subtitle, credentials, day_bounds, demo_events, event_prompt, format, google_accounts, hour_label,
         is_weekend, join_link, layout, merge, microsoft_accounts, month_title, next_event_label, range_title, upcoming,
         week_days, week_range, week_start, HOUR_HEIGHT,
@@ -1333,8 +1340,16 @@ mod tests {
         .unwrap();
         assert_eq!(google_accounts(&config).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["g"]);
         assert_eq!(microsoft_accounts(&config).iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["m"]);
-        let ms = credentials(Provider::Microsoft, None, &[]).unwrap();
-        assert_eq!(ms.client_id, MICROSOFT_PUBLIC_CLIENT);
+
+        let none = birdsong_mail::AppCredentials::default();
+        assert!(credentials(Provider::Microsoft, None, &[], &none).is_none(), "no other app's id to fall back on");
+        let mut account = config.accounts[2].clone();
+        account.oauth_client_id = Some("account-id".into());
+        let ms = credentials(Provider::Microsoft, Some(&account), &[], &none).unwrap();
+        assert_eq!(ms.client_id, "account-id");
         assert!(ms.secret.is_none());
+        let apps = birdsong_mail::AppCredentials { microsoft_client_id: Some("ours".into()), ..none };
+        let ms = credentials(Provider::Microsoft, Some(&account), &[], &apps).unwrap();
+        assert_eq!(ms.client_id, "ours");
     }
 }

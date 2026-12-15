@@ -15,6 +15,12 @@
 #                            which needs Go; accounts that use it then show an error
 #   BIRDSONG_APP_FEATURES    extra cargo features for birdsong-app, e.g. "snapshot"
 #   CARGO_TARGET_DIR         build somewhere other than <repo>/target
+#   BIRDSONG_OAUTH_ENV       file with Birdsong's own OAuth app registrations (default
+#                            ~/.config/birdsong/oauth.env). Keep it out of the repo.
+#                            KEY=value lines, see docs/oauth-registration.md:
+#                              BIRDSONG_GOOGLE_CLIENT_ID, BIRDSONG_GOOGLE_CLIENT_SECRET,
+#                              BIRDSONG_MICROSOFT_CLIENT_ID
+#                            The same names in the environment win over the file.
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ -z "$1" ]; then
@@ -33,6 +39,35 @@ ICON="$ROOT/Resources/AppIcon.icns"
 if [ ! -f "$PLIST" ]; then
     echo "error: no Info.plist at $PLIST" >&2
     exit 1
+fi
+
+# Birdsong's own sign-in ids are compiled in. The file is read, never run as a script,
+# and the values are never printed.
+OAUTH_ENV="${BIRDSONG_OAUTH_ENV:-$HOME/.config/birdsong/oauth.env}"
+oauth_value() {
+    local name="$1" value="${!1:-}"
+    if [ -z "$value" ] && [ -f "$OAUTH_ENV" ]; then
+        value="$(sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$name[[:space:]]*=[[:space:]]*//p" "$OAUTH_ENV" \
+            | tail -n 1 | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")"
+    fi
+    printf '%s' "$value"
+}
+BIRDSONG_GOOGLE_CLIENT_ID="$(oauth_value BIRDSONG_GOOGLE_CLIENT_ID)"
+BIRDSONG_GOOGLE_CLIENT_SECRET="$(oauth_value BIRDSONG_GOOGLE_CLIENT_SECRET)"
+BIRDSONG_MICROSOFT_CLIENT_ID="$(oauth_value BIRDSONG_MICROSOFT_CLIENT_ID)"
+export BIRDSONG_GOOGLE_CLIENT_ID BIRDSONG_GOOGLE_CLIENT_SECRET BIRDSONG_MICROSOFT_CLIENT_ID
+if [ -n "$BIRDSONG_GOOGLE_CLIENT_ID" ] && [ -n "$BIRDSONG_GOOGLE_CLIENT_SECRET" ]; then
+    echo "Google sign-in: Birdsong's own registration"
+elif [ -n "$BIRDSONG_GOOGLE_CLIENT_ID$BIRDSONG_GOOGLE_CLIENT_SECRET" ]; then
+    echo "error: Google sign-in needs both BIRDSONG_GOOGLE_CLIENT_ID and BIRDSONG_GOOGLE_CLIENT_SECRET" >&2
+    exit 1
+else
+    echo "Google sign-in: none built in; each person enters their own client"
+fi
+if [ -n "$BIRDSONG_MICROSOFT_CLIENT_ID" ]; then
+    echo "Microsoft sign-in: Birdsong's own registration"
+else
+    echo "Microsoft sign-in: none built in; each person enters their own app registration"
 fi
 
 echo "Building (release)…"

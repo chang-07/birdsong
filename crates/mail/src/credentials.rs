@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use birdsong_core::secrets::{self, Purpose};
 use birdsong_core::{AccountConfig, AuthMethod};
+use serde::{Deserialize, Serialize};
 
 use crate::oauth::{OAuthClient, OAuthProvider, OAuthTokens};
 
@@ -26,6 +27,29 @@ impl SecretStore for CoreSecrets {
 
 pub fn core_secrets() -> Arc<dyn SecretStore> {
     Arc::new(CoreSecrets)
+}
+
+/// A refresh token with the app registration it was issued to, kept as one secret so
+/// that the two can never disagree. Sign-ins from before this hold the bare token; their
+/// id is the account's `oauthClientID`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Grant {
+    #[serde(rename = "clientID")]
+    pub client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    pub refresh_token: String,
+}
+
+impl Grant {
+    pub fn encode(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    fn decode(stored: &str) -> Option<Self> {
+        stored.starts_with('{').then(|| serde_json::from_str(stored).ok()).flatten()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +78,8 @@ pub struct CredentialResolver {
     provider_override: Option<OAuthProvider>,
     /// Directory holding the cross-process refresh lock.
     lock_dir: PathBuf,
-    /// The refresh token the provider rejected with `invalid_grant`. While the
-    /// stored token is still this one we skip the network call.
+    /// The stored secret whose token the provider rejected with `invalid_grant`.
+    /// While that is still what is stored we skip the network call.
     dead_refresh_token: parking_lot::Mutex<Option<String>>,
 }
 
@@ -121,9 +145,6 @@ impl CredentialResolver {
         if let Some(t) = cached.as_ref().filter(|t| !t.is_expired()) {
             return Ok(t.access_token.clone());
         }
-        let Some(client_id) = &self.config.oauth_client_id else {
-            anyhow::bail!("account \"{}\" has no OAuth client id", self.config.label)
-        };
         let refresh_key = secrets::key(&self.config.id, Purpose::OauthRefresh);
         let label = &self.config.label;
         // Serialize with other processes (the CLI) so a rotating provider never sees
@@ -135,26 +156,45 @@ impl CredentialResolver {
                 None
             }
         };
-        let Some(refresh_token) = self.secrets.get(&refresh_key) else {
+        let Some(stored) = self.secrets.get(&refresh_key).filter(|s| !s.is_empty()) else {
             anyhow::bail!("\"{label}\" is not signed in \u{2014} open Accounts and reconnect")
         };
-        if self.dead_refresh_token.lock().as_deref() == Some(refresh_token.as_str()) {
+        if self.dead_refresh_token.lock().as_deref() == Some(stored.as_str()) {
             return Err(NeedsReauth(reconnect_message(label)).into());
         }
-        let client_secret = self.secrets.get(&secrets::key(&self.config.id, Purpose::OauthClientSecret));
+        // A token only works with the id it was issued to, which the grant knows best:
+        // this process may still hold the account's settings from before a move.
+        let saved = Grant::decode(&stored);
+        let has_grant = saved.is_some();
+        let grant = match (saved, &self.config.oauth_client_id) {
+            (Some(g), _) => g,
+            (None, Some(id)) => Grant {
+                client_id: id.clone(),
+                client_secret: self.secrets.get(&secrets::key(&self.config.id, Purpose::OauthClientSecret)),
+                refresh_token: stored.clone(),
+            },
+            (None, None) => anyhow::bail!("account \"{label}\" has no OAuth client id"),
+        };
         let provider =
             self.provider_override.clone().unwrap_or_else(|| OAuthProvider::named(self.config.oauth_provider.as_deref()));
-        let tokens = match OAuthClient::new(provider, client_id.clone(), client_secret).refresh(&refresh_token).await {
+        let client = OAuthClient::new(provider, grant.client_id.clone(), grant.client_secret.clone());
+        let tokens = match client.refresh(&grant.refresh_token).await {
             Ok(t) => t,
             Err(e) if e.is_invalid_grant() => {
-                *self.dead_refresh_token.lock() = Some(refresh_token);
+                *self.dead_refresh_token.lock() = Some(stored);
                 return Err(NeedsReauth(reconnect_message(label)).into());
             }
+            // Not remembered: the same token works again once the admin approves.
+            Err(e) if e.needs_admin() => return Err(NeedsReauth(format!("\"{label}\": {e}")).into()),
             Err(e) => return Err(e.into()),
         };
-        if let Some(rotated) = &tokens.refresh_token
-            && *rotated != refresh_token
-            && let Err(e) = self.secrets.set(&refresh_key, rotated)
+        let rotated = tokens.refresh_token.as_ref().filter(|t| **t != grant.refresh_token);
+        let renewed = match rotated {
+            Some(token) if has_grant => Some(Grant { refresh_token: token.clone(), ..grant.clone() }.encode()?),
+            other => other.cloned(),
+        };
+        if let Some(value) = renewed
+            && let Err(e) = self.secrets.set(&refresh_key, &value)
         {
             // The provider has already retired the old token, so the next refresh would
             // fail. Say so now rather than silently running on a token that will die.
@@ -215,16 +255,19 @@ pub(crate) mod tests {
         assert!(empty.imap_auth().await.is_err());
     }
 
-    /// Counts token requests and answers each with a fixed status and body.
-    async fn fake_token_endpoint(status: u16, body: &'static str) -> (OAuthProvider, Arc<std::sync::atomic::AtomicUsize>) {
+    /// Answers every token request with a fixed status and body, and keeps the requests.
+    pub async fn fake_token_endpoint_logged(
+        status: u16,
+        body: String,
+        like: OAuthProvider,
+    ) -> (OAuthProvider, Arc<parking_lot::Mutex<Vec<String>>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = hits.clone();
+        let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let requests = log.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut got = Vec::new();
                 let mut buf = [0u8; 4096];
                 loop {
@@ -241,6 +284,7 @@ pub(crate) mod tests {
                         }
                     }
                 }
+                requests.lock().push(String::from_utf8_lossy(&got).into_owned());
                 let resp = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -251,10 +295,16 @@ pub(crate) mod tests {
         let provider = OAuthProvider {
             authorization_endpoint: "https://auth.example.test/authorize".into(),
             token_endpoint: format!("http://127.0.0.1:{port}/token"),
-            scope: "mail".into(),
-            sends_scope_on_refresh: false,
+            ..like
         };
-        (provider, hits)
+        (provider, log)
+    }
+
+    type Requests = Arc<parking_lot::Mutex<Vec<String>>>;
+
+    async fn fake_token_endpoint(status: u16, body: &str) -> (OAuthProvider, Requests) {
+        let like = OAuthProvider { scope: "mail".into(), ..OAuthProvider::google() };
+        fake_token_endpoint_logged(status, body.into(), like).await
     }
 
     fn oauth_resolver(
@@ -280,18 +330,18 @@ pub(crate) mod tests {
         let e = r.access_token().await.unwrap_err();
         assert!(e.downcast_ref::<NeedsReauth>().is_some(), "{e:#}");
         assert!(e.to_string().contains("reconnect"), "{e}");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits.lock().len(), 1);
 
         // Every later attempt (the connector's retry loop) is answered without the network.
         for _ in 0..3 {
             assert!(r.access_token().await.unwrap_err().downcast_ref::<NeedsReauth>().is_some());
         }
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits.lock().len(), 1);
 
         // Reconnecting stores a new refresh token, which is worth a new try.
         store.set(&key, "fresh").unwrap();
         let _ = r.access_token().await;
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(hits.lock().len(), 2);
     }
 
     #[tokio::test]
@@ -305,10 +355,10 @@ pub(crate) mod tests {
             let e = r.access_token().await.unwrap_err();
             assert!(e.downcast_ref::<NeedsReauth>().is_none());
         }
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(hits.lock().len(), 2);
     }
 
-    struct ReadOnlySecrets(MemorySecrets);
+    pub struct ReadOnlySecrets(pub MemorySecrets);
 
     impl SecretStore for ReadOnlySecrets {
         fn get(&self, key: &str) -> Option<String> {
@@ -357,10 +407,57 @@ pub(crate) mod tests {
             async move { r.access_token().await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "must not refresh while the lock is held");
+        assert_eq!(hits.lock().len(), 0, "must not refresh while the lock is held");
         drop(held);
         assert_eq!(task.await.unwrap().unwrap(), "at");
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(hits.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_grant_refreshes_with_its_own_id_and_stays_whole_when_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, log) =
+            fake_token_endpoint(200, r#"{"access_token":"at","refresh_token":"r2","expires_in":3600}"#).await;
+        let store = Arc::new(MemorySecrets::default());
+        let key = secrets::key("acct-1", Purpose::OauthRefresh);
+        let grant = Grant { client_id: "ours".into(), client_secret: Some("s1".into()), refresh_token: "r1".into() };
+        store.set(&key, &grant.encode().unwrap()).unwrap();
+        // Left over from the registration the config still names; must not be mixed in.
+        store.set(&secrets::key("acct-1", Purpose::OauthClientSecret), "stale").unwrap();
+        oauth_resolver(store.clone(), provider, dir.path()).access_token().await.unwrap();
+
+        let request = log.lock().last().unwrap().clone();
+        assert!(request.ends_with("client_id=ours&refresh_token=r1&grant_type=refresh_token&client_secret=s1"), "{request}");
+        let saved = Grant::decode(&store.get(&key).unwrap()).unwrap();
+        assert!(saved == Grant { refresh_token: "r2".into(), ..grant });
+    }
+
+    #[tokio::test]
+    async fn a_bare_token_keeps_the_accounts_id_and_its_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, log) =
+            fake_token_endpoint(200, r#"{"access_token":"at","refresh_token":"r2","expires_in":3600}"#).await;
+        let store = Arc::new(MemorySecrets::default());
+        let key = secrets::key("acct-1", Purpose::OauthRefresh);
+        store.set(&key, "r1").unwrap();
+        oauth_resolver(store.clone(), provider, dir.path()).access_token().await.unwrap();
+        assert!(log.lock().last().unwrap().contains("client_id=cid&refresh_token=r1"));
+        assert_eq!(store.get(&key).as_deref(), Some("r2"));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_the_admin_blocks_says_so_and_can_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, hits) =
+            fake_token_endpoint(400, r#"{"error":"invalid_grant","error_description":"AADSTS65001: not consented"}"#).await;
+        let store = Arc::new(MemorySecrets::default());
+        store.set(&secrets::key("acct-1", Purpose::OauthRefresh), "r1").unwrap();
+        let r = oauth_resolver(store, provider, dir.path());
+        for tries in 1..=2 {
+            let e = r.access_token().await.unwrap_err();
+            assert!(e.downcast_ref::<NeedsReauth>().is_some() && e.to_string().contains("IT admin"), "{e}");
+            assert_eq!(hits.lock().len(), tries);
+        }
     }
 
     #[tokio::test]

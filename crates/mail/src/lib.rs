@@ -1,10 +1,12 @@
 pub mod applemail;
 pub mod autodiscovery;
+pub mod clients;
 pub mod connector;
 pub mod credentials;
 pub mod imap;
 pub mod lean;
 pub mod mime;
+pub mod moving;
 pub mod net;
 pub mod oauth;
 pub mod reader;
@@ -18,10 +20,12 @@ use birdsong_core::{AccountConfig, ConfigKind, Connector};
 
 pub use applemail::AppleMailConnector;
 pub use autodiscovery::MailServerSettings;
+pub use clients::AppCredentials;
 pub use connector::ImapConnector;
 pub use credentials::{CoreSecrets, CredentialResolver, ResolvedAuth, ResolvedSecret, SecretStore};
+pub use moving::{can_move, move_account};
 pub use oauth::{OAuthClient, OAuthProvider, OAuthTokens, UrlOpener};
-pub use setup::{AppCredentials, Connected, PasswordOutcome, ServerOverrides, TestResult};
+pub use setup::{Connected, PasswordOutcome, ServerOverrides, TestResult};
 
 pub fn connector(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
     connector_with_secrets(config, credentials::core_secrets())

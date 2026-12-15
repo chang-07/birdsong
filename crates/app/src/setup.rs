@@ -402,7 +402,9 @@ pub struct Setup {
     rt: Handle,
     choice: Option<Choice>,
     f: Fields,
+    /// The person's own app registrations, and the ones this build came with.
     apps: AppCredentials,
+    built_in: AppCredentials,
     account_count: usize,
     homeserver_auto: String,
     show_server_fields: bool,
@@ -425,6 +427,8 @@ const MATRIX_DEFAULT: &str = "https://matrix.org";
 impl Setup {
     pub fn new(rt: Handle, initial: Option<Choice>, account_count: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let apps = AppCredentials::load(&AppCredentials::default_path());
+        let built_in = AppCredentials::built_in();
+        let in_effect = apps.or_built_in(&built_in);
         let input = |placeholder: &str, value: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             let value = value.to_string();
@@ -462,9 +466,10 @@ impl Setup {
         let mut s = Self {
             rt,
             choice: None,
-            editing_google: !apps.google_configured(),
-            editing_microsoft: apps.microsoft_client_id.as_deref().is_none_or(str::is_empty),
+            editing_google: !in_effect.google_configured(),
+            editing_microsoft: !in_effect.microsoft_configured(),
             apps,
+            built_in,
             f,
             account_count,
             homeserver_auto: MATRIX_DEFAULT.into(),
@@ -737,16 +742,49 @@ impl Setup {
         cx.notify();
     }
 
+    /// Drops the person's own registration and goes back to the one in this build.
+    fn use_built_in(&mut self, google: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut apps = self.apps.clone();
+        if google { apps.clear_google() } else { apps.clear_microsoft() }
+        if apps != self.apps
+            && let Err(e) = apps.save(&AppCredentials::default_path())
+        {
+            self.fail(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.apps = apps;
+        self.status = None;
+        let inputs = if google {
+            self.editing_google = false;
+            vec![self.f.client_id.clone(), self.f.client_secret.clone()]
+        } else {
+            self.editing_microsoft = false;
+            vec![self.f.ms_client.clone()]
+        };
+        for input in &inputs {
+            self.set(input, "", window, cx);
+        }
+        cx.notify();
+    }
+
+    fn built_in_link(&self, t: &Theme, google: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        button(t, "use-built-in", "Use Birdsong's sign-in", Kind::Link, false, cx.listener(move |this, _, w, cx| {
+            this.use_built_in(google, w, cx);
+        }))
+        .text_size(px(12.5))
+    }
+
     fn connect_google(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.connecting {
             return;
         }
-        if !self.apps.google_configured() {
+        let apps = self.apps.or_built_in(&self.built_in);
+        if !apps.google_configured() {
             self.editing_google = true;
             cx.notify();
             return;
         }
-        let apps = self.apps.clone();
         let secrets = birdsong_mail::credentials::core_secrets();
         let fut = async move { birdsong_mail::setup::connect_google(&apps, &system_opener(), &secrets).await };
         self.run("Waiting for Google in your browser…".into(), fut, window, cx, |this, result, _, cx| match result {
@@ -766,14 +804,13 @@ impl Setup {
             return;
         }
         let mut apps = self.apps.clone();
-        apps.set_microsoft(&id);
-        match apps.save(&AppCredentials::default_path()) {
+        match apps.set_microsoft(&id).and_then(|_| apps.save(&AppCredentials::default_path())) {
             Ok(()) => {
                 self.apps = apps;
                 self.editing_microsoft = false;
                 self.status = None;
             }
-            Err(e) => self.fail(format!("Could not save the app registration: {e:#}")),
+            Err(e) => self.fail(format!("{e:#}")),
         }
         cx.notify();
     }
@@ -783,7 +820,7 @@ impl Setup {
         if !address.contains('@') || self.connecting {
             return;
         }
-        let apps = self.apps.clone();
+        let apps = self.apps.or_built_in(&self.built_in);
         let secrets = birdsong_mail::credentials::core_secrets();
         let fut = async move { birdsong_mail::setup::connect_microsoft(&apps, &address, &system_opener(), &secrets).await };
         self.run("Waiting for Microsoft in your browser…".into(), fut, window, cx, |this, result, _, cx| match result {
@@ -1061,16 +1098,16 @@ impl Setup {
             const STEPS: [&str; 6] = [
                 "Create or pick any project.",
                 "APIs & Services → Library → enable the Gmail API.",
-                "OAuth consent screen → External → add yourself as a test user.",
-                "On the same screen, press Publish app so the status reads In production. In Testing, Google expires your sign-in every 7 days.",
-                "Credentials → Create credentials → OAuth client ID → Desktop app.",
+                "Google Auth Platform → Get started → choose External.",
+                "Audience → Publish app, so the status reads In production. In Testing, Google ends your sign-in after 7 days.",
+                "Clients → Create client → Desktop app.",
                 "Copy the client ID and secret below.",
             ];
             return div()
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("One-time setup"))
+                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(if self.built_in.google_configured() { "Advanced: your own Google client" } else { "One-time setup" }))
                 .child(div().text_size(px(12.5)).text_color(t.text2).child(
                     "Google only issues tokens to a registered app. Create a free Desktop client once and every Google account you add afterwards is a single click.",
                 ))
@@ -1084,7 +1121,7 @@ impl Setup {
                         .gap(px(6.))
                         .children(STEPS.iter().enumerate().map(|(i, s)| step_row(t, i + 1, *s))),
                 )
-                .child(Self::link(t, "gcp", "Open Google Cloud Console", "https://console.cloud.google.com/apis/credentials").text_size(px(12.5)))
+                .child(Self::link(t, "gcp", "Open Google Cloud Console", "https://console.cloud.google.com/auth/clients").text_size(px(12.5)))
                 .child(field(t, "Client ID", &self.f.client_id, false))
                 .child(field(t, "Client secret", &self.f.client_secret, true))
                 .child(
@@ -1093,6 +1130,7 @@ impl Setup {
                         .items_center()
                         .gap(px(12.))
                         .child(button(t, "g-save", "Save and continue", Kind::Primary, !ready, cx.listener(|this, _, _, cx| this.save_google(cx))))
+                        .when(self.built_in.google_configured(), |d| d.child(self.built_in_link(t, true, cx)))
                         .child(self.app_password_link(t, cx)),
                 )
                 .into_any_element();
@@ -1119,7 +1157,7 @@ impl Setup {
                     .gap(px(12.))
                     .child(self.app_password_link(t, cx))
                     .child(
-                        button(t, "g-change", "Change Google client", Kind::Link, false, cx.listener(|this, _, _, cx| {
+                        button(t, "g-change", if self.built_in.google_configured() { "Advanced: your own Google client" } else { "Change Google client" }, Kind::Link, false, cx.listener(|this, _, _, cx| {
                             this.editing_google = true;
                             cx.notify();
                         }))
@@ -1134,8 +1172,8 @@ impl Setup {
         if self.editing_microsoft {
             const STEPS: [&str; 5] = [
                 "Open App registrations in Microsoft Entra and choose New registration.",
-                "Name it Birdsong and pick Accounts in any organizational directory and personal Microsoft accounts.",
-                "Under Redirect URI choose Public client/native and enter http://localhost.",
+                "Name it Birdsong and pick Any Entra ID tenant + Personal Microsoft accounts.",
+                "Authentication → Add Redirect URI → Mobile and desktop applications, and enter http://localhost.",
                 "In API permissions choose Add a permission → APIs my organization uses → Office 365 Exchange Online → Delegated permissions, and tick IMAP.AccessAsUser.All and SMTP.Send. Then add Microsoft Graph → Delegated → offline_access.",
                 "Copy the Application (client) ID from the overview page.",
             ];
@@ -1144,7 +1182,7 @@ impl Setup {
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("One-time setup"))
+                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(if self.built_in.microsoft_configured() { "Advanced: your own app registration" } else { "One-time setup" }))
                 .child(div().text_size(px(13.)).text_color(t.text2).child(
                     "Microsoft only signs in registered apps. Register a free one for yourself (about two minutes), then every Outlook account you add reuses it.",
                 ))
@@ -1160,6 +1198,7 @@ impl Setup {
                 )
                 .child(field(t, "", &self.f.ms_client, false))
                 .child(wide(button(t, "ms-save", "Save", Kind::Primary, !ready, cx.listener(|this, _, _, cx| this.save_microsoft(cx)))))
+                .when(self.built_in.microsoft_configured(), |d| d.child(self.built_in_link(t, false, cx)))
                 .child(self.app_password_link(t, cx))
                 .into_any_element();
         }
@@ -1187,7 +1226,7 @@ impl Setup {
                     .gap(px(12.))
                     .child(self.app_password_link(t, cx))
                     .child(
-                        button(t, "ms-change", "Change app registration", Kind::Link, false, cx.listener(|this, _, _, cx| {
+                        button(t, "ms-change", if self.built_in.microsoft_configured() { "Advanced: your own app registration" } else { "Change app registration" }, Kind::Link, false, cx.listener(|this, _, _, cx| {
                             this.editing_microsoft = true;
                             cx.notify();
                         }))
