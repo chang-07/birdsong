@@ -2671,7 +2671,7 @@ fn chat_bubble(
 
 fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: bool) -> impl IntoElement {
     let subject = msg.subject.clone().unwrap_or_default();
-    let html = msg.html.clone().filter(|h| last && h.len() < 400_000);
+    let html = msg.html.clone().filter(|_| last);
     div()
         .w_full()
         .pt(px(if first { 24. } else { 16. }))

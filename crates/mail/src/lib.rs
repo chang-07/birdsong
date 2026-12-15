@@ -7,6 +7,7 @@ pub mod lean;
 pub mod mime;
 pub mod net;
 pub mod oauth;
+pub mod reader;
 pub mod refresh_lock;
 pub mod setup;
 pub mod smtp;
