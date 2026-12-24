@@ -7,9 +7,9 @@ use crate::mcp::Server;
 
 pub const USAGE: &str = "usage: birdsong <command>
   accounts
-  chats [--limit N] [--unread] [--source beeper|imessage] [--network NAME] [--query NAME]
+  chats [--limit N] [--unread] [--source beeper|imessage|telegram|slack|teams|googlechat] [--network NAME] [--query NAME]
   read <chat id or name> [--limit N]
-  search <words...> [--source chats|mail] [--limit N]
+  search <words...> [--source chats|mail|telegram|slack|teams|googlechat] [--limit N]
   mail [--account SUBSTR] [--limit N] [--unread]
   mail-read <account> <uid>
   draft <chat id or name> <body...>

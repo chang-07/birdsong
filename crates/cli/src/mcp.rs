@@ -27,7 +27,7 @@ fn limit(d: i64, max: i64) -> Value {
 fn chat_ref() -> Value {
     prop(
         "string",
-        "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com), or a chat/person name.",
+        "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com, Telegram/Slack/Teams/Google Chat ids like telegram:3f2a…), or a chat/person name.",
         json!({}),
     )
 }
@@ -55,19 +55,19 @@ pub fn tools() -> Vec<Value> {
             "Find messages by words, a sender name or an email address across mail and chats Birdsong has synced plus iMessage. Use it first when Chang mentions a person or topic. Newest first; each hit ends with the exact read_chat/read_mail call that opens it.",
             json!({
                 "query": prop("string", "Words to find (all must match), a sender name, or an address.", json!({})),
-                "source": prop("string", "Limit to chats or mail.", json!({"enum": ["all", "chats", "mail"], "default": "all"})),
+                "source": prop("string", "Limit to chats or mail, or to one built-in chat platform.", json!({"enum": ["all", "chats", "mail", "telegram", "slack", "teams", "googlechat"], "default": "all"})),
                 "limit": limit(20, 50),
             }),
             &["query"],
         ),
         tool(
             "list_chats",
-            "Recent chats, newest first: iMessage/SMS plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
+            "Recent chats, newest first: iMessage/SMS, Telegram, Slack, Teams and Google Chat accounts set up in Birdsong, plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
             json!({
                 "query": prop("string", "Chat or person name, fuzzy and case-insensitive.", json!({})),
                 "unread_only": prop("boolean", "Only chats with unread messages.", json!({"default": false})),
-                "network": prop("string", "Only this network, e.g. whatsapp, instagram, imessage, sms, discord, linkedin.", json!({})),
-                "source": prop("string", "Only Beeper-bridged chats or only the Messages app.", json!({"enum": ["all", "beeper", "imessage"], "default": "all"})),
+                "network": prop("string", "Only this network, e.g. whatsapp, instagram, imessage, sms, discord, linkedin, telegram, slack, teams, googlechat.", json!({})),
+                "source": prop("string", "Only Beeper-bridged chats, only the Messages app, or only one platform (built-in and Beeper-bridged chats of it).", json!({"enum": ["all", "beeper", "imessage", "telegram", "slack", "teams", "googlechat"], "default": "all"})),
                 "limit": limit(25, 100),
             }),
             &[],
