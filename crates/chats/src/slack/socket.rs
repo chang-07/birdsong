@@ -153,3 +153,18 @@ pub async fn listen(app: SlackClient, tx: UnboundedSender<Event>) {
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
+
+#[cfg(test)]
+mod live {
+    /// Checks the Socket Mode TLS setup (rustls, ring, webpki roots) against
+    /// a public WebSocket server. Needs the network, so it is ignored by
+    /// default: `cargo test -p birdsong-chats -- --ignored tls_reaches`.
+    #[tokio::test]
+    #[ignore]
+    async fn tls_reaches_a_public_websocket() {
+        let connector = tokio_tungstenite::Connector::Rustls(super::tls().unwrap());
+        let connect = tokio_tungstenite::connect_async_tls_with_config("wss://ws.postman-echo.com/raw", None, false, Some(connector));
+        let (ws, _) = tokio::time::timeout(std::time::Duration::from_secs(20), connect).await.unwrap().unwrap();
+        drop(ws);
+    }
+}
