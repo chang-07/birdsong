@@ -697,15 +697,19 @@ dependencies = [
  "anyhow",
  "async-trait",
  "birdsong-core",
+ "birdsong-mail",
  "chrono",
  "grammers-client",
  "grammers-session",
  "parking_lot",
+ "regex",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

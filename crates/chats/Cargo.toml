@@ -15,6 +15,11 @@ tracing.workspace = true
 parking_lot.workspace = true
 grammers-client = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+regex.workspace = true
+# Teams: Microsoft sign-in (OAuth client, token refresh, app registration) is shared with Outlook mail.
+birdsong-mail = { path = "../mail" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
