@@ -521,6 +521,9 @@ impl Setup {
         if choice == Choice::AppleMail {
             self.mail_access = applemail_access();
         }
+        if matches!(choice, Choice::Imessage | Choice::AppleMail) {
+            self.watch_access(choice, cx);
+        }
         self.chat_panel = None;
         self._chat_sub = None;
         if let Some(panel) = crate::chat_setup::Panel::new(choice, self.rt.clone(), window, cx) {
@@ -545,6 +548,38 @@ impl Setup {
             i.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
+    }
+
+    /// Re-checks access once a second while the iMessage or Apple Mail form is
+    /// open, so it turns green as soon as Full Disk Access is on.
+    fn watch_access(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let job = self.job;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ok = cx
+                    .background_executor()
+                    .spawn(async move { if choice == Choice::Imessage { birdsong_local::imessage::has_access() } else { applemail_access() } })
+                    .await;
+                let live = this
+                    .update(cx, |this, cx| {
+                        if this.job != job {
+                            return false;
+                        }
+                        let slot = if choice == Choice::Imessage { &mut this.imessage_access } else { &mut this.mail_access };
+                        if *slot != ok {
+                            *slot = ok;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !live {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
@@ -1238,16 +1273,12 @@ impl Setup {
                     .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(if access {
                         "Birdsong can read Apple Mail"
                     } else {
-                        "Can't read Mail yet: Full Disk Access is off or Mail has no accounts"
+                        "Waiting: Full Disk Access is off, or Mail has no accounts yet"
                     }))
                     .when(!access, |d| {
                         d.child(button(t, "mail-fda-open", "Open Settings", Kind::Ghost, false, |_, _, cx| {
-                            cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
                         }))
-                        .child(button(t, "mail-fda-check", "Check again", Kind::Ghost, false, cx.listener(|this, _, _, cx| {
-                            this.mail_access = applemail_access();
-                            cx.notify();
-                        })))
                     }),
             )
             .child(wide(button(t, "mail-connect", "Connect Apple Mail", Kind::Primary, !access, cx.listener(|this, _, _, cx| {
@@ -1273,7 +1304,7 @@ impl Setup {
                     .gap(px(8.))
                     .child(step_row(t, 1, "Sign in to Messages with your Apple ID on this Mac."))
                     .child(step_row(t, 2, "Give Birdsong Full Disk Access so it can read the Messages database."))
-                    .child(step_row(t, 3, "Come back here and press Check again.")),
+                    .child(step_row(t, 3, "Come back here. This form checks by itself and turns green.")),
             )
             .child(
                 div()
@@ -1289,16 +1320,12 @@ impl Setup {
                             .flex_1()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(if access { "Birdsong can read Messages" } else { "Full Disk Access is off" }),
+                            .child(if access { "Birdsong can read Messages" } else { "Waiting for Full Disk Access…" }),
                     )
                     .when(!access, |d| {
                         d.child(button(t, "fda-open", "Open Settings", Kind::Ghost, false, |_, _, cx| {
-                            cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
                         }))
-                        .child(button(t, "fda-check", "Check again", Kind::Ghost, false, cx.listener(|this, _, _, cx| {
-                            this.imessage_access = birdsong_local::imessage::has_access();
-                            cx.notify();
-                        })))
                     }),
             )
             .child(wide(button(t, "imsg-connect", "Connect iMessage", Kind::Primary, !access, cx.listener(|this, _, _, cx| {

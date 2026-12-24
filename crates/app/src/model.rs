@@ -89,6 +89,9 @@ pub struct Model {
     pub search: String,
     pub hits: Vec<SearchHit>,
     pub statuses: Vec<AccountStatus>,
+    /// Accounts that cannot read their data because Full Disk Access is off.
+    /// Empty when access is on or no account needs it.
+    pub disk_access_missing: Vec<&'static str>,
     pub outbox: Vec<OutboxItem>,
     pub sidebar_hidden: bool,
     pub outbox_open: bool,
@@ -191,10 +194,61 @@ impl Model {
             loaded: false,
             space_selection: std::collections::HashMap::new(),
             reselect: false,
+            disk_access_missing: Vec::new(),
         };
         m.reload(cx);
         m.load_outbox(cx);
+        if std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_none() {
+            Self::watch_disk_access(cx);
+        }
         m
+    }
+
+    /// Checks Full Disk Access at launch and every 15 seconds after. macOS can
+    /// turn it off without telling anyone (a new bundle id or signature does),
+    /// and then iMessage and Apple Mail stop silently. When access comes back,
+    /// their connectors restart at once instead of waiting out their backoff.
+    fn watch_disk_access(cx: &mut Context<Self>) {
+        use birdsong_local::disk_access;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (missing, ids) = cx
+                    .background_executor()
+                    .spawn(async {
+                        let accounts = birdsong_core::Configuration::load(&birdsong_core::paths::config())
+                            .map(|c| c.accounts)
+                            .unwrap_or_default();
+                        let missing =
+                            if disk_access::needed(&accounts) && !disk_access::granted() { disk_access::affected(&accounts) } else { Vec::new() };
+                        let ids: Vec<String> = accounts
+                            .iter()
+                            .filter(|a| matches!(a.kind, birdsong_core::ConfigKind::Imessage | birdsong_core::ConfigKind::Applemail))
+                            .map(|a| a.id.clone())
+                            .collect();
+                        (missing, ids)
+                    })
+                    .await;
+                if this.update(cx, |m, cx| m.set_disk_access(missing, &ids, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(15)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn set_disk_access(&mut self, missing: Vec<&'static str>, ids: &[String], cx: &mut Context<Self>) {
+        if missing == self.disk_access_missing {
+            return;
+        }
+        let restored = !self.disk_access_missing.is_empty() && missing.is_empty();
+        self.disk_access_missing = missing;
+        if restored {
+            for id in ids {
+                self.engine.restart(id);
+            }
+        }
+        cx.notify();
     }
 
     pub fn is_loaded(&self) -> bool {

@@ -7,18 +7,24 @@ use gpui_kit::*;
 #[allow(unused_imports)]
 use crate::zoom::px;
 
-use crate::accounts::{AccountsUi, Kind, button, wide};
+use crate::accounts::{AccountsUi, Kind, button, step_row, wide};
 use crate::setup::Choice;
 use crate::theme::{Theme, hex};
 
 const EMAIL: [Choice; 6] = [Choice::AppleMail, Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
 const CHATS: [Choice; 6] = [Choice::Imessage, Choice::Telegram, Choice::Slack, Choice::Teams, Choice::GoogleChat, Choice::Beeper];
 
+pub const WELCOME: usize = 0;
+pub const ACCESS: usize = 1;
+pub const CONNECT: usize = 2;
+pub const FINISH: usize = 3;
+
 #[derive(Clone)]
 pub struct Onboarding {
     pub step: usize,
     pub claude_ready: bool,
     pub calendar_granted: bool,
+    pub disk_access: bool,
 }
 
 /// Same lookup the assistant uses, so "ready" here means the assistant can actually run.
@@ -47,21 +53,23 @@ pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
 
 impl Onboarding {
     pub fn new(step: usize) -> Self {
-        let mut o = Self { step: step.min(2), claude_ready: false, calendar_granted: false };
+        let mut o = Self { step: step.min(FINISH), claude_ready: false, calendar_granted: false, disk_access: false };
         o.refresh();
         o
     }
 
     pub fn refresh(&mut self) {
         self.claude_ready = claude_path().is_some();
+        self.disk_access = birdsong_local::disk_access::granted();
         self.calendar_granted =
             self.calendar_granted || birdsong_local::calendar::access() == birdsong_local::CalendarAccess::Granted;
     }
 
     pub fn render(&self, t: &Theme, accounts: &[AccountConfig], _: &mut Window, cx: &mut Context<AccountsUi>) -> AnyElement {
         let body = match self.step {
-            0 => self.welcome(t, cx).into_any_element(),
-            1 => self.connect(t, accounts, cx).into_any_element(),
+            WELCOME => self.welcome(t, cx).into_any_element(),
+            ACCESS => self.access(t, cx).into_any_element(),
+            CONNECT => self.connect(t, accounts, cx).into_any_element(),
             _ => self.finish(t, cx).into_any_element(),
         };
         div()
@@ -101,8 +109,65 @@ impl Onboarding {
                     .child("Nothing ever sends until you approve it."),
             )
             .child(div().pt(px(10.)).w(px(220.)).child(wide(button(t, "ob-start", "Get started", Kind::Primary, false, cx.listener(
-                |this, _, _, cx| this.set_step(1, cx),
+                |this, _, _, cx| this.set_step(ACCESS, cx),
             )))))
+    }
+
+    /// Full Disk Access, as a guided step. The page checks every second (see
+    /// `AccountsUi::watch_disk_access`), so it turns green on its own once the
+    /// switch in System Settings is on.
+    fn access(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+        let on = self.disk_access;
+        Self::panel(t, 560.)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Let Birdsong read Messages and Mail"))
+                    .child(div().text_size(px(13.5)).text_color(t.text2).child(
+                        "iMessage and Apple Mail keep their data in protected folders. macOS lets Birdsong read them only with Full Disk Access. Birdsong reads them on this Mac and uploads nothing.",
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(t.hover)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(step_row(t, 1, "Click Open Settings below."))
+                    .child(step_row(t, 2, "Turn on the switch next to Birdsong. If Birdsong is not in the list, click +, then choose Birdsong in Applications."))
+                    .child(step_row(t, 3, "If macOS asks to quit and reopen Birdsong, click Quit & Reopen. This page then shows a check mark.")),
+            )
+            .child(check_row(
+                t,
+                on,
+                if on { "Full Disk Access is on" } else { "Waiting for Full Disk Access…" },
+                if on {
+                    "Birdsong can read iMessage and Apple Mail. It checks again each time it runs and tells you if access stops."
+                } else {
+                    "This page checks by itself. You do not need to press anything after you turn on the switch."
+                },
+                None,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(button(t, "ob-access-skip", if on { "Back" } else { "Skip: I don't use iMessage or Apple Mail" }, Kind::Ghost, false, cx.listener(
+                        move |this, _, _, cx| this.set_step(if on { WELCOME } else { CONNECT }, cx),
+                    )))
+                    .child(div().flex_1())
+                    .child(div().w(px(170.)).child(if on {
+                        wide(button(t, "ob-access-next", "Continue", Kind::Primary, false, cx.listener(|this, _, _, cx| this.set_step(CONNECT, cx))))
+                    } else {
+                        wide(button(t, "ob-access-open", "Open Settings", Kind::Primary, false, |_, _, cx| {
+                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
+                        }))
+                    })),
+            )
     }
 
     fn panel(t: &Theme, width: f32) -> Div {
@@ -159,10 +224,10 @@ impl Onboarding {
                 div()
                     .flex()
                     .items_center()
-                    .child(button(t, "ob-skip", "Skip for now", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(2, cx))))
+                    .child(button(t, "ob-skip", "Skip for now", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(FINISH, cx))))
                     .child(div().flex_1())
                     .child(div().w(px(160.)).child(wide(button(t, "ob-continue", "Continue", Kind::Primary, none, cx.listener(
-                        |this, _, _, cx| this.set_step(2, cx),
+                        |this, _, _, cx| this.set_step(FINISH, cx),
                     ))))),
             )
     }
@@ -203,7 +268,7 @@ impl Onboarding {
                 div()
                     .flex()
                     .items_center()
-                    .child(button(t, "ob-back", "Back", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(1, cx))))
+                    .child(button(t, "ob-back", "Back", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(CONNECT, cx))))
                     .child(div().flex_1())
                     .child(div().w(px(180.)).child(wide(button(t, "ob-open", "Open Birdsong", Kind::Primary, false, cx.listener(
                         |this, _, w, cx| this.finish_onboarding(w, cx),
@@ -212,7 +277,7 @@ impl Onboarding {
     }
 
     fn dots(&self, t: &Theme) -> impl IntoElement {
-        div().pb(px(24.)).flex().justify_center().gap(px(6.)).children((0..3).map(|i| {
+        div().pb(px(24.)).flex().justify_center().gap(px(6.)).children((0..=FINISH).map(|i| {
             let on = i == self.step;
             div().h(px(6.)).w(px(if on { 18. } else { 6. })).rounded_full().bg(if on { t.text } else { t.border })
         }))
@@ -330,6 +395,6 @@ mod tests {
 
     #[test]
     fn step_is_clamped() {
-        assert_eq!(Onboarding::new(9).step, 2);
+        assert_eq!(Onboarding::new(9).step, super::FINISH);
     }
 }

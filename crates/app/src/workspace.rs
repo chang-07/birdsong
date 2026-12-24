@@ -691,7 +691,7 @@ impl Workspace {
                 self.search.update(cx, |s, cx| s.focus(window, cx));
             }
             Command::Accounts => self.accounts.update(cx, |a, cx| a.open_accounts(window, cx)),
-            Command::Connect => self.accounts.update(cx, |a, cx| a.show_onboarding(1, window, cx)),
+            Command::Connect => self.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::CONNECT, window, cx)),
             Command::Shortcuts => crate::shortcuts::open(cx),
             Command::Summarize => crate::assistant::toggle_summary(&self.model, cx),
             Command::SuggestReply => crate::assistant::suggest_reply(&self.model, cx),
@@ -832,9 +832,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::keymap::PrevSection, w, cx| this.cycle_section(-1, w, cx)))
             .map(|d| crate::assistant::on_actions(d, self.model.clone()))
             .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
-            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(0, w, cx))))
+            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::WELCOME, w, cx))))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
-            .child(div().flex_1().h_full().min_w_0().child(body))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(self.disk_access_banner(&t, cx))
+                    .child(div().flex_1().min_h_0().child(body)),
+            )
             .when(outbox_open, |d| d.child(self.render_outbox(&t, window, cx)))
             .when_some(self.palette.clone(), |d, p| {
                 d.child(
@@ -911,6 +920,45 @@ impl Workspace {
         )
         .absolute()
         .size_0()
+    }
+
+    /// Stays until Full Disk Access is back on; `Model::watch_disk_access` clears it.
+    fn disk_access_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let missing = &self.model.read(cx).disk_access_missing;
+        if missing.is_empty() {
+            return None;
+        }
+        let text = format!("{} can't update: Full Disk Access is off for Birdsong.", missing.join(" and "));
+        Some(
+            div()
+                .id("disk-access-banner")
+                .flex_none()
+                .px(px(14.))
+                .py(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .bg(t.destructive.opacity(0.12))
+                .border_b_1()
+                .border_color(t.destructive.opacity(0.3))
+                .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text).child(text))
+                .child(
+                    div()
+                        .id("disk-access-open")
+                        .px(px(10.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(t.primary)
+                        .text_color(t.primary_fg)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .child("Open Settings")
+                        .on_click(|_, _, cx| cx.open_url(birdsong_local::disk_access::SETTINGS_URL)),
+                ),
+        )
     }
 
     fn render_banner(&self, t: &Theme, text: String, error: bool, cx: &mut Context<Self>) -> impl IntoElement {

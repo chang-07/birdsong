@@ -6,6 +6,7 @@ pub mod calendar_join;
 pub mod calendar_links;
 pub mod contacts;
 pub mod demo;
+pub mod disk_access;
 pub mod emoji;
 pub mod fold;
 pub mod imessage;
