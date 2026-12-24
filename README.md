@@ -14,6 +14,9 @@ It is a Rust workspace with a GPUI front end. It began as a Swift app called Omn
 | Beeper | Talks to Beeper Desktop's local API (`localhost:23373`) with an access token you create in Beeper's developer settings. Reaches WhatsApp, Instagram, Messenger, LinkedIn, Signal and the other networks Beeper bridges. |
 | Matrix | Any homeserver, with end-to-end encryption. |
 | Telegram | Telegram's own client API (MTProto, through the pure-Rust `grammers` crates). Register a free app at [my.telegram.org](https://my.telegram.org/apps) once and paste its api_id and api_hash, then sign in with your phone number, the login code and your two-step password if you have one. Syncs private chats, groups and channels: the last 30 days (up to 50 messages a chat) first, then live. The session is kept in the secrets folder, never in config.json. |
+| Slack | The Slack Web API with a user token. Create a small internal Slack app from the manifest the setup panel copies, install it, and paste its User OAuth Token (`xoxp-`). An optional app-level token (`xapp-`) turns on live updates through Socket Mode; without it Birdsong polls. One workspace is one account. See `crates/chats/src/slack/README.md`. |
+| Microsoft Teams | Microsoft Graph, with the same app registration as Outlook mail plus the Graph permissions Chat.ReadWrite and User.Read. Work or school accounts only; Microsoft does not offer Teams chats of personal accounts to apps. Covers 1:1, group and meeting chats, not channels. |
+| Google Chat | The Google Chat API, with the same Google client as Gmail. Google Workspace accounts only. The Cloud project needs the Google Chat API turned on and a Chat app configured; the setup panel lists the steps. |
 | Calendar | The Calendar app, Google Calendar, or Outlook. Read-only. |
 | Demo | Two accounts with scripted messages, for trying the app without credentials. |
 
