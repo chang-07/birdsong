@@ -98,5 +98,5 @@ Some workspaces need an admin to approve new apps.
 ## Tokens
 
 Stored with `birdsong_core::secrets`: the user token under
-`Purpose::MatrixToken` and the app-level token under `Purpose::Matrix`, so
+`Purpose::ChatToken` and the app-level token under `Purpose::ChatAppToken`, so
 removing the account deletes both.

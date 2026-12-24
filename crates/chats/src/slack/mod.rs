@@ -16,7 +16,7 @@
 //! Replying to a message in Birdsong replies in its Slack thread.
 //!
 //! Tokens are kept in `birdsong_core::secrets`: the user token under
-//! `Purpose::MatrixToken` and the app-level token under `Purpose::Matrix`,
+//! `Purpose::ChatToken` and the app-level token under `Purpose::ChatAppToken`,
 //! so `secrets::delete_all` removes both with the account.
 
 pub mod api;
@@ -217,11 +217,11 @@ impl Drop for AbortOnDrop {
 }
 
 pub fn connector(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
-    let token = secrets::get_for(&config.id, Purpose::MatrixToken)
+    let token = secrets::get_for(&config.id, Purpose::ChatToken)
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
         .ok_or_else(|| anyhow::anyhow!("No Slack token is saved for \"{}\". Remove the account and set it up again.", config.label))?;
-    let app = secrets::get_for(&config.id, Purpose::Matrix).map(|t| t.trim().to_string()).filter(|t| t.starts_with("xapp-"));
+    let app = secrets::get_for(&config.id, Purpose::ChatAppToken).map(|t| t.trim().to_string()).filter(|t| t.starts_with("xapp-"));
     let client = SlackClient::new(&token);
     let app = app.map(|t| SlackClient::new(&t));
     Ok(Arc::new(SlackConnector::new(config.account(), client, app, Options::from_config(config))))
@@ -971,12 +971,12 @@ pub fn account_config(ws: &Workspace) -> AccountConfig {
 
 /// Saves the tokens for an account; an empty app token removes an old one.
 pub fn save_tokens(account_id: &str, user_token: &str, app_token: Option<&str>) -> anyhow::Result<()> {
-    secrets::set(&secrets::key(account_id, Purpose::MatrixToken), user_token.trim())
+    secrets::set(&secrets::key(account_id, Purpose::ChatToken), user_token.trim())
         .map_err(|e| anyhow::anyhow!("could not save the Slack token: {e}"))?;
     match app_token.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(t) => secrets::set(&secrets::key(account_id, Purpose::Matrix), t)
+        Some(t) => secrets::set(&secrets::key(account_id, Purpose::ChatAppToken), t)
             .map_err(|e| anyhow::anyhow!("could not save the Slack app-level token: {e}"))?,
-        None => secrets::delete(&secrets::key(account_id, Purpose::Matrix)),
+        None => secrets::delete(&secrets::key(account_id, Purpose::ChatAppToken)),
     }
     Ok(())
 }

@@ -4,8 +4,7 @@
 //! the update state (so missed messages arrive after a restart) and cached
 //! peers (so a reply can reach a chat before the dialog list loads again). It
 //! is one JSON file, mode 0600, stored under the account's
-//! `Purpose::MatrixToken` secret, the slot Birdsong uses for a chat account's
-//! session token, so removing the account deletes it.
+//! `Purpose::ChatSession` secret, so removing the account deletes it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -58,7 +57,7 @@ struct State {
 pub struct FileSession(Mutex<State>);
 
 pub fn secret_key(account_id: &str) -> String {
-    birdsong_core::secrets::key(account_id, birdsong_core::secrets::Purpose::MatrixToken)
+    birdsong_core::secrets::key(account_id, birdsong_core::secrets::Purpose::ChatSession)
 }
 
 impl FileSession {

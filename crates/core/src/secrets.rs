@@ -12,10 +12,16 @@ pub enum Purpose {
     OauthRefresh,
     OauthClientSecret,
     BackupKey,
+    /// A chat platform's saved session (Telegram's auth key and state).
+    ChatSession,
+    /// A chat platform's user token (Slack `xoxp-`).
+    ChatToken,
+    /// A chat platform's app-level token (Slack `xapp-`, for Socket Mode).
+    ChatAppToken,
 }
 
 impl Purpose {
-    pub const ALL: [Purpose; 7] = [
+    pub const ALL: [Purpose; 10] = [
         Self::Imap,
         Self::Smtp,
         Self::Matrix,
@@ -23,6 +29,9 @@ impl Purpose {
         Self::OauthRefresh,
         Self::OauthClientSecret,
         Self::BackupKey,
+        Self::ChatSession,
+        Self::ChatToken,
+        Self::ChatAppToken,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -34,6 +43,9 @@ impl Purpose {
             Self::OauthRefresh => "oauth-refresh",
             Self::OauthClientSecret => "oauth-client-secret",
             Self::BackupKey => "backup-key",
+            Self::ChatSession => "chat-session",
+            Self::ChatToken => "chat-token",
+            Self::ChatAppToken => "chat-app-token",
         }
     }
 }
