@@ -242,6 +242,28 @@ fn stale_auto_drafts_are_deleted() {
 }
 
 #[test]
+fn untouched_chat_suggestions_expire_after_a_day() {
+    let s = store();
+    let now = now_millis();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", now - 60_000, "free friday?")).unwrap();
+    let c = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let draft = |by: &str| {
+        s.enqueue_draft(&Draft { account_id: "a".into(), conversation_id: c.id.clone(), body: "ya".into(), created_by: by.into(), ..Default::default() })
+            .unwrap()
+    };
+    let (auto, suggested, edited, cli) = (draft("auto-draft"), draft("agent-mcp"), draft("agent-mcp"), draft("cli"));
+    s.edit_draft(&edited.id, "ya friday works", "user").unwrap();
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 0, "fresh suggestions stay");
+    let old = now - crate::outbox::SUGGESTION_TTL - 1_000;
+    s.write(|c| Ok(c.execute("UPDATE outbox SET created_at = ?1", rusqlite::params![old])?)).unwrap();
+    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 2);
+    assert!(s.outbox_item(&auto.id).unwrap().is_none());
+    assert!(s.outbox_item(&suggested.id).unwrap().is_none());
+    assert!(s.outbox_item(&edited.id).unwrap().is_some(), "edited drafts are the user's now");
+    assert!(s.outbox_item(&cli.id).unwrap().is_some(), "only assistant suggestions expire");
+}
+
+#[test]
 fn a_draft_can_only_be_claimed_once() {
     let s = store();
     let item = s.enqueue_draft(&Draft { account_id: "a".into(), body: "hi".into(), ..Default::default() }).unwrap();
