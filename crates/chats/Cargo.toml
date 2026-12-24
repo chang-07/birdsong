@@ -13,6 +13,11 @@ async-trait.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
+thiserror.workspace = true
+# Google Chat reuses the Gmail OAuth client, loopback sign-in and token refresh.
+birdsong-mail = { path = "../mail" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+url = "2"
 
 [dev-dependencies]
 
