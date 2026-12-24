@@ -1,5 +1,6 @@
 pub mod args;
 pub mod beeper;
+pub mod builtin;
 pub mod calendar;
 pub mod cli;
 pub mod commands;
