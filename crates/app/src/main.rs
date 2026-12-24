@@ -24,6 +24,7 @@ mod migrate;
 mod model;
 mod moonrise;
 mod notify;
+mod chat_setup;
 mod onboarding;
 mod palette;
 mod pixels;
@@ -58,6 +59,7 @@ fn factory(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
         ConfigKind::Applemail => birdsong_mail::apple_mail(config),
         ConfigKind::Imessage | ConfigKind::Demo => birdsong_local::connector(config),
         ConfigKind::Matrix | ConfigKind::Beeper => birdsong_matrix::connector(config),
+        ConfigKind::Telegram | ConfigKind::Slack | ConfigKind::Teams | ConfigKind::Googlechat => birdsong_chats::connector(config),
     }
 }
 

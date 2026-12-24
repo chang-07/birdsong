@@ -12,7 +12,7 @@ use crate::setup::Choice;
 use crate::theme::{Theme, hex};
 
 const EMAIL: [Choice; 6] = [Choice::AppleMail, Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
-const CHATS: [Choice; 2] = [Choice::Beeper, Choice::Imessage];
+const CHATS: [Choice; 6] = [Choice::Imessage, Choice::Telegram, Choice::Slack, Choice::Teams, Choice::GoogleChat, Choice::Beeper];
 
 #[derive(Clone)]
 pub struct Onboarding {
@@ -37,6 +37,10 @@ pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
         Choice::Outlook => host(&|h| h == "outlook.office365.com"),
         Choice::Icloud => host(&|h| h.contains("mail.me.com")),
         Choice::Fastmail => host(&|h| h == "imap.fastmail.com"),
+        Choice::Telegram => accounts.iter().any(|a| a.kind == ConfigKind::Telegram),
+        Choice::Slack => accounts.iter().any(|a| a.kind == ConfigKind::Slack),
+        Choice::Teams => accounts.iter().any(|a| a.kind == ConfigKind::Teams),
+        Choice::GoogleChat => accounts.iter().any(|a| a.kind == ConfigKind::Googlechat),
         Choice::OtherEmail => false,
     }
 }

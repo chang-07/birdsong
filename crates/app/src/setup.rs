@@ -26,18 +26,26 @@ pub enum Choice {
     Beeper,
     Imessage,
     Matrix,
+    Telegram,
+    Slack,
+    Teams,
+    GoogleChat,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 9] = [
+    pub const ALL: [Choice; 13] = [
         Choice::Gmail,
         Choice::Outlook,
         Choice::Icloud,
         Choice::Fastmail,
         Choice::OtherEmail,
         Choice::AppleMail,
-        Choice::Beeper,
         Choice::Imessage,
+        Choice::Telegram,
+        Choice::Slack,
+        Choice::Teams,
+        Choice::GoogleChat,
+        Choice::Beeper,
         Choice::Matrix,
     ];
 
@@ -52,6 +60,10 @@ impl Choice {
             Self::Beeper => "beeper",
             Self::Imessage => "imessage",
             Self::Matrix => "matrix",
+            Self::Telegram => "telegram",
+            Self::Slack => "slack",
+            Self::Teams => "teams",
+            Self::GoogleChat => "googlechat",
         }
     }
 
@@ -66,6 +78,10 @@ impl Choice {
             Self::Matrix => "Matrix",
             Self::Beeper => "Beeper",
             Self::Imessage => "iMessage",
+            Self::Telegram => "Telegram",
+            Self::Slack => "Slack",
+            Self::Teams => "Microsoft Teams",
+            Self::GoogleChat => "Google Chat",
         }
     }
 
@@ -78,8 +94,12 @@ impl Choice {
             Self::OtherEmail => "Any IMAP provider, found automatically",
             Self::AppleMail => "Every account in Mail on this Mac, no sign-in",
             Self::Matrix => "matrix.org or your own homeserver",
-            Self::Beeper => "WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal…",
+            Self::Beeper => "More apps: WhatsApp, Instagram, Messenger, Discord, Signal…",
             Self::Imessage => "Messages on this Mac",
+            Self::Telegram => "Sign in with your phone number",
+            Self::Slack => "Your workspaces, DMs and channels",
+            Self::Teams => "Work or school Microsoft account",
+            Self::GoogleChat => "Google Workspace accounts",
         }
     }
 
@@ -91,6 +111,10 @@ impl Choice {
             Self::Beeper => "B",
             Self::Imessage => "i",
             Self::AppleMail => "✉",
+            Self::Telegram => "T",
+            Self::Slack => "#",
+            Self::Teams => "T",
+            Self::GoogleChat => "G",
         }
     }
 
@@ -105,6 +129,10 @@ impl Choice {
             Self::Beeper => "#7B61FF",
             Self::Imessage => "#34C759",
             Self::AppleMail => "#3B82F6",
+            Self::Telegram => "#2AABEE",
+            Self::Slack => "#611F69",
+            Self::Teams => "#5059C9",
+            Self::GoogleChat => "#00897B",
         }
     }
 
@@ -116,7 +144,7 @@ impl Choice {
             Self::Outlook => "you@outlook.com",
             Self::OtherEmail => "you@example.com",
             Self::Matrix => "@you:matrix.org",
-            Self::Beeper | Self::Imessage | Self::AppleMail => "",
+            Self::Beeper | Self::Imessage | Self::AppleMail | Self::Telegram | Self::Slack | Self::Teams | Self::GoogleChat => "",
         }
     }
 
@@ -126,7 +154,15 @@ impl Choice {
             Self::Icloud => Some("https://account.apple.com"),
             Self::Fastmail => Some("https://app.fastmail.com/settings/security/apppasswords"),
             Self::Outlook => Some("https://account.microsoft.com/security"),
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => None,
+            Self::OtherEmail
+            | Self::Matrix
+            | Self::Beeper
+            | Self::Imessage
+            | Self::AppleMail
+            | Self::Telegram
+            | Self::Slack
+            | Self::Teams
+            | Self::GoogleChat => None,
         }
     }
 
@@ -140,7 +176,15 @@ impl Choice {
             Self::Icloud => "icloud.com",
             Self::Fastmail => "fastmail.com",
             Self::Outlook => "outlook.com",
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => "example.com",
+            Self::OtherEmail
+            | Self::Matrix
+            | Self::Beeper
+            | Self::Imessage
+            | Self::AppleMail
+            | Self::Telegram
+            | Self::Slack
+            | Self::Teams
+            | Self::GoogleChat => "example.com",
         }
     }
 }
@@ -160,6 +204,8 @@ pub enum Flow {
     Beeper,
     Imessage,
     AppleMail,
+    /// A chat platform with its own setup panel in `chat_setup`.
+    Chat,
 }
 
 pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
@@ -169,6 +215,7 @@ pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
         Choice::Beeper => Flow::Beeper,
         Choice::Imessage => Flow::Imessage,
         Choice::AppleMail => Flow::AppleMail,
+        Choice::Telegram | Choice::Slack | Choice::Teams | Choice::GoogleChat => Flow::Chat,
         _ => Flow::Password,
     }
 }
@@ -373,6 +420,8 @@ pub struct Setup {
     connecting: bool,
     job: u64,
     status: Option<Status>,
+    chat_panel: Option<crate::chat_setup::Panel>,
+    _chat_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -431,6 +480,8 @@ impl Setup {
             connecting: false,
             job: 0,
             status: None,
+            chat_panel: None,
+            _chat_sub: None,
             _subs: subs,
         };
         if let Some(c) = initial {
@@ -469,6 +520,20 @@ impl Setup {
         }
         if choice == Choice::AppleMail {
             self.mail_access = applemail_access();
+        }
+        self.chat_panel = None;
+        self._chat_sub = None;
+        if let Some(panel) = crate::chat_setup::Panel::new(choice, self.rt.clone(), window, cx) {
+            self._chat_sub = Some(panel.subscribe(window, cx, move |this, ev, cx| match ev {
+                crate::chat_setup::ChatSetupEvent::Connected(config, message) => {
+                    let mut config = (**config).clone();
+                    if config.color.is_none() {
+                        config.color = Some(choice.color_hex().into());
+                    }
+                    this.succeed(config, message.clone(), cx);
+                }
+            }));
+            self.chat_panel = Some(panel);
         }
         let focus = match flow(choice, false) {
             Flow::Password => Some(self.f.address.clone()),
@@ -819,7 +884,7 @@ impl Setup {
         div().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(3.)).children(Choice::ALL.into_iter().flat_map(|c| {
             let heading = match c {
                 Choice::Gmail => Some("Email"),
-                Choice::Beeper => Some("Chats"),
+                Choice::Imessage => Some("Chats"),
                 _ => None,
             };
             let head = heading.map(|h| {
@@ -876,6 +941,7 @@ impl Setup {
             Flow::Imessage => self.render_imessage(t, cx),
             Flow::AppleMail => self.render_applemail(t, cx),
             Flow::Password => self.render_password(t, choice, cx),
+            Flow::Chat => self.chat_panel.clone().map_or_else(|| div().into_any_element(), |p| p.view().into_any_element()),
         };
         div()
             .p(px(18.))

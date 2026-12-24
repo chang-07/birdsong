@@ -21,6 +21,10 @@ pub enum ConfigKind {
     Beeper,
     Imessage,
     Applemail,
+    Telegram,
+    Slack,
+    Teams,
+    Googlechat,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,7 +84,13 @@ impl AccountConfig {
     pub fn account_kind(&self) -> AccountKind {
         match self.kind {
             ConfigKind::Imap | ConfigKind::Applemail => AccountKind::Email,
-            ConfigKind::Matrix | ConfigKind::Beeper | ConfigKind::Imessage => AccountKind::Matrix,
+            ConfigKind::Matrix
+            | ConfigKind::Beeper
+            | ConfigKind::Imessage
+            | ConfigKind::Telegram
+            | ConfigKind::Slack
+            | ConfigKind::Teams
+            | ConfigKind::Googlechat => AccountKind::Matrix,
             ConfigKind::Demo => self.presents_as.unwrap_or(AccountKind::Email),
         }
     }
