@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use crate::model::{Millis, now_millis};
 use crate::store::{Result, Store, StoreError};
 
+/// How long an untouched suggested chat reply stays in the outbox.
+pub const SUGGESTION_TTL: Millis = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutboxStatus {
@@ -147,17 +150,25 @@ impl Store {
         })
     }
 
+    /// Deletes suggested replies nobody wants any more: rejected auto-drafts, auto-drafts
+    /// that a newer message made out of date, and chat suggestions (auto-draft or
+    /// suggest-reply) that sat untouched for `SUGGESTION_TTL`. Edited drafts and email
+    /// drafts never expire by age.
     pub fn delete_stale_auto_drafts(&self) -> Result<usize> {
+        let cutoff = now_millis() - SUGGESTION_TTL;
         let n = self.write(|c| {
             Ok(c.execute(
                 "DELETE FROM outbox
-                 WHERE created_by = 'auto-draft'
-                   AND (status = 'rejected'
-                        OR (status = 'pending'
-                            AND EXISTS (SELECT 1 FROM messages m
-                                        WHERE m.conversation_id = outbox.conversation_id AND m.sent_at > outbox.created_at
-                                          AND (m.outbound = 1 OR outbox.edited_at IS NULL))))",
-                [],
+                 WHERE (created_by = 'auto-draft'
+                        AND (status = 'rejected'
+                             OR (status = 'pending'
+                                 AND EXISTS (SELECT 1 FROM messages m
+                                             WHERE m.conversation_id = outbox.conversation_id AND m.sent_at > outbox.created_at
+                                               AND (m.outbound = 1 OR outbox.edited_at IS NULL)))))
+                    OR (created_by IN ('auto-draft', 'agent-mcp')
+                        AND status = 'pending' AND edited_at IS NULL AND envelope IS NULL
+                        AND created_at < ?1)",
+                params![cutoff],
             )?)
         })?;
         if n > 0 {
