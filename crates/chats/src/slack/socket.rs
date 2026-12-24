@@ -155,6 +155,7 @@ pub async fn listen(app: SlackClient, tx: UnboundedSender<Event>) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod live {
     /// Checks the Socket Mode TLS setup (rustls, ring, webpki roots) against
     /// a public WebSocket server. Needs the network, so it is ignored by
