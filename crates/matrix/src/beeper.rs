@@ -82,6 +82,8 @@ pub struct BeeperChat {
     pub unread_count: Option<i64>,
     pub is_archived: Option<bool>,
     pub is_muted: Option<bool>,
+    /// The user marked the chat unread by hand; its read state is not imported.
+    pub is_marked_unread: Option<bool>,
     pub img_url: Option<String>,
     pub participants: Vec<BeeperUser>,
 }
@@ -113,6 +115,11 @@ pub struct BeeperMessage {
     pub text: Option<String>,
     pub is_sender: Option<bool>,
     pub is_unread: Option<bool>,
+    /// `TEXT`, `IMAGE`, … or `REACTION`; reactions also come in `reactions`.
+    pub kind: Option<String>,
+    pub is_deleted: Option<bool>,
+    pub is_hidden: Option<bool>,
+    pub edited_timestamp: Option<String>,
     pub attachments: Vec<BeeperAttachment>,
     pub linked_message_id: Option<String>,
     pub reactions: Vec<BeeperReaction>,
@@ -176,6 +183,7 @@ impl BeeperChat {
             unread_count: v.get("unreadCount").and_then(Value::as_i64),
             is_archived: b(v, "isArchived"),
             is_muted: b(v, "isMuted"),
+            is_marked_unread: b(v, "isMarkedUnread"),
             img_url: s(v, "imgURL"),
             participants: v
                 .get("participants")
@@ -211,6 +219,10 @@ impl BeeperMessage {
             text: s(v, "text"),
             is_sender: b(v, "isSender"),
             is_unread: b(v, "isUnread"),
+            kind: s(v, "type"),
+            is_deleted: b(v, "isDeleted"),
+            is_hidden: b(v, "isHidden"),
+            edited_timestamp: s(v, "editedTimestamp"),
             attachments: v
                 .get("attachments")
                 .and_then(Value::as_array)
@@ -508,6 +520,11 @@ pub struct Converted {
 }
 
 pub fn convert(msg: &BeeperMessage, chat: &BeeperChat, page: &[BeeperMessage], account: &Account) -> Option<Converted> {
+    // Hidden and deleted messages are not shown; a reaction is a message of its
+    // own in the API but is shown on its target, from that message's `reactions`.
+    if msg.is_hidden == Some(true) || msg.is_deleted == Some(true) || msg.kind.as_deref() == Some("REACTION") {
+        return None;
+    }
     let raw = msg.text.as_deref().unwrap_or("");
     if raw.is_empty() && msg.attachments.is_empty() {
         return None;
@@ -595,11 +612,17 @@ fn with_quoted_originals(ctx: &Context, account: &Account, page: &[BeeperMessage
 pub fn deliver_page(ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], account: &Account, repair: bool) -> anyhow::Result<()> {
     let lookup = with_quoted_originals(ctx, account, page);
     let converted: Vec<Converted> = page.iter().filter_map(|m| convert(m, chat, &lookup, account)).collect();
-    if repair {
-        for c in &converted {
-            if let Some(body) = &c.repair {
-                ctx.amend(&c.message.external_id, body);
-            }
+    // A message deleted (unsent) after it was stored goes, as a Matrix redaction does.
+    for m in page.iter().filter(|m| m.is_deleted == Some(true)) {
+        ctx.redact(&m.id);
+    }
+    let edited: HashSet<&str> = page.iter().filter(|m| m.edited_timestamp.is_some()).map(|m| m.id.as_str()).collect();
+    for c in &converted {
+        let id = c.message.external_id.as_str();
+        if edited.contains(id) {
+            ctx.amend(id, &c.message.body);
+        } else if repair && let Some(body) = &c.repair {
+            ctx.amend(id, body);
         }
     }
     let batch: Vec<IncomingMessage> = converted.iter().map(|c| c.message.clone()).collect();
@@ -641,12 +664,28 @@ struct CaughtUp {
 
 /// Marks a chat's stored messages read when Beeper reports it has no unread
 /// messages, after the user read it on another device. No receipt is sent.
-fn import_read(ctx: &Context, chat: &BeeperChat) {
-    if chat.unread_count != Some(0) {
+///
+/// Only messages up to the chat's last activity count, and none from
+/// `unread_from` on: the earliest message this poll read that Beeper itself
+/// still calls unread, which arrived after the chat list was taken. A chat
+/// marked unread by hand, or without a last activity, is left alone.
+pub(crate) fn import_read(ctx: &Context, chat: &BeeperChat, unread_from: Option<i64>) {
+    if chat.unread_count != Some(0) || chat.is_marked_unread == Some(true) {
         return;
     }
-    let until = parse_time(chat.last_activity.as_deref()).unwrap_or(i64::MAX);
+    let Some(mut until) = parse_time(chat.last_activity.as_deref()) else { return };
+    if let Some(first_unread) = unread_from {
+        until = until.min(first_unread.saturating_sub(1));
+    }
     readstate::mark_read_until(ctx, &chat.id, until);
+}
+
+/// The earliest inbound message of a page that Beeper reports unread.
+fn first_unread(page: &[BeeperMessage]) -> Option<i64> {
+    page.iter()
+        .filter(|m| m.is_unread == Some(true) && m.is_sender != Some(true))
+        .filter_map(|m| parse_time(m.timestamp.as_deref()))
+        .min()
 }
 
 fn cursor_key(chat_id: &str) -> String {
@@ -675,6 +714,9 @@ struct BeeperInner {
     people: Mutex<HashMap<String, HashSet<String>>>,
     ctx: Mutex<Option<Context>>,
     poll_failing: AtomicBool,
+    /// Per chat, the earliest message read since its last read-state import that
+    /// Beeper reports unread (see `import_read`).
+    unread_from: Mutex<HashMap<String, i64>>,
 }
 
 type Activity = (Option<String>, Option<i64>);
@@ -738,6 +780,7 @@ impl BeeperConnector {
                 people: Mutex::new(HashMap::new()),
                 ctx: Mutex::new(None),
                 poll_failing: AtomicBool::new(false),
+                unread_from: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -787,7 +830,7 @@ impl BeeperInner {
             gap_open = self.catch_up(ctx, chat).await?.is_some_and(|c| c.more);
         }
         self.register_people(chat, &page.items).await;
-        deliver_page(ctx, chat, &page.items, &self.account, true)?;
+        self.store_page(ctx, chat, &page.items, true)?;
         // While the gap is open the cursor stays inside it and the chat stays out
         // of `last_activity`, so the next poll reads on from there.
         if gap_open {
@@ -796,9 +839,25 @@ impl BeeperInner {
         if let Some(c) = &page.newest_cursor {
             ctx.set_cursor(&key, c);
         }
-        import_read(ctx, chat);
+        self.import_read(ctx, chat);
         self.last_activity.lock().insert(chat.id.clone(), activity(chat));
         Ok(())
+    }
+
+    /// `deliver_page`, noting the earliest message Beeper still reports unread.
+    fn store_page(&self, ctx: &Context, chat: &BeeperChat, page: &[BeeperMessage], repair: bool) -> anyhow::Result<()> {
+        deliver_page(ctx, chat, page, &self.account, repair)?;
+        if let Some(at) = first_unread(page) {
+            let mut from = self.unread_from.lock();
+            let slot = from.entry(chat.id.clone()).or_insert(at);
+            *slot = (*slot).min(at);
+        }
+        Ok(())
+    }
+
+    fn import_read(&self, ctx: &Context, chat: &BeeperChat) {
+        let unread_from = self.unread_from.lock().remove(&chat.id);
+        import_read(ctx, chat, unread_from);
     }
 
     fn reaches_stored(&self, ctx: &Context, page: &BeeperList<BeeperMessage>) -> bool {
@@ -819,7 +878,7 @@ impl BeeperInner {
     async fn latest(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
         let page = self.client.messages(&chat.id, None, None).await?;
         self.register_people(chat, &page.items).await;
-        deliver_page(ctx, chat, &page.items, &self.account, false)?;
+        self.store_page(ctx, chat, &page.items, false)?;
         if let Some(c) = &page.newest_cursor {
             ctx.set_cursor(&cursor_key(&chat.id), c);
         }
@@ -849,7 +908,7 @@ impl BeeperInner {
                 Err(e) => return Err(e),
             };
             self.register_people(chat, &page.items).await;
-            deliver_page(ctx, chat, &page.items, &self.account, false)?;
+            self.store_page(ctx, chat, &page.items, false)?;
             seen.extend(page.items.iter().map(|m| m.id.clone()));
             let next = page.newest_cursor.filter(|n| *n != cursor);
             if let Some(n) = &next {
@@ -900,7 +959,7 @@ impl BeeperInner {
         }
         .await;
         if matches!(done, Ok(true)) {
-            import_read(ctx, &chat);
+            self.import_read(ctx, &chat);
             self.last_activity.lock().insert(chat_id.to_string(), activity(&chat));
         }
         avatars::persist();
@@ -928,7 +987,7 @@ impl BeeperInner {
                 // A gap still open stays out of `last_activity`, so the next poll reads on.
                 Ok(Some(CaughtUp { more: true, .. })) | Err(_) => {}
                 Ok(_) => {
-                    import_read(ctx, chat);
+                    self.import_read(ctx, chat);
                     self.last_activity.lock().insert(chat.id.clone(), now);
                 }
             }

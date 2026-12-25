@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
+use ::core::prelude::v1::test;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -787,4 +788,45 @@ fn bench_scaled_chat_db_passes() {
     report("receipt-only change", runs);
     let r = Reader::with_contacts(&w.path, names());
     report("Reader::chats(60)", (0..7).map(|_| counted(|| r.chats(60).map(|c| c.len()))).collect());
+}
+
+#[test]
+fn edits_and_unsends_reach_stored_messages() {
+    let w = world();
+    w.fx.db
+        .execute_batch(
+            "ALTER TABLE message ADD COLUMN date_edited INTEGER DEFAULT 0;
+             ALTER TABLE message ADD COLUMN date_retracted INTEGER DEFAULT 0;",
+        )
+        .unwrap();
+    let c = connector(&w);
+    let (store, ctx, _rx) = harness();
+    c.sync_blocking(&ctx, 40).unwrap();
+    let body = |chat: &str, ext: &str| {
+        let conv = store.conversation_by_external("imessage-local", chat).unwrap().unwrap();
+        store.conversation(&conv.id).unwrap().unwrap().1.into_iter().find(|m| m.external_id == ext).map(|m| m.body)
+    };
+    assert_eq!(body("iMessage;-;+15550100001", "G-1").as_deref(), Some("hello from alpha"));
+
+    // An edit rewrites the row in place; the newest ROWID and unread count stay the same.
+    w.fx.db.execute("UPDATE message SET text = 'hello from alpha, edited', date_edited = ?1 WHERE guid = 'G-1'", [700_001_000 * NS]).unwrap();
+    // An unsend clears the text and sets date_retracted.
+    w.fx.db.execute("UPDATE message SET text = NULL, date_retracted = ?1 WHERE guid = 'G-5'", [700_001_000 * NS]).unwrap();
+    c.sync_blocking(&ctx, 20).unwrap();
+    assert_eq!(body("iMessage;-;+15550100001", "G-1").as_deref(), Some("hello from alpha, edited"));
+    assert_eq!(body("iMessage;+;chat000111", "G-5"), None, "an unsent message is removed");
+
+    // A second edit applies too; a pass with no new change applies nothing.
+    w.fx.db.execute("UPDATE message SET text = 'final', date_edited = ?1 WHERE guid = 'G-1'", [700_002_000 * NS]).unwrap();
+    c.sync_blocking(&ctx, 20).unwrap();
+    assert_eq!(body("iMessage;-;+15550100001", "G-1").as_deref(), Some("final"));
+}
+
+#[test]
+fn a_chat_db_without_edit_columns_is_read_as_before() {
+    let w = world();
+    let c = connector(&w);
+    let (store, ctx, _rx) = harness();
+    assert!(c.sync_blocking(&ctx, 40).unwrap() > 0);
+    assert!(store.conversation_by_external("imessage-local", "iMessage;-;+15550100001").unwrap().is_some());
 }

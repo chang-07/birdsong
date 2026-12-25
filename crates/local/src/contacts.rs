@@ -12,15 +12,48 @@ pub fn normalize_handle(handle: &str) -> String {
     digits.into_iter().skip(skip).collect()
 }
 
+/// The last 9 digits of a normalized phone key, or `None` for an email or a
+/// short code. A national number is often 9 digits after a trunk `0` or a
+/// country code (`06 12 34 56 78` and `+33 6 12 34 56 78`), so its 10-digit key
+/// differs by the leading digit while the last 9 match.
+pub fn phone_suffix(key: &str) -> Option<&str> {
+    if key.len() < 9 || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.get(key.len() - 9..)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ContactBook {
     pub names: HashMap<String, String>,
     pub photos: HashMap<String, Vec<u8>>,
+    /// Last 9 digits of each phone key to that key, for numbers written with a
+    /// different prefix (see `phone_suffix`).
+    by_suffix: HashMap<String, String>,
 }
 
 impl ContactBook {
     pub fn from_names(names: HashMap<String, String>) -> Self {
-        Self { names, photos: HashMap::new() }
+        let mut book = Self { names, ..Self::default() };
+        book.index();
+        book
+    }
+
+    fn index(&mut self) {
+        for key in self.names.keys().chain(self.photos.keys()) {
+            if let Some(suffix) = phone_suffix(key) {
+                self.by_suffix.entry(suffix.to_string()).or_insert_with(|| key.clone());
+            }
+        }
+    }
+
+    /// The key a handle is stored under: its own, or the phone key sharing its last 9 digits.
+    fn key(&self, handle: &str) -> String {
+        let key = normalize_handle(handle);
+        if self.names.contains_key(&key) || self.photos.contains_key(&key) {
+            return key;
+        }
+        phone_suffix(&key).and_then(|s| self.by_suffix.get(s)).cloned().unwrap_or(key)
     }
 
     pub fn default_root() -> PathBuf {
@@ -36,6 +69,7 @@ impl ContactBook {
                 book.absorb(&db);
             }
         }
+        book.index();
         book
     }
 
@@ -74,17 +108,33 @@ impl ContactBook {
     }
 
     pub fn name(&self, handle: &str) -> String {
-        self.names.get(&normalize_handle(handle)).cloned().unwrap_or_else(|| handle.to_string())
+        self.names.get(&self.key(handle)).cloned().unwrap_or_else(|| handle.to_string())
     }
 
     pub fn photo(&self, handle: &str) -> Option<&[u8]> {
-        self.photos.get(&normalize_handle(handle)).map(Vec::as_slice)
+        self.photos.get(&self.key(handle)).map(Vec::as_slice)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn nine_digit_national_numbers_match_with_or_without_prefix() {
+        let mut names = HashMap::new();
+        names.insert(normalize_handle("06 12 34 56 78"), "Test Paris".to_string());
+        names.insert(normalize_handle("612 345 679"), "Test Nine".to_string());
+        names.insert(normalize_handle("+1 (555) 010-2030"), "Test US".to_string());
+        let book = ContactBook::from_names(names);
+        assert_eq!(book.name("+33612345678"), "Test Paris");
+        assert_eq!(book.name("0033 6 12 34 56 79"), "Test Nine");
+        assert_eq!(book.name("+1 555 010 2030"), "Test US");
+        assert_eq!(book.name("+44 7700 900123"), "+44 7700 900123", "no match stays the handle");
+        assert_eq!(book.name("12345"), "12345", "short codes never match by suffix");
+        assert_eq!(phone_suffix("someone@example.com"), None);
+    }
 
     #[test]
     fn normalizes_like_swift() {

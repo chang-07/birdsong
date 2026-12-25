@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+use ::core::prelude::v1::test;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
@@ -2130,4 +2131,206 @@ async fn beeper_long_gap_fills_over_several_polls_and_survives_errors() {
     c.poll(&ctx).await;
     assert!(messages(&store, "beeper-gap", "!g:beeper.local").iter().all(|m| m.read), "read on another device means read here");
     assert!(!m.log.lock()[mark..].iter().any(|r| r.path.ends_with("/read")), "importing read state sends no receipt");
+}
+
+#[tokio::test]
+async fn a_newly_joined_room_reads_one_short_page_and_it_arrives_read() {
+    home();
+    let room = "!bigroom:example.org";
+    let m = mock(Arc::new(move |r: &Req| {
+        if r.path.contains("/sync") {
+            return ok(json!({"next_batch": "s1", "rooms": {"join": {room: {"timeline": {"limited": true, "prev_batch": "p0", "events": [text_event("$live", 10_000)]}}}}}));
+        }
+        if r.path.contains("/messages") {
+            // A room with endless history: every page is full and has a next page.
+            let n: u64 = from_token(&r.path).and_then(|t| t.strip_prefix('p').and_then(|n| n.parse().ok())).unwrap_or(0);
+            let chunk: Vec<Value> = (0..50).map(|i| text_event(&format!("$h{n}-{i}"), 9_000 - n * 100 - i)).collect();
+            return ok(json!({"chunk": chunk, "end": format!("p{}", n + 1)}));
+        }
+        ok(json!({}))
+    }))
+    .await;
+    let (ctx, store, _rx) = context("acct-newroom");
+    let c = connector("acct-newroom", &m.base);
+    ctx.set_cursor(keys::SINCE, "s0");
+    c.sync_for_tests(&ctx).await.unwrap();
+
+    let pages: Vec<Req> = m.log.lock().iter().filter(|r| r.path.contains("/messages")).cloned().collect();
+    assert_eq!(pages.len(), 1, "one page, not the whole history");
+    assert!(pages[0].path.contains("limit=50"), "{}", pages[0].path);
+    let stored = messages(&store, "acct-newroom", room);
+    assert_eq!(stored.len(), 51);
+    let unread: Vec<String> = stored.iter().filter(|m| !m.read).map(|m| m.external_id.clone()).collect();
+    assert_eq!(unread, ["$live"], "older history arrives read; the live event stays unread");
+    assert!(!ctx.cursor(keys::GAPS).unwrap_or_default().contains(room), "no gap is remembered for a new room");
+}
+
+#[tokio::test]
+async fn reactions_and_edits_that_arrive_before_their_target_apply_when_it_is_stored() {
+    home();
+    let (ctx, store, _rx) = context("acct-early");
+    let c = connector("acct-early", "http://127.0.0.1:9");
+    let room = "!early:example.org";
+    let sync = |events: Value| json!({"rooms": {"join": {room: {"timeline": {"events": events}}}}});
+    c.process_sync(&ctx, &sync(json!([
+        text_event("$other", 1),
+        {"type": "m.reaction", "event_id": "$r", "sender": ME, "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$late", "key": "🎉"}}},
+        {"type": "m.room.message", "event_id": "$e", "sender": "@ann:example.org", "origin_server_ts": 30, "content": {"msgtype": "m.text", "body": "* fixed", "m.new_content": {"msgtype": "m.text", "body": "fixed"}, "m.relates_to": {"rel_type": "m.replace", "event_id": "$late"}}}
+    ])))
+    .await;
+    assert_eq!(messages(&store, "acct-early", room).len(), 1, "the relations are not messages of their own");
+
+    // A later gap fill brings the target.
+    c.process_sync(&ctx, &sync(json!([text_event("$late", 20)]))).await;
+    let late = messages(&store, "acct-early", room).into_iter().find(|m| m.external_id == "$late").unwrap();
+    assert_eq!(late.body, "fixed");
+    assert_eq!(late.reactions, ["🎉"]);
+    assert!(store.ready_relations("acct-early", 10).unwrap().is_empty());
+}
+
+/// Encrypts each plaintext with one Megolm session: (room key export, encrypted events).
+fn megolm_events(room: &str, plaintexts: &[(&str, Value)]) -> (Value, Vec<Value>) {
+    use matrix_sdk_crypto::vodozemac::megolm::{GroupSession, InboundGroupSession, SessionConfig};
+    use matrix_sdk_crypto::vodozemac::{Curve25519SecretKey, Ed25519SecretKey};
+    let mut outbound = GroupSession::new(SessionConfig::version_1());
+    let mut inbound = InboundGroupSession::new(&outbound.session_key(), SessionConfig::version_1());
+    let sender_key = matrix_sdk_crypto::vodozemac::Curve25519PublicKey::from(&Curve25519SecretKey::new()).to_base64();
+    let export = json!({
+        "algorithm": "m.megolm.v1.aes-sha2",
+        "room_id": room,
+        "sender_key": sender_key,
+        "session_id": outbound.session_id(),
+        "session_key": inbound.export_at(0).unwrap().to_base64(),
+        "sender_claimed_keys": { "ed25519": Ed25519SecretKey::new().public_key().to_base64() },
+        "forwarding_curve25519_key_chain": []
+    });
+    let events = plaintexts
+        .iter()
+        .enumerate()
+        .map(|(i, (id, plain))| {
+            json!({
+                "type": "m.room.encrypted",
+                "event_id": id,
+                "sender": "@ann:example.org",
+                "origin_server_ts": 9_000 + i,
+                "room_id": room,
+                "content": {
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "sender_key": sender_key,
+                    "ciphertext": outbound.encrypt(plain.to_string()).to_base64(),
+                    "session_id": outbound.session_id(),
+                    "device_id": "ANNDEVICE"
+                }
+            })
+        })
+        .collect();
+    (export, events)
+}
+
+#[tokio::test]
+async fn a_locked_reaction_or_edit_applies_to_its_target_once_the_key_arrives() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path.contains("/keys/upload") {
+            return ok(json!({"one_time_key_counts": {"signed_curve25519": 50}}));
+        }
+        ok(json!({}))
+    }))
+    .await;
+    let (ctx, store, _rx) = context("acct-lockrel");
+    let room = "!lockrel:example.org";
+    let (export, events) = megolm_events(
+        room,
+        &[
+            ("$encreact", json!({"type": "m.reaction", "room_id": room, "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$t", "key": "👍"}}})),
+            ("$encedit", json!({"type": "m.room.message", "room_id": room, "content": {"msgtype": "m.text", "body": "* better", "m.new_content": {"msgtype": "m.text", "body": "better"}, "m.relates_to": {"rel_type": "m.replace", "event_id": "$t"}}})),
+        ],
+    );
+    secrets::set(&secrets::key("acct-lockrel", Purpose::MatrixToken), "tok").unwrap();
+    let c = Arc::new(connector("acct-lockrel", &m.base));
+    let _ = std::fs::remove_dir_all(c.crypto_directory());
+    std::fs::create_dir_all(c.crypto_directory()).unwrap();
+    std::fs::write(c.crypto_directory().join(keys::DEVICE_ID_FILE), "LOCKDEV").unwrap();
+    ctx.set_cursor(keys::OLM_RESET, "1");
+    run_until(&c, &ctx, || c.encryption_running()).await;
+    assert!(c.encryption_running());
+
+    let mut timeline = vec![text_event("$t", 100)];
+    timeline.extend(events);
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": timeline}}}}})).await;
+    assert_eq!(store.pending_decryption_count("acct-lockrel").unwrap(), 2);
+    assert_eq!(messages(&store, "acct-lockrel", room).len(), 3, "both locked events show as placeholders");
+
+    let key: matrix_sdk_crypto::olm::ExportedRoomKey = serde_json::from_value(export).unwrap();
+    let file = matrix_sdk_crypto::encrypt_room_key_export(&[key], "pw", 10).unwrap();
+    c.import_room_keys(file, "pw".into()).await.unwrap();
+
+    let stored = messages(&store, "acct-lockrel", room);
+    assert_eq!(stored.len(), 1, "the placeholders go away: {stored:?}");
+    assert_eq!(stored[0].external_id, "$t");
+    assert_eq!(stored[0].body, "better");
+    assert_eq!(stored[0].reactions, ["👍"]);
+    assert_eq!(store.pending_decryption_count("acct-lockrel").unwrap(), 0);
+    secrets::delete(&secrets::key("acct-lockrel", Purpose::MatrixToken));
+}
+
+fn beeper_msg(v: Value) -> beeper::BeeperMessage {
+    beeper::BeeperMessage::from_json(&v).unwrap()
+}
+
+#[tokio::test]
+async fn beeper_read_state_import_respects_marked_unread_late_messages_and_missing_activity() {
+    let (ctx, store, _rx) = context("beeper-reads");
+    let acct = beeper_account("beeper-reads");
+    let chat = |extra: Value| {
+        let mut v = json!({"id": "!r:beeper.local", "network": "signal", "title": "Quinn", "unreadCount": 0});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        beeper::BeeperChat::from_json(&v).unwrap()
+    };
+    let msg = |id: &str, minute: u32| beeper_msg(json!({"id": id, "senderID": "@q", "senderName": "Quinn", "timestamp": format!("2026-01-01T00:{minute:02}:00Z"), "text": id, "isUnread": true}));
+    let page = [msg("m1", 1), msg("m2", 2), msg("m3", 3)];
+    beeper::deliver_page(&ctx, &chat(json!({})), &page, &acct, false).unwrap();
+    let unread = || -> Vec<String> {
+        messages(&store, "beeper-reads", "!r:beeper.local").into_iter().filter(|m| !m.read).map(|m| m.external_id).collect()
+    };
+
+    beeper::import_read(&ctx, &chat(json!({})), None);
+    assert_eq!(unread(), ["m1", "m2", "m3"], "no lastActivity means no read marker, not 'everything'");
+
+    beeper::import_read(&ctx, &chat(json!({"lastActivity": "2026-01-01T00:59:00Z", "isMarkedUnread": true})), None);
+    assert_eq!(unread(), ["m1", "m2", "m3"], "a chat marked unread by hand stays unread");
+
+    // m3 came in after the chat list said "no unread", and Beeper still calls it unread.
+    let first_unread = beeper::parse_time(Some("2026-01-01T00:03:00Z"));
+    beeper::import_read(&ctx, &chat(json!({"lastActivity": "2026-01-01T00:59:00Z"})), first_unread);
+    assert_eq!(unread(), ["m3"]);
+
+    beeper::import_read(&ctx, &chat(json!({"lastActivity": "2026-01-01T00:02:30Z"})), None);
+    assert_eq!(unread(), ["m3"], "nothing after the chat's last activity is marked read");
+}
+
+#[tokio::test]
+async fn beeper_hidden_deleted_edited_and_reaction_messages() {
+    let (ctx, store, _rx) = context("beeper-flags");
+    let acct = beeper_account("beeper-flags");
+    let chat = beeper::BeeperChat::from_json(&json!({"id": "!f:beeper.local", "network": "signal", "title": "Quinn"})).unwrap();
+    let at = |minute: u32| format!("2026-01-01T00:{minute:02}:00Z");
+    let first = [
+        beeper_msg(json!({"id": "keep", "senderID": "@q", "timestamp": at(1), "text": "first draft"})),
+        beeper_msg(json!({"id": "gone", "senderID": "@q", "timestamp": at(2), "text": "oops"})),
+        beeper_msg(json!({"id": "hidden", "senderID": "@q", "timestamp": at(3), "text": "system noise", "isHidden": true})),
+        beeper_msg(json!({"id": "react", "senderID": "@q", "timestamp": at(4), "text": "👍", "type": "REACTION"})),
+    ];
+    beeper::deliver_page(&ctx, &chat, &first, &acct, false).unwrap();
+    let ids = || -> Vec<String> { messages(&store, "beeper-flags", "!f:beeper.local").into_iter().map(|m| m.external_id).collect() };
+    assert_eq!(ids(), ["keep", "gone"], "hidden messages and reaction messages are not shown");
+
+    let second = [
+        beeper_msg(json!({"id": "keep", "senderID": "@q", "timestamp": at(1), "text": "final text", "editedTimestamp": at(5)})),
+        beeper_msg(json!({"id": "gone", "senderID": "@q", "timestamp": at(2), "text": "", "isDeleted": true})),
+    ];
+    beeper::deliver_page(&ctx, &chat, &second, &acct, false).unwrap();
+    let stored = messages(&store, "beeper-flags", "!f:beeper.local");
+    assert_eq!(stored.len(), 1, "a deleted message is removed: {stored:?}");
+    assert_eq!(stored[0].body, "final text", "an edit replaces the text");
 }

@@ -73,6 +73,8 @@ pub struct Chat {
     pub kind: ChatKind,
     pub unread: i64,
     pub last: Millis,
+    /// The chat name WhatsApp stored (`ZPARTNERNAME`).
+    pub partner: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -104,6 +106,8 @@ pub struct Person {
 pub struct People {
     by_jid: HashMap<String, Person>,
     push: HashMap<String, String>,
+    /// Phone numbers (digits) of `@lid` chats whose stored chat name is the number.
+    partner_phones: HashMap<String, String>,
 }
 
 impl People {
@@ -129,10 +133,32 @@ impl People {
             .or_else(|| phone_of_jid(jid).map(|d| format!("+{d}")))
     }
 
+    /// Notes the number of an `@lid` chat whose chat name (`ZPARTNERNAME`) is a
+    /// `+digits` phone number: an `@lid` id carries no number of its own.
+    pub fn insert_partner_name(&mut self, jid: &str, partner: Option<&str>) {
+        if jid.ends_with("@lid")
+            && let Some(phone) = partner.and_then(partner_phone)
+        {
+            self.partner_phones.insert(jid.to_string(), phone);
+        }
+    }
+
     /// The phone number (digits) to open a 1:1 chat with, if WhatsApp knows it.
     pub fn phone(&self, jid: &str) -> Option<String> {
-        phone_of_jid(jid).or_else(|| self.by_jid.get(jid).and_then(|p| p.phone.clone()))
+        phone_of_jid(jid)
+            .or_else(|| self.by_jid.get(jid).and_then(|p| p.phone.clone()))
+            .or_else(|| self.partner_phones.get(jid).cloned())
     }
+}
+
+/// `+1 555-010-2030` → `15550102030`. Only a name that is a `+` and a phone
+/// number counts; a real name never does.
+pub fn partner_phone(name: &str) -> Option<String> {
+    let rest = name.trim().strip_prefix('+')?;
+    if !rest.chars().all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '(' | ')' | '.' | '\u{a0}')) {
+        return None;
+    }
+    digits(rest)
 }
 
 /// `15551234567@s.whatsapp.net` → `15551234567`. `@lid` and group ids carry no number.
@@ -175,6 +201,7 @@ pub fn chats(db: &Connection, people: &People, limit: i64) -> rusqlite::Result<V
             kind,
             unread: r.get::<_, Option<i64>>(4)?.unwrap_or(0).max(0),
             last: r.get::<_, Option<f64>>(5)?.map(apple_millis).unwrap_or(0),
+            partner,
         })
     })?;
     rows.collect()

@@ -18,6 +18,33 @@ pub const AVATAR_CAP: u64 = 100 * 1024 * 1024;
 pub const PREVIEW_CAP: u64 = 50 * 1024 * 1024;
 pub const THUMB_CAP: u64 = 256 * 1024 * 1024;
 pub const AVATAR_THUMB_CAP: u64 = 32 * 1024 * 1024;
+/// Images re-encoded to JPEG because the original format could not be drawn.
+pub const CONVERTED_CAP: u64 = 200 * 1024 * 1024;
+pub const PREVIEW_THUMB_CAP: u64 = 64 * 1024 * 1024;
+
+/// Every cache folder upkeep trims: (folder under the support dir, byte cap, names
+/// never deleted). Each cap counts only the files directly inside its folder, so
+/// every folder that holds files needs its own entry.
+pub const CACHES: [(&str, u64, &[&str]); 7] = [
+    ("media", MEDIA_CAP, &[]),
+    ("avatars", AVATAR_CAP, &[AVATAR_INDEX]),
+    ("link-previews", PREVIEW_CAP, &[]),
+    // Thumbnails and conversions are made from the files above and remade on demand.
+    ("media/thumbs", THUMB_CAP, &[]),
+    ("media/converted", CONVERTED_CAP, &[]),
+    ("avatars/thumbs", AVATAR_THUMB_CAP, &[]),
+    ("link-previews/thumbs", PREVIEW_THUMB_CAP, &[]),
+];
+
+/// Bytes in the cache folders, folder by folder, as upkeep counts them.
+pub fn cache_sizes(support: &Path) -> Vec<(&'static str, u64)> {
+    CACHES.iter().map(|(dir, _, _)| (*dir, dir_bytes(&support.join(dir)))).collect()
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    entries.flatten().filter_map(|e| fs::symlink_metadata(e.path()).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
 
 /// Directories Birdsong owns inside the support dir, created 0700 on startup.
 const CACHE_DIRS: [&str; 4] = ["media", "avatars", "requests", "link-previews"];
@@ -193,14 +220,7 @@ pub fn maintain(support: &Path) -> Evicted {
         tracing::warn!("could not tighten permissions in {}: {e}", support.display());
     }
     let mut all = Evicted::default();
-    for (dir, cap, keep) in [
-        ("media", MEDIA_CAP, &[][..]),
-        ("avatars", AVATAR_CAP, &[AVATAR_INDEX][..]),
-        ("link-previews", PREVIEW_CAP, &[][..]),
-        // Thumbnails are made from the files above and remade on demand.
-        ("media/thumbs", THUMB_CAP, &[][..]),
-        ("avatars/thumbs", AVATAR_THUMB_CAP, &[][..]),
-    ] {
+    for (dir, cap, keep) in CACHES {
         let e = evict_lru(&support.join(dir), cap, keep);
         all.files += e.files;
         all.bytes += e.bytes;
@@ -306,6 +326,7 @@ pub fn acquire_instance_lock(support: &Path) -> io::Result<Option<InstanceLock>>
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
+    use ::core::prelude::v1::test;
     use std::time::Duration;
 
     fn mode(p: &Path) -> u32 {
@@ -386,6 +407,26 @@ mod tests {
         file_at(&support.join("link-previews/a"), 10, 100);
         assert_eq!(maintain(support), Evicted::default());
         assert_eq!(mode(&support.join("link-previews")), 0o700);
+    }
+
+    #[test]
+    fn converted_images_and_preview_thumbs_are_counted_and_trimmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let support = tmp.path();
+        for d in ["media/converted", "link-previews/thumbs"] {
+            fs::create_dir_all(support.join(d)).unwrap();
+        }
+        file_at(&support.join("media/converted/a.jpg"), 100, 10);
+        file_at(&support.join("link-previews/thumbs/b.png"), 50, 10);
+        let sizes: HashMap<_, _> = cache_sizes(support).into_iter().collect();
+        assert_eq!(sizes.get("media/converted"), Some(&100));
+        assert_eq!(sizes.get("link-previews/thumbs"), Some(&50));
+        assert_eq!(sizes.get("media"), Some(&0), "a folder counts only its own files");
+
+        // Both folders are on the list upkeep trims.
+        let trimmed: Vec<&str> = CACHES.iter().map(|(d, _, _)| *d).collect();
+        assert!(trimmed.contains(&"media/converted") && trimmed.contains(&"link-previews/thumbs"));
+        assert_eq!(evict_lru(&support.join("media/converted"), 0, &[]), Evicted { files: 1, bytes: 100 });
     }
 
     #[test]

@@ -107,6 +107,14 @@ impl Context {
         }
     }
 
+    /// Marks a conversation's inbound messages sent at or before `until` read,
+    /// after the user read them on another device. No receipt is sent.
+    pub fn mark_read_until(&self, thread_key: &str, until: Millis) {
+        if let Ok(Some(c)) = self.store.mark_read_until(&self.account_id, thread_key, until) {
+            self.changed(Some(c));
+        }
+    }
+
     pub fn rename(&self, thread_key: &str, title: &str) {
         if self.store.rename_conversation(&self.account_id, thread_key, title).is_ok() {
             self.changed(None);

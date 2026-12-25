@@ -27,7 +27,24 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Other(String),
+    /// The database file is corrupt or is not a database. Nothing is deleted:
+    /// the message tells the user what to do with the file.
+    #[error(
+        "The Birdsong database is damaged: {0}. Quit Birdsong and restore {1} from a backup, \
+         or move it aside to start with an empty database. Birdsong did not delete anything."
+    )]
+    Damaged(String, String),
 }
+
+/// Rows deleted per transaction when an account is purged. Each chunk commits and
+/// releases the writer, so the CLI and MCP server wait at most one chunk.
+const PURGE_CHUNK: i64 = 2_000;
+/// The pause between purge chunks, long enough for a waiting connection's busy
+/// handler to take the lock.
+const PURGE_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
+/// How far ahead of now a message may be dated. A later date is clamped, so a
+/// wrong clock on the sender's side does not pin a thread to the top of the feed.
+const MAX_FUTURE_MS: Millis = 24 * 3600 * 1000;
 
 pub struct Store {
     pub(crate) writer: Mutex<Connection>,
@@ -36,25 +53,37 @@ pub struct Store {
 }
 
 const READERS: usize = 3;
+/// How long the app's connections wait for a lock another process holds.
+const APP_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_000);
+/// How long the CLI and MCP server wait for a lock the app holds.
+pub const TOOL_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const SCHEMA: &str = include_str!("schema.sql");
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path.as_ref(), READERS)
+        Self::open_with(path.as_ref(), READERS, APP_BUSY_TIMEOUT)
     }
 
     /// One connection and no reader pool, for short-lived or mostly idle processes
     /// such as the CLI and `birdsong mcp`, which run one query at a time. Every
     /// connection holds its own page cache, so the pool cost memory without
     /// buying them anything.
+    ///
+    /// These processes wait up to `TOOL_BUSY_TIMEOUT` for the lock: the app may be
+    /// in the middle of a long write, such as purging a removed account.
     pub fn open_single(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path.as_ref(), 0)
+        Self::open_with(path.as_ref(), 0, TOOL_BUSY_TIMEOUT)
     }
 
-    fn open_with(path: &Path, readers: usize) -> Result<Self> {
+    fn open_with(path: &Path, readers: usize, busy: std::time::Duration) -> Result<Self> {
+        Self::open_inner(path, readers, busy).map_err(|e| damaged(e, path))
+    }
+
+    fn open_inner(path: &Path, readers: usize, busy: std::time::Duration) -> Result<Self> {
         let writer = Connection::open(path)?;
         Self::configure(&writer)?;
+        writer.busy_timeout(busy)?;
         Self::configure_writer(&writer)?;
         Self::migrate(&writer)?;
         let readers = (0..readers)
@@ -64,6 +93,7 @@ impl Store {
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
                 )?;
                 Self::configure(&r)?;
+                r.busy_timeout(busy)?;
                 Ok(Mutex::new(r))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -107,7 +137,7 @@ impl Store {
                 |r| r.get(0),
             )?;
             if !exists {
-                c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"), [])?;
+                add_column(c, table, column, def)?;
             }
         }
         c.execute_batch("CREATE INDEX IF NOT EXISTS idx_msg_sent ON messages(sent_at);")?;
@@ -312,6 +342,7 @@ impl Store {
     }
 
     fn ingest_one(c: &Connection, account_id: &str, kind: AccountKind, m: &IncomingMessage) -> Result<Option<String>> {
+        let sent_at = clamp_sent_at(m.sent_at, now_millis());
         let conversation_id = Self::identifier(&[account_id, &m.thread_key]);
         let message_id = Self::identifier(&[account_id, &m.external_id]);
         let existing: Option<String> = c
@@ -339,7 +370,7 @@ impl Store {
             m.thread_key,
             m.thread_title,
             serde_json::to_string(&m.participants)?,
-            m.sent_at,
+            sent_at,
             refresh_title
         ])?;
 
@@ -366,7 +397,7 @@ impl Store {
             m.external_id,
             m.sender_name,
             m.sender_handle,
-            m.sent_at,
+            sent_at,
             m.subject,
             m.body,
             m.outbound,
@@ -380,7 +411,7 @@ impl Store {
 
         if m.outbound {
             c.prepare_cached("UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0 AND outbound = 0 AND sent_at <= ?2")?
-                .execute(params![conversation_id, m.sent_at])?;
+                .execute(params![conversation_id, sent_at])?;
         } else {
             c.prepare_cached("UPDATE conversations SET archived = 0 WHERE id = ?1")?.execute([&conversation_id])?;
         }
@@ -837,6 +868,73 @@ impl Store {
         })
     }
 
+    /// Marks every stored inbound message of one conversation sent at or before
+    /// `until` as read, in one statement. Returns the conversation id when a flag
+    /// changed.
+    pub fn mark_read_until(&self, account_id: &str, thread_key: &str, until: Millis) -> Result<Option<String>> {
+        self.write(|c| {
+            let Some(conv) = c
+                .prepare_cached("SELECT id FROM conversations WHERE account_id = ?1 AND external_id = ?2")?
+                .query_row([account_id, thread_key], |r| r.get::<_, String>(0))
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let n = c
+                .prepare_cached(
+                    "UPDATE messages SET read = 1 WHERE conversation_id = ?1 AND read = 0 AND outbound = 0 AND sent_at <= ?2",
+                )?
+                .execute(params![conv, until])?;
+            Ok((n > 0).then_some(conv))
+        })
+    }
+
+    /// Keeps a relation (a reaction or an edit) whose target is not stored yet, so
+    /// it can be applied once the target arrives. Relations older than 30 days
+    /// are dropped: their target is not coming.
+    pub fn remember_relation(
+        &self,
+        account_id: &str,
+        external_id: &str,
+        target_id: &str,
+        room_id: &str,
+        event_json: &str,
+    ) -> Result<()> {
+        let now = now_millis();
+        self.write(|c| {
+            c.prepare_cached("DELETE FROM pending_relations WHERE account_id = ?1 AND created_at < ?2")?
+                .execute(params![account_id, now - 30 * 24 * 3600 * 1000])?;
+            c.prepare_cached(
+                "INSERT INTO pending_relations (account_id, external_id, target_id, room_id, event_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(account_id, external_id) DO UPDATE SET event_json = excluded.event_json",
+            )?
+            .execute(params![account_id, external_id, target_id, room_id, event_json, now])?;
+            Ok(())
+        })
+    }
+
+    /// Kept relations whose target is now stored, oldest first: (relation id, room id, event JSON).
+    pub fn ready_relations(&self, account_id: &str, limit: i64) -> Result<Vec<(String, String, String)>> {
+        self.write(|c| {
+            let mut s = c.prepare_cached(
+                "SELECT p.external_id, p.room_id, p.event_json FROM pending_relations p
+                 WHERE p.account_id = ?1
+                   AND EXISTS (SELECT 1 FROM messages m WHERE m.account_id = ?1 AND m.external_id = p.target_id)
+                 ORDER BY p.created_at, p.rowid LIMIT ?2",
+            )?;
+            let rows = s.query_map(params![account_id, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn clear_relation(&self, account_id: &str, external_id: &str) -> Result<()> {
+        self.exec(
+            "DELETE FROM pending_relations WHERE account_id = ?1 AND external_id = ?2",
+            params![account_id, external_id],
+        )
+    }
+
     pub fn remove_message(&self, account_id: &str, external_id: &str) -> Result<Option<String>> {
         self.write(|c| {
             let conv: Option<String> = c
@@ -918,13 +1016,65 @@ impl Store {
     }
 
     pub fn delete_messages(&self, account_id: &str) -> Result<()> {
+        self.delete_rows_chunked(account_id, PURGE_CHUNK)?;
         self.write(|c| {
             let tx = c.transaction()?;
-            tx.execute("DELETE FROM messages WHERE account_id = ?1", [account_id])?;
-            tx.execute("DELETE FROM conversations WHERE account_id = ?1", [account_id])?;
             tx.execute("DELETE FROM pending_decryption WHERE account_id = ?1", [account_id])?;
+            tx.execute("DELETE FROM pending_relations WHERE account_id = ?1", [account_id])?;
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    /// Deletes an account's messages, then its conversations, `chunk` rows per
+    /// transaction. The writer lock is released and the thread pauses between
+    /// chunks, so other connections (the CLI, `birdsong mcp`) get the database in
+    /// between instead of failing with "database is locked". Returns the number of
+    /// transactions it took.
+    pub(crate) fn delete_rows_chunked(&self, account_id: &str, chunk: i64) -> Result<usize> {
+        let mut transactions = 0;
+        for sql in [
+            "DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?1 LIMIT ?2)",
+            "DELETE FROM conversations WHERE rowid IN (SELECT rowid FROM conversations WHERE account_id = ?1 LIMIT ?2)",
+        ] {
+            loop {
+                let deleted = self.write(|c| {
+                    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let n = tx.execute(sql, params![account_id, chunk.max(1)])?;
+                    tx.commit()?;
+                    Ok(n)
+                })?;
+                transactions += 1;
+                if i64::try_from(deleted).unwrap_or(i64::MAX) < chunk.max(1) {
+                    break;
+                }
+                std::thread::sleep(PURGE_PAUSE);
+            }
+        }
+        Ok(transactions)
+    }
+
+    /// Forgets the sync cursors and locked events of an account that has no stored
+    /// messages. A removed account's cursors can survive its purge (a connector
+    /// still running writes one after the delete), and an account added again with
+    /// the same id would then skip its history.
+    pub fn forget_stale_state(&self, account_id: &str) -> Result<bool> {
+        self.write(|c| {
+            let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let has_rows: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE account_id = ?1)
+                     OR EXISTS (SELECT 1 FROM conversations WHERE account_id = ?1)",
+                [account_id],
+                |r| r.get(0),
+            )?;
+            if has_rows {
+                return Ok(false);
+            }
+            let mut n = tx.execute("DELETE FROM sync_state WHERE account_id = ?1", [account_id])?;
+            n += tx.execute("DELETE FROM pending_decryption WHERE account_id = ?1", [account_id])?;
+            n += tx.execute("DELETE FROM pending_relations WHERE account_id = ?1", [account_id])?;
+            tx.commit()?;
+            Ok(n > 0)
         })
     }
 
@@ -944,10 +1094,15 @@ impl Store {
         })
     }
 
+    /// Deletes an account and everything stored for it. Messages and conversations
+    /// go first, in chunks (see `delete_rows_chunked`); the rest is small and goes
+    /// in one transaction.
     pub fn delete_account(&self, id: &str) -> Result<()> {
+        self.delete_rows_chunked(id, PURGE_CHUNK)?;
         self.write(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute("DELETE FROM sync_state WHERE account_id = ?1", [id])?;
+            tx.execute("DELETE FROM pending_relations WHERE account_id = ?1", [id])?;
             // audit_log has no account column: its rows name the draft's "network:title",
             // its title, or the send error. Drop the ones that match this account's drafts.
             tx.execute(
@@ -972,6 +1127,32 @@ impl Store {
             c.prepare_cached(sql)?.execute(p)?;
             Ok(())
         })
+    }
+}
+
+/// A message dated more than a day ahead is dated now plus a day.
+fn clamp_sent_at(sent_at: Millis, now: Millis) -> Millis {
+    sent_at.min(now.saturating_add(MAX_FUTURE_MS))
+}
+
+/// Adds a column. Another process that opened the same old database at the same
+/// moment may have added it first; that counts as success.
+pub(crate) fn add_column(c: &Connection, table: &str, column: &str, def: &str) -> Result<()> {
+    match c.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"), []) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Turns SQLite's "corrupt" and "not a database" errors into `StoreError::Damaged`.
+fn damaged(e: StoreError, path: &Path) -> StoreError {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match e {
+        StoreError::Sql(rusqlite::Error::SqliteFailure(f, detail)) if matches!(f.code, DatabaseCorrupt | NotADatabase) => {
+            StoreError::Damaged(detail.unwrap_or_else(|| f.to_string()), path.display().to_string())
+        }
+        other => other,
     }
 }
 
