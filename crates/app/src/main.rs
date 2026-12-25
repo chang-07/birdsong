@@ -1,3 +1,4 @@
+mod a11y;
 mod accounts;
 mod appearance;
 mod assistant;
@@ -48,6 +49,7 @@ use std::sync::Arc;
 
 use birdsong_core::{AccountConfig, ConfigKind, Connector, Engine, Store, paths, storage};
 use gpui_kit::*;
+use gpui_kit::component::input;
 
 /// Must match CFBundleIdentifier in Resources/Info.plist (a test checks).
 pub const BUNDLE_ID: &str = "work.chang.birdsong";
@@ -205,11 +207,20 @@ fn main() {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
+        components::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-+", keymap::ZoomIn, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("alt-cmd-h", HideOthers, None),
+            KeyBinding::new("cmd-m", Minimize, None),
         ]);
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &Minimize, cx| with_front_window(cx, |window| window.minimize_window()));
+        cx.on_action(|_: &Zoom, cx| with_front_window(cx, |window| window.zoom_window()));
         cx.on_action(|_: &Quit, cx| cx.quit());
         // Claude runs (and the MCP servers they start) must not outlive the app.
         cx.on_app_quit(|_| {
@@ -218,7 +229,26 @@ fn main() {
         })
         .detach();
         cx.on_action(|_: &logging::RevealLogs, _| logging::reveal());
-        cx.on_action(|_: &update::CheckForUpdates, cx| update::check_now(cx));
+        cx.on_action(|_: &update::CheckForUpdates, cx| {
+            // The result shows as a dialog on a window: open one if every window is closed.
+            if cx.windows().is_empty()
+                && let Some(model) = background::model(cx)
+            {
+                open_main_window(model, false, cx);
+            }
+            cx.activate(true);
+            update::check_now(cx);
+        });
+        // Menu items the workspace handles. With every window closed they reach
+        // these instead: open a window, then send the item to it.
+        when_no_window::<workspace::GoInbox>(cx);
+        when_no_window::<workspace::GoChats>(cx);
+        when_no_window::<workspace::GoMail>(cx);
+        when_no_window::<workspace::OpenApprovals>(cx);
+        when_no_window::<workspace::ShowArchived>(cx);
+        when_no_window::<workspace::GoCalendar>(cx);
+        when_no_window::<accounts::OpenAccounts>(cx);
+        when_no_window::<accounts::ShowOnboarding>(cx);
         cx.on_action(|_: &update::ShowLicenses, _| update::open_licenses());
         shortcuts::bind_keys(cx);
         settings::bind_keys(cx);
@@ -231,8 +261,28 @@ fn main() {
                 MenuItem::action("Keyboard Shortcuts…", keymap::ShowShortcuts),
                 MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding),
                 MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide Birdsong", Hide),
+                MenuItem::action("Hide Others", HideOthers),
+                MenuItem::action("Show All", ShowAll),
+                MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Quit Birdsong", Quit),
+            ],
+            disabled: false,
+        }, Menu {
+            // The text fields handle these actions; the OS action lets save panels and
+            // other native fields use the same menu items.
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
             ],
             disabled: false,
         }, Menu {
@@ -252,6 +302,13 @@ fn main() {
             ],
             disabled: false,
         }, Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", Minimize),
+                MenuItem::action("Zoom", Zoom),
+            ],
+            disabled: false,
+        }, Menu {
             name: "Help".into(),
             items: vec![
                 MenuItem::action("Reveal Logs in Finder", logging::RevealLogs),
@@ -268,6 +325,7 @@ fn main() {
         keymap::install(model.clone(), cx);
         zoom::install(cx);
         appearance::install(cx);
+        a11y::install(cx);
         notify::install(&model, cx);
         background::keep(&model, cx);
         agent::install(&model, cx);
@@ -280,9 +338,33 @@ fn main() {
     drop(rt);
 }
 
-actions!(birdsong_app, [Quit, CloseWindow]);
+actions!(birdsong_app, [Quit, CloseWindow, Hide, HideOthers, ShowAll, Minimize, Zoom]);
 
-fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
+/// Runs `f` on the window in front, if there is one.
+fn with_front_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
+    if let Some(handle) = cx.active_window() {
+        let _ = handle.update(cx, |_, window, _| f(window));
+    }
+}
+
+/// The fallback for a menu action the workspace handles. It runs only when no window
+/// handled the action: with no window, it opens one and sends the action to it after
+/// its first frame (the action needs the window's focus and key context). With a
+/// window that is not in front, it brings the app forward.
+fn when_no_window<A: Action>(cx: &mut App) {
+    cx.on_action(|action: &A, cx| {
+        cx.activate(true);
+        if !cx.windows().is_empty() {
+            return;
+        }
+        let Some(model) = background::model(cx) else { return };
+        let Some(handle) = open_main_window(model, false, cx) else { return };
+        let action = action.boxed_clone();
+        let _ = handle.update(cx, |_, window, _| window.on_next_frame(move |window, cx| window.dispatch_action(action, cx)));
+    });
+}
+
+fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) -> Option<WindowHandle<gpui_kit::component::Root>> {
     let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -313,10 +395,14 @@ fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
         let _ = first;
         cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
     });
-    if let Err(e) = opened {
-        eprintln!("Birdsong couldn't open its window: {e:#}");
-        if first {
-            cx.quit();
+    match opened {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!("Birdsong couldn't open its window: {e:#}");
+            if first {
+                cx.quit();
+            }
+            None
         }
     }
 }

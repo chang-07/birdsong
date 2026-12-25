@@ -5,6 +5,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use gpui_kit::base::FocusTrapElement as _;
 
 #[allow(unused_imports)]
 use crate::zoom::px;
@@ -398,6 +399,8 @@ impl Render for AccountsUi {
             .when_some(self.setup.clone(), |d, s| d.child(scrim(&t, "setup-scrim").child(s)))
             .when_some(self.keys.clone(), |d, k| d.child(scrim(&t, "keys-scrim").child(k)))
             .children(confirm)
+            // Tab and Shift-Tab stay inside the open sheet or onboarding page.
+            .focus_trap("accounts-trap", &self.focus)
             .into_any_element()
     }
 }
@@ -631,6 +634,7 @@ pub fn button(
     disabled: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let label = label.into();
     let d = div()
         .id(id)
         .flex_none()
@@ -639,7 +643,7 @@ pub fn button(
         .justify_center()
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
-        .child(label.into());
+        .child(label.clone());
     let d = match kind {
         Kind::Primary => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.primary).text_color(t.primary_fg),
         Kind::Danger => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.destructive).text_color(if t.dark { t.page } else { gpui_kit::white() }),
@@ -653,7 +657,11 @@ pub fn button(
             .when(!disabled, |d| d.hover(|s| s.bg(t.hover))),
         Kind::Link => d.text_color(t.accent),
     };
-    if disabled { d.opacity(0.4) } else { d.cursor_pointer().on_click(on_click) }
+    if disabled {
+        crate::components::disabled_a11y(d.opacity(0.4), label)
+    } else {
+        crate::components::with_a11y(d.cursor_pointer(), t, label).on_click(on_click)
+    }
 }
 
 pub fn wide(b: Stateful<Div>) -> Stateful<Div> {
@@ -681,6 +689,9 @@ pub fn card(t: &Theme, id: &'static str, width: f32) -> Stateful<Div> {
 
 pub fn field(t: &Theme, label: &str, input: &Entity<InputState>, masked: bool) -> Div {
     let mut i = gpui_kit::component::input::Input::new(input).small();
+    if !label.is_empty() {
+        i = i.aria_label(label.to_string());
+    }
     if masked {
         i = i.mask_toggle();
     }

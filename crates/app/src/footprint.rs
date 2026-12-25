@@ -111,9 +111,9 @@ fn footprint_feed() {
     let Some(store) = store() else { return };
     use crate::views::View;
     let runs = 20;
-    report("feed snapshot, Inbox (unread)", &measure(runs, || crate::model::compute(&store, View::Inbox, FeedFilter::All, None, None)));
-    report("feed snapshot, Chats", &measure(runs, || crate::model::compute(&store, View::Chats, FeedFilter::All, None, None)));
-    report("feed snapshot, Mail", &measure(runs, || crate::model::compute(&store, View::Mail, FeedFilter::All, None, None)));
+    report("feed snapshot, Inbox (unread)", &measure(runs, || crate::model::compute(&store, View::Inbox, FeedFilter::All, None, None, crate::model::FEED_PAGE)));
+    report("feed snapshot, Chats", &measure(runs, || crate::model::compute(&store, View::Chats, FeedFilter::All, None, None, crate::model::FEED_PAGE)));
+    report("feed snapshot, Mail", &measure(runs, || crate::model::compute(&store, View::Mail, FeedFilter::All, None, None, crate::model::FEED_PAGE)));
 }
 
 #[test]

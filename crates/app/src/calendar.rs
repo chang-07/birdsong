@@ -97,13 +97,37 @@ pub struct Placed {
     pub lanes: usize,
 }
 
+/// Places the timed events of one day side by side. Lanes are counted per cluster of
+/// events that overlap (directly or through a chain), so an event that overlaps
+/// nothing keeps the full column width even when other events that day overlap.
 pub fn layout(events: &[Event], day_start: Millis, day_end: Millis) -> Vec<Placed> {
     let mut timed: Vec<(usize, &Event)> =
         events.iter().enumerate().filter(|(_, e)| !e.all_day && e.start < day_end && e.end > day_start).collect();
     timed.sort_by_key(|(_, e)| e.start);
+    let mut out = Vec::with_capacity(timed.len());
+    let mut cluster: Vec<(usize, &Event, usize)> = Vec::new();
     let mut lane_ends: Vec<Millis> = Vec::new();
-    let mut assigned = Vec::with_capacity(timed.len());
+    let mut cluster_end = Millis::MIN;
+    let place = |e: &Event, index: usize, lane: usize, lanes: usize| {
+        let s = e.start.max(day_start);
+        let f = e.end.min(day_end);
+        Placed {
+            index,
+            top: (s - day_start) as f32 / HOUR_MS * HOUR_HEIGHT,
+            height: (f - s) as f32 / HOUR_MS * HOUR_HEIGHT,
+            lane,
+            lanes,
+        }
+    };
+    let flush = |cluster: &mut Vec<(usize, &Event, usize)>, lane_ends: &mut Vec<Millis>, out: &mut Vec<Placed>| {
+        let lanes = lane_ends.len().max(1);
+        out.extend(cluster.drain(..).map(|(index, e, lane)| place(e, index, lane, lanes)));
+        lane_ends.clear();
+    };
     for (i, e) in timed {
+        if !cluster.is_empty() && e.start >= cluster_end {
+            flush(&mut cluster, &mut lane_ends, &mut out);
+        }
         let lane = match lane_ends.iter().position(|end| *end <= e.start) {
             Some(free) => {
                 if let Some(slot) = lane_ends.get_mut(free) {
@@ -116,23 +140,11 @@ pub fn layout(events: &[Event], day_start: Millis, day_end: Millis) -> Vec<Place
                 lane_ends.len() - 1
             }
         };
-        assigned.push((i, e, lane));
+        cluster_end = if cluster.is_empty() { e.end } else { cluster_end.max(e.end) };
+        cluster.push((i, e, lane));
     }
-    let lanes = lane_ends.len().max(1);
-    assigned
-        .into_iter()
-        .map(|(index, e, lane)| {
-            let s = e.start.max(day_start);
-            let f = e.end.min(day_end);
-            Placed {
-                index,
-                top: (s - day_start) as f32 / HOUR_MS * HOUR_HEIGHT,
-                height: (f - s) as f32 / HOUR_MS * HOUR_HEIGHT,
-                lane,
-                lanes,
-            }
-        })
-        .collect()
+    flush(&mut cluster, &mut lane_ends, &mut out);
+    out
 }
 
 pub fn all_day_on(e: &Event, day_start: Millis, day_end: Millis) -> bool {
@@ -546,7 +558,7 @@ impl CalendarView {
 }
 
 fn pill(id: &'static str, label: &'static str, filled: bool, t: &Theme) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
         .h(px(28.))
         .px(px(10.))
@@ -560,11 +572,12 @@ fn pill(id: &'static str, label: &'static str, filled: bool, t: &Theme) -> State
         .text_color(if filled { t.text } else { t.text2 })
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
-        .child(label)
+        .child(label);
+    crate::components::with_a11y(el, t, label)
 }
 
 fn icon_button(id: &'static str, glyph: &'static str, help: &'static str, t: &Theme) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
         .size(px(28.))
         .flex()
@@ -576,7 +589,8 @@ fn icon_button(id: &'static str, glyph: &'static str, help: &'static str, t: &Th
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
         .tooltip(move |w, cx| Tooltip::new(help).build(w, cx))
-        .child(glyph)
+        .child(glyph);
+    crate::components::with_a11y(el, t, help)
 }
 
 fn calendar_glyph(t: &Theme, size: f32) -> Div {
@@ -1237,6 +1251,39 @@ mod tests {
         assert!(placed.iter().all(|p| p.lanes == 2));
         assert!((by(1).top - 9. * HOUR_HEIGHT).abs() < 0.01);
         assert!((by(1).height - HOUR_HEIGHT).abs() < 0.01);
+    }
+
+    #[test]
+    fn lanes_are_counted_per_overlapping_cluster() {
+        let (s, e) = day_bounds(date(2026, 11, 10));
+        let events = vec![
+            ev("A", s + 9 * H, s + 10 * H, false),
+            ev("B", s + 9 * H, s + 10 * H, false),
+            ev("C", s + 9 * H + H / 2, s + 10 * H + H / 2, false),
+            ev("Lunch", s + 12 * H, s + 13 * H, false),
+            ev("D", s + 15 * H, s + 16 * H, false),
+            ev("E", s + 15 * H + H / 2, s + 16 * H + H / 2, false),
+        ];
+        let placed = layout(&events, s, e);
+        let by = |i: usize| placed.iter().find(|p| p.index == i).unwrap();
+        assert_eq!((by(0).lanes, by(1).lanes, by(2).lanes), (3, 3, 3));
+        assert_eq!((by(3).lane, by(3).lanes), (0, 1));
+        assert_eq!((by(4).lane, by(5).lane), (0, 1));
+        assert_eq!((by(4).lanes, by(5).lanes), (2, 2));
+    }
+
+    #[test]
+    fn back_to_back_events_do_not_share_a_cluster() {
+        let (s, e) = day_bounds(date(2026, 11, 10));
+        let events = vec![
+            ev("A", s + 9 * H, s + 11 * H, false),
+            ev("B", s + 9 * H, s + 10 * H, false),
+            ev("C", s + 11 * H, s + 12 * H, false),
+        ];
+        let placed = layout(&events, s, e);
+        let by = |i: usize| placed.iter().find(|p| p.index == i).unwrap();
+        assert_eq!((by(0).lanes, by(1).lanes), (2, 2));
+        assert_eq!((by(2).lane, by(2).lanes), (0, 1));
     }
 
     #[test]

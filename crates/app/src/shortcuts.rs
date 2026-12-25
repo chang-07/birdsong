@@ -1,5 +1,6 @@
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use gpui_kit::base::FocusTrapElement as _;
 
 #[allow(unused_imports)]
 use crate::zoom::px;
@@ -162,8 +163,8 @@ impl ShortcutsSheet {
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(t.text2).child(action.title()))
             .when(custom, |d| {
                 d.child(
-                    div()
-                        .id(SharedString::from(format!("reset-{}", action.raw())))
+                    crate::components::with_a11y(div()
+                        .id(SharedString::from(format!("reset-{}", action.raw()))), t, format!("Reset {}", action.title()))
                         .px(px(3.))
                         .text_size(px(11.))
                         .text_color(t.text3)
@@ -174,8 +175,8 @@ impl ShortcutsSheet {
                 )
             })
             .child(
-                div()
-                    .id(SharedString::from(format!("key-{}", action.raw())))
+                crate::components::with_a11y(div()
+                    .id(SharedString::from(format!("key-{}", action.raw()))), t, format!("{}: {label}. Press to change", action.title()))
                     .min_w(px(44.))
                     .h(px(19.))
                     .px(px(6.))
@@ -260,7 +261,8 @@ impl Render for ShortcutsSheet {
         div()
             .id("shortcuts-sheet")
             .key_context("ShortcutsSheet")
-            .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .aria_label("Keyboard shortcuts")
             .on_action(cx.listener(|this, _: &CloseSheet, _, cx| {
                 if this.recording.is_some() {
                     this.stop_recording(cx);
@@ -317,5 +319,7 @@ impl Render for ShortcutsSheet {
                             .child(div().flex_1().min_w_0().flex().flex_col().gap(px(22.)).children(right)),
                     ),
             )
+            // Tab and Shift-Tab stay inside the sheet.
+            .focus_trap("shortcuts-trap", &self.focus)
     }
 }

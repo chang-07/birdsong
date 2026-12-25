@@ -36,7 +36,9 @@ pub const DELETE: &str = "⌫";
 pub const ESCAPE: &str = "esc";
 
 const DEFAULTS_KEY: &str = "birdsong.keyBindings";
-const RESERVED: [&str; 7] = ["q", "w", "c", "v", "x", "a", "z"];
+/// Command-only keys macOS and the menus own: Quit, Close, Copy, Paste, Cut, Select All,
+/// Undo, Hide and Minimize.
+const RESERVED: [&str; 9] = ["q", "w", "c", "v", "x", "a", "z", "h", "m"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub enum ShortcutAction {
@@ -483,7 +485,10 @@ pub fn install(model: Entity<Model>, cx: &mut App) {
         })
     };
     let assistant_model = model.clone();
-    cx.on_action(move |_: &GoAssistant, cx| set_mode(&assistant_model, Mode::Assistant, cx));
+    cx.on_action(move |_: &GoAssistant, cx| {
+        ensure_window(&assistant_model, cx);
+        set_mode(&assistant_model, Mode::Assistant, cx);
+    });
     let shortcuts_model = model.clone();
     cx.on_action(move |_: &ShowShortcuts, cx| {
         ensure_window(&shortcuts_model, cx);
@@ -552,9 +557,13 @@ fn apply(cx: &mut App) {
     cx.update_global::<KeyBindings, _>(|k, _| k.bound = bound);
 }
 
+/// The snapshot build uses the default shortcuts, whatever this Mac has saved.
 #[cfg(target_os = "macos")]
 fn load() -> Option<Overrides> {
     use objc2_foundation::{NSString, NSUserDefaults};
+    if cfg!(feature = "snapshot") {
+        return None;
+    }
     let defaults = NSUserDefaults::standardUserDefaults();
     let data = defaults.dataForKey(&NSString::from_str(DEFAULTS_KEY))?;
     Some(decode(&data.to_vec()))
@@ -563,6 +572,9 @@ fn load() -> Option<Overrides> {
 #[cfg(target_os = "macos")]
 fn save(data: &[u8]) {
     use objc2_foundation::{NSData, NSString, NSUserDefaults};
+    if cfg!(feature = "snapshot") {
+        return;
+    }
     let defaults = NSUserDefaults::standardUserDefaults();
     let value = NSData::with_bytes(data);
     unsafe { defaults.setObject_forKey(Some(&value), &NSString::from_str(DEFAULTS_KEY)) };
@@ -624,7 +636,7 @@ mod tests {
         assert_eq!(rec("a"), None);
         assert_eq!(rec("shift-up").map(|b| b.display()).as_deref(), Some("⇧↑"));
         assert_eq!(rec("cmd-k").and_then(|b| b.keystroke()).as_deref(), Some("cmd-k"));
-        for reserved in ["cmd-q", "cmd-w", "cmd-c", "cmd-v", "cmd-x", "cmd-a", "cmd-z"] {
+        for reserved in ["cmd-q", "cmd-w", "cmd-c", "cmd-v", "cmd-x", "cmd-a", "cmd-z", "cmd-h", "cmd-m"] {
             assert!(rec(reserved).is_some_and(|b| b.is_reserved()), "{reserved}");
         }
         assert!(!rec("cmd-shift-z").is_some_and(|b| b.is_reserved()));

@@ -130,6 +130,9 @@ pub struct Model {
     /// another one opens or the view changes.
     inbox_keep: Option<String>,
     reselect: bool,
+    /// How many conversations the list asks for. It grows by [`FEED_PAGE`] when the
+    /// list scrolls to its end, and goes back to one page when the list changes.
+    feed_limit: usize,
 }
 
 impl EventEmitter<ModelEvent> for Model {}
@@ -205,6 +208,7 @@ impl Model {
             view_selection: std::collections::HashMap::new(),
             inbox_keep: None,
             reselect: false,
+            feed_limit: FEED_PAGE,
             disk_access_missing: Vec::new(),
         };
         m.reload(cx);
@@ -288,12 +292,13 @@ impl Model {
         let generation = self.reload_gen;
         let store = self.store.clone();
         let (view, filter, account, keep) = (self.view, self.filter, self.account_filter.clone(), self.inbox_keep.clone());
+        let limit = self.feed_limit;
         // When the open thread needs reloading too, read it in the same task so the
         // feed and the thread land in one update and one redraw, not two.
         let page_for = thread.then(|| self.thread_request()).flatten();
         let selection_gen = self.selection_gen;
         let task = cx.background_executor().spawn(async move {
-            let snap = compute(&store, view, filter, account, keep);
+            let snap = compute(&store, view, filter, account, keep, limit);
             let page = page_for.map(|(id, from)| {
                 let page = read_thread(&store, &id, from.as_deref());
                 Prefetched { id, page, selection_gen }
@@ -586,6 +591,7 @@ impl Model {
         self.account_filter = None;
         // A conversation read in Inbox leaves it once the view changes.
         self.inbox_keep = None;
+        self.feed_limit = FEED_PAGE;
         if switching {
             match self.selected.take() {
                 Some(sel) => self.view_selection.insert(self.view, sel),
@@ -618,6 +624,7 @@ impl Model {
         self.mode = Mode::Inbox;
         self.filter = filter;
         self.inbox_keep = None;
+        self.feed_limit = FEED_PAGE;
         self.reload(cx);
         cx.notify();
     }
@@ -626,8 +633,24 @@ impl Model {
         self.mode = Mode::Inbox;
         self.account_filter = id;
         self.inbox_keep = None;
+        self.feed_limit = FEED_PAGE;
         self.reload(cx);
         cx.notify();
+    }
+
+    /// True when the list may have more conversations than it shows: the last query
+    /// filled its whole limit.
+    pub fn feed_has_more(&self) -> bool {
+        has_more(self.items.len(), self.feed_limit)
+    }
+
+    /// Asks for one more page of conversations. Does nothing while a larger page is
+    /// already on its way, so the list can call it on each frame that shows its end.
+    pub fn show_more(&mut self, cx: &mut Context<Self>) {
+        if let Some(next) = next_limit(self.items.len(), self.feed_limit) {
+            self.feed_limit = next;
+            self.reload(cx);
+        }
     }
 
     pub fn selected_conversation(&self) -> Option<&Conversation> {
@@ -1170,8 +1193,18 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
     }
 }
 
-/// The most conversations a list shows.
-const FEED_SHOWN: usize = 400;
+/// How many conversations a list loads at a time.
+pub(crate) const FEED_PAGE: usize = 400;
+
+fn has_more(shown: usize, limit: usize) -> bool {
+    shown >= limit
+}
+
+/// The next, larger limit, or `None` when the list does not fill the current one
+/// (there is nothing more, or a larger page is already loading).
+fn next_limit(shown: usize, limit: usize) -> Option<usize> {
+    has_more(shown, limit).then(|| limit.saturating_add(FEED_PAGE))
+}
 
 /// A feed snapshot for `view`, or for Archive or one account when `filter` or
 /// `account` is set. In Inbox, `keep` stays listed after it is read.
@@ -1181,7 +1214,9 @@ pub(crate) fn compute(
     filter: FeedFilter,
     account: Option<String>,
     keep: Option<String>,
+    limit: usize,
 ) -> Result<Snapshot, birdsong_core::StoreError> {
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let plain = filter == FeedFilter::All && account.is_none();
     let query = if plain {
         let accounts: Vec<(String, AccountKind)> = match view {
@@ -1193,10 +1228,10 @@ pub(crate) fn compute(
             account_id: None,
             account_ids: view.resolve(&accounts),
             keep: keep.filter(|_| view == View::Inbox),
-            limit: FEED_SHOWN as i64,
+            limit,
         }
     } else {
-        FeedQuery { filter, account_id: account, account_ids: None, keep: None, limit: FEED_SHOWN as i64 }
+        FeedQuery { filter, account_id: account, account_ids: None, keep: None, limit }
     };
     let items = store.feed(&query)?;
     let companion = store
@@ -1209,6 +1244,17 @@ pub(crate) fn compute(
 mod tests {
     use super::*;
     use birdsong_core::now_millis;
+
+    #[test]
+    fn the_feed_grows_one_page_at_a_time_only_when_full() {
+        assert!(has_more(FEED_PAGE, FEED_PAGE));
+        assert!(!has_more(FEED_PAGE - 1, FEED_PAGE));
+        assert_eq!(next_limit(FEED_PAGE, FEED_PAGE), Some(2 * FEED_PAGE));
+        // A larger page is loading: the list still shows the old count.
+        assert_eq!(next_limit(FEED_PAGE, 2 * FEED_PAGE), None);
+        // Everything is listed.
+        assert_eq!(next_limit(12, FEED_PAGE), None);
+    }
 
     fn pending(id: u64, conversation: &str, started: i64, state: PendingState) -> PendingSend {
         PendingSend { id, conversation_id: conversation.into(), body: "hi".into(), files: vec![], started, state, reply: None }
@@ -1291,7 +1337,7 @@ mod tests {
     }
 
     fn shown(s: &Store, view: View, keep: Option<String>) -> Vec<String> {
-        let snap = compute(s, view, FeedFilter::All, None, keep).unwrap_or_else(|e| unreachable!("{e}"));
+        let snap = compute(s, view, FeedFilter::All, None, keep, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
         snap.items.iter().map(|i| i.conversation.account_id.clone()).collect()
     }
 
@@ -1309,7 +1355,7 @@ mod tests {
         assert_eq!(chats.len(), 400);
         assert!(chats.iter().all(|a| a != "mail"));
         // Read chats count too: the 650 read ones plus the unread work chat.
-        let snap = compute(&s, View::Chats, FeedFilter::All, None, None).unwrap_or_else(|e| unreachable!("{e}"));
+        let snap = compute(&s, View::Chats, FeedFilter::All, None, None, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(snap.counts.total - snap.counts.mail_total, 651);
         assert_eq!(snap.counts.unread - snap.counts.mail_unread, 1);
         assert_eq!(snap.counts.mail_unread, 1);
@@ -1332,7 +1378,7 @@ mod tests {
         assert_eq!(shown(&s, View::Inbox, Some(open.clone())), ["work", "mail"], "still open: still listed");
         assert_eq!(shown(&s, View::Inbox, None), ["mail"], "another one opened: it leaves");
         // Archive and account lists ignore it.
-        let archive = compute(&s, View::Inbox, FeedFilter::Archived, None, Some(open)).unwrap_or_else(|e| unreachable!("{e}"));
+        let archive = compute(&s, View::Inbox, FeedFilter::Archived, None, Some(open), FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(archive.items.is_empty());
     }
 
