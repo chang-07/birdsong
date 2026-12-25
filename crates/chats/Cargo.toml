@@ -18,6 +18,7 @@ grammers-client = "0.12"
 grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
 regex.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 # Teams and Google Chat reuse the Microsoft and Google sign-in (OAuth client,
 # token refresh, app registration) from mail.
 birdsong-mail = { path = "../mail" }

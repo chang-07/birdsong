@@ -22,7 +22,8 @@ pub enum Event {
     Message { channel: String, message: SlackMessage },
     Changed { channel: String, message: SlackMessage },
     Deleted { channel: String, ts: String },
-    Reaction { channel: String, ts: String, name: String, added: bool },
+    /// `user` is who reacted.
+    Reaction { channel: String, ts: String, name: String, user: String, added: bool },
     /// The user joined, left or renamed a conversation.
     Conversations,
 }
@@ -70,7 +71,13 @@ pub fn parse_event(e: &Value) -> Option<Event> {
             if item.get("type").and_then(Value::as_str) != Some("message") {
                 return None;
             }
-            Some(Event::Reaction { channel: s(item, "channel")?, ts: s(item, "ts")?, name: s(e, "reaction")?, added: kind == "reaction_added" })
+            Some(Event::Reaction {
+                channel: s(item, "channel")?,
+                ts: s(item, "ts")?,
+                name: s(e, "reaction")?,
+                user: s(e, "user").unwrap_or_default(),
+                added: kind == "reaction_added",
+            })
         }
         "member_joined_channel" | "member_left_channel" | "channel_rename" | "group_rename" | "im_created" | "channel_left"
         | "group_left" => Some(Event::Conversations),

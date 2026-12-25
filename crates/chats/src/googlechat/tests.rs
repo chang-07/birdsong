@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
+use ::core::prelude::v1::test;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -288,7 +289,7 @@ fn workspace(state: Arc<Mutex<Value>>) -> Arc<Fake> {
                 {"name": "spaces/DM/members/200", "member": {"name": "users/200", "type": "HUMAN", "displayName": "Ada Lovelace"}}
             ]})),
             (Verb::Get, "/v1/users/me/spaces/DM/spaceReadState") => ok(json!({"lastReadTime": "2026-03-01T10:00:00Z"})),
-            (Verb::Get, "/v1/users/me/spaces/TEAM/spaceReadState") => ok(json!({})),
+            (Verb::Get, "/v1/users/me/spaces/TEAM/spaceReadState") => ok(state.lock().get("team_read").cloned().unwrap_or_else(|| json!({}))),
             (Verb::Get, "/v1/spaces/DM/messages") => {
                 let st = state.lock();
                 match query(url, "filter") {
@@ -360,10 +361,13 @@ async fn sync_backfills_then_polls_from_the_cursor() {
     assert!(!team_msgs[0].read);
     assert!(!fake.urls().iter().any(|u| u.contains("TEAM/members")), "named spaces skip the member listing");
 
-    // Nothing moved: the next poll lists spaces and stops there.
+    // Nothing moved: the next poll lists spaces, checks the read state of
+    // the space with an unread message, and stops there.
     let before = fake.urls().len();
     conn.sync(&ctx, false).await.unwrap();
-    assert_eq!(fake.urls().len(), before + 1);
+    let urls = fake.urls();
+    assert_eq!(urls.len(), before + 2, "{:?}", &urls[before..]);
+    assert!(urls[before + 1].ends_with("/users/me/spaces/TEAM/spaceReadState"));
 
     // New activity in the DM: only messages after the cursor are read.
     {
@@ -381,6 +385,83 @@ async fn sync_backfills_then_polls_from_the_cursor() {
     assert_eq!(ctx.cursor(&cursor_key("spaces/DM")).as_deref(), Some("2026-03-01T10:30:00Z"));
     assert!(fake.urls().iter().any(|u| u.contains("filter=createTime")));
     assert_eq!(fake.urls().iter().filter(|u| u.contains("TEAM/messages")).count(), 1, "the quiet space is not read again");
+}
+
+#[tokio::test]
+async fn edits_to_stored_messages_are_applied() {
+    let state = Arc::new(Mutex::new(json!({
+        "spaces": [{"name": "spaces/DM", "spaceType": "DIRECT_MESSAGE", "lastActiveTime": "2026-03-01T10:00:00Z"}],
+        "dm_latest": [
+            {"name": "spaces/DM/messages/1", "sender": {"name": "users/200", "type": "HUMAN"}, "createTime": "2026-03-01T10:00:00Z", "text": "helo"}
+        ],
+        "dm_new": []
+    })));
+    let fake = workspace(state.clone());
+    let (conn, ctx, store) = harness(&fake);
+    let id = conn.account().id.clone();
+    conn.sync(&ctx, true).await.unwrap();
+    assert_eq!(stored(&store, &id, "spaces/DM").1[0].body, "helo");
+
+    {
+        let mut st = state.lock();
+        st["spaces"][0]["lastActiveTime"] = json!("2026-03-01T10:01:00Z");
+        st["dm_latest"][0]["text"] = json!("hello");
+        st["dm_latest"][0]["lastUpdateTime"] = json!("2026-03-01T10:01:00Z");
+    }
+    conn.sync(&ctx, false).await.unwrap();
+    let (_, msgs) = stored(&store, &id, "spaces/DM");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].body, "hello", "the edit replaces the stored text");
+}
+
+#[tokio::test]
+async fn reads_in_another_client_are_imported() {
+    let state = Arc::new(Mutex::new(json!({
+        "spaces": [{"name": "spaces/TEAM", "spaceType": "SPACE", "displayName": "Team", "lastActiveTime": "2026-02-01T09:00:00Z"}],
+        "dm_latest": [], "dm_new": []
+    })));
+    let fake = workspace(state.clone());
+    let (conn, ctx, store) = harness(&fake);
+    let id = conn.account().id.clone();
+    conn.sync(&ctx, true).await.unwrap();
+    assert!(!stored(&store, &id, "spaces/TEAM").1[0].read);
+
+    // The read state is older than the message: it stays unread.
+    state.lock()["team_read"] = json!({"lastReadTime": "2026-02-01T08:00:00Z"});
+    conn.sync(&ctx, false).await.unwrap();
+    assert!(!stored(&store, &id, "spaces/TEAM").1[0].read);
+
+    state.lock()["team_read"] = json!({"lastReadTime": "2026-02-01T09:30:00Z"});
+    conn.sync(&ctx, false).await.unwrap();
+    assert!(stored(&store, &id, "spaces/TEAM").1[0].read, "read elsewhere, so read here");
+
+    // Nothing is unread now: the read state is no longer asked for.
+    let before = fake.urls().len();
+    conn.sync(&ctx, false).await.unwrap();
+    assert_eq!(fake.urls().len(), before + 1);
+}
+
+#[tokio::test]
+async fn a_retried_create_keeps_its_request_id() {
+    let hits = Arc::new(Mutex::new(0));
+    let h = hits.clone();
+    let fake = Fake::new(move |verb, _, body| {
+        assert_eq!(verb, Verb::Post);
+        let mut n = h.lock();
+        *n += 1;
+        if *n == 1 {
+            Some(reply(503, json!({"error": {"code": 503, "message": "unavailable", "status": "UNAVAILABLE"}})))
+        } else {
+            ok(json!({"name": "spaces/A/messages/1", "text": body.and_then(|b| b["text"].as_str())}))
+        }
+    });
+    let sent = api(&fake).create_message("spaces/A", "hi", None, "birdsong-abc").await.unwrap();
+    assert_eq!(sent.name, "spaces/A/messages/1");
+    let urls = fake.urls();
+    assert_eq!(urls.len(), 2);
+    for u in &urls {
+        assert_eq!(query(&url::Url::parse(u).unwrap(), "requestId").as_deref(), Some("birdsong-abc"), "{u}");
+    }
 }
 
 #[tokio::test]
@@ -408,6 +489,9 @@ async fn send_reply_and_mark_read() {
     let posts: Vec<_> = calls.iter().filter(|(v, _, _)| *v == Verb::Post).collect();
     assert_eq!(posts.len(), 2);
     assert_eq!(posts[0].2.as_ref().unwrap(), &json!({"text": "plain"}));
+    let ids: Vec<String> = posts.iter().map(|p| query(&url::Url::parse(&p.1).unwrap(), "requestId").unwrap()).collect();
+    assert!(ids.iter().all(|i| i.starts_with("birdsong-")), "{ids:?}");
+    assert_ne!(ids[0], ids[1], "each send has its own request id");
     assert!(posts[1].1.contains("messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"));
     assert_eq!(posts[1].2.as_ref().unwrap(), &json!({"text": "threaded", "thread": {"name": "spaces/DM/threads/t1"}}));
 

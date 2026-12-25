@@ -219,6 +219,31 @@ pub fn explain_rpc(code: i32, name: &str, value: Option<u32>) -> Problem {
     Problem::Other(text)
 }
 
+/// Longest flood wait the connector sleeps through in one go. A longer one
+/// is slept in steps of this size, with the status kept up meanwhile.
+pub const MAX_FLOOD_SLEEP: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The seconds of a flood wait, from an RPC error's code, name and value.
+pub fn flood_wait_secs(code: i32, name: &str, value: Option<u32>) -> Option<u32> {
+    let flood = code == 420 || matches!(name, "FLOOD_WAIT" | "FLOOD_PREMIUM_WAIT");
+    if !flood {
+        return None;
+    }
+    // Telegram always sends the seconds; without them wait a little anyway.
+    Some(value.unwrap_or(5))
+}
+
+/// How long to sleep for a flood wait: what Telegram asked, plus one second
+/// so the next call lands after the wait, at most `MAX_FLOOD_SLEEP`.
+pub fn flood_sleep(seconds: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(u64::from(seconds) + 1).min(MAX_FLOOD_SLEEP)
+}
+
+/// The status line shown while a flood wait runs.
+pub fn flood_status(seconds: u32) -> String {
+    format!("Telegram asked to wait {seconds} s. Birdsong will continue after that.")
+}
+
 fn wait_text(seconds: u32) -> String {
     match seconds {
         0..=89 => format!("{seconds} seconds"),
@@ -230,6 +255,7 @@ fn wait_text(seconds: u32) -> String {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+    use ::core::prelude::v1::test;
     use birdsong_core::AccountKind;
 
     use super::*;
@@ -368,5 +394,16 @@ mod tests {
         );
         assert!(matches!(explain_rpc(400, "PHONE_CODE_INVALID", None), Problem::Other(t) if t.contains("not correct")));
         assert_eq!(explain_rpc(500, "WEIRD", None), Problem::Other("Telegram error 500 WEIRD".into()));
+    }
+
+    #[test]
+    fn flood_waits_are_read_capped_and_shown() {
+        assert_eq!(flood_wait_secs(420, "FLOOD_WAIT", Some(120)), Some(120));
+        assert_eq!(flood_wait_secs(420, "FLOOD_PREMIUM_WAIT", Some(7)), Some(7));
+        assert_eq!(flood_wait_secs(420, "SLOWMODE_WAIT", None), Some(5));
+        assert_eq!(flood_wait_secs(400, "PHONE_CODE_INVALID", None), None);
+        assert_eq!(flood_sleep(120), std::time::Duration::from_secs(121));
+        assert_eq!(flood_sleep(86_400), MAX_FLOOD_SLEEP);
+        assert_eq!(flood_status(300), "Telegram asked to wait 300 s. Birdsong will continue after that.");
     }
 }

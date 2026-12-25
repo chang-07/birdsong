@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 
 use super::keys::AppKeys;
 use super::map::{self, ChatKind, Problem, TgMessage};
-use super::net::{Running, explain, problem};
+use super::net::{Running, explain, flood_wait, problem};
 use super::session::FileSession;
 
 /// Chats whose last message is older than this are not backfilled.
@@ -101,8 +101,13 @@ impl TelegramConnector {
         *self.ctx.lock() = Some(ctx.clone());
 
         let sync = Syncer { ctx: ctx.clone(), account: self.account.clone(), client: running.client.clone() };
-        if let Err(e) = sync.dialogs().await {
-            return Stop::from(&e);
+        loop {
+            match sync.dialogs().await {
+                Ok(()) => break,
+                // Asking again before the wait ends only makes it longer.
+                Err(e) if let Some(secs) = flood_wait(&e) => wait_out_flood(ctx, secs).await,
+                Err(e) => return Stop::from(&e),
+            }
         }
         let _ = running.session.flush();
 
@@ -117,6 +122,10 @@ impl TelegramConnector {
         loop {
             match stream.next().await {
                 Ok(u) => sync.apply(u).await,
+                Err(e) if let Some(secs) = flood_wait(&e) => {
+                    wait_out_flood(ctx, secs).await;
+                    ctx.status(ConnectorState::Live, None);
+                }
                 Err(e) => return Stop::from(&e),
             }
             if saved.elapsed() >= SAVE_STATE_EVERY {
@@ -130,6 +139,13 @@ impl TelegramConnector {
             }
         }
     }
+}
+
+/// Shows the flood wait and sleeps through it (capped by `MAX_FLOOD_SLEEP`).
+async fn wait_out_flood(ctx: &Context, secs: u32) {
+    tracing::info!(account = %ctx.account_id, "Telegram asked to wait {secs} s");
+    ctx.status(ConnectorState::Error, Some(map::flood_status(secs)));
+    tokio::time::sleep(map::flood_sleep(secs)).await;
 }
 
 /// Why `follow` returned.
@@ -265,7 +281,8 @@ impl Syncer {
                 break;
             }
             if let Err(e) = self.dialog(&dialog, cutoff).await {
-                if matches!(problem(&e), Problem::SignedOut(_)) {
+                // A flood wait covers every chat: going on would only extend it.
+                if matches!(problem(&e), Problem::SignedOut(_)) || flood_wait(&e).is_some() {
                     return Err(e);
                 }
                 tracing::warn!(account = %self.ctx.account_id, "telegram: skipped a chat: {}", explain(&e));

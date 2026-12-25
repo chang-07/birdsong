@@ -132,6 +132,10 @@ pub struct SlackMessage {
     pub files: Vec<SlackFile>,
     pub reactions: Vec<SlackReaction>,
     pub edited: Option<Edited>,
+    /// Block Kit layout; bots often send only this and no `text`.
+    pub blocks: Vec<Value>,
+    /// Legacy message attachments, with their own `fallback` text.
+    pub attachments: Vec<Value>,
 }
 
 /// Subtypes that carry something a person wrote. Joins, topic changes and the
@@ -253,6 +257,32 @@ const SLACK_EMOJI: &[(&str, &str)] = &[
     ("heart_eyes", "😍"),
     ("cry", "😢"),
     ("skull", "💀"),
+    ("open_mouth", "😮"),
+    ("hushed", "😯"),
+    ("astonished", "😲"),
+    ("exploding_head", "🤯"),
+    ("confused", "😕"),
+    ("slightly_frowning_face", "🙁"),
+    ("disappointed", "😞"),
+    ("grimacing", "😬"),
+    ("upside_down_face", "🙃"),
+    ("face_palm", "🤦"),
+    ("see_no_evil", "🙈"),
+    ("smiling_face_with_3_hearts", "🥰"),
+    ("star-struck", "🤩"),
+    ("broken_heart", "💔"),
+    ("raised_hand", "✋"),
+    ("point_up_2", "👆"),
+    ("heavy_plus_sign", "➕"),
+    ("ballot_box_with_check", "☑️"),
+    ("bulb", "💡"),
+    ("memo", "📝"),
+    ("dart", "🎯"),
+    ("trophy", "🏆"),
+    ("boom", "💥"),
+    ("zap", "⚡"),
+    ("coffee", "☕"),
+    ("pushpin", "📌"),
 ];
 
 /// A Slack reaction name as an emoji, or `:name:` when it is a custom one.
@@ -340,6 +370,66 @@ fn render_token(token: &str, names: &dyn Fn(&str) -> Option<String>, channels: &
     }
 }
 
+/// Collects the readable text of a Block Kit element tree: every `text`
+/// string, from section, header, context and rich text blocks alike.
+fn block_text(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            // Buttons and menus carry labels, not message text.
+            if map.get("type").and_then(Value::as_str) == Some("actions") {
+                return;
+            }
+            match map.get("text") {
+                // Not trimmed here: rich text runs join into one line below.
+                Some(Value::String(t)) if !t.trim().is_empty() => out.push(t.clone()),
+                Some(nested @ Value::Object(_)) => block_text(nested, out),
+                _ => {}
+            }
+            for key in ["fields", "elements"] {
+                if let Some(Value::Array(items)) = map.get(key) {
+                    let mut parts = Vec::new();
+                    for item in items {
+                        block_text(item, &mut parts);
+                    }
+                    // Rich text runs are pieces of one line; other lists are lines.
+                    let inline = map.get("type").and_then(Value::as_str).is_some_and(|t| t.starts_with("rich_text_") && t != "rich_text_list");
+                    if inline {
+                        let line = parts.concat();
+                        if !line.trim().is_empty() {
+                            out.push(line.trim().to_string());
+                        }
+                    } else {
+                        out.extend(parts);
+                    }
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| block_text(i, out)),
+        _ => {}
+    }
+}
+
+/// Text to show for a message with no `text`: its blocks, else its legacy
+/// attachments (`pretext`, `title`, `text`, else `fallback`).
+pub fn fallback_text(msg: &SlackMessage) -> String {
+    let mut lines = Vec::new();
+    for b in &msg.blocks {
+        block_text(b, &mut lines);
+    }
+    if lines.is_empty() {
+        for a in &msg.attachments {
+            let field = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+            let parts: Vec<String> = ["pretext", "title", "text"].iter().filter_map(|k| field(k)).collect();
+            if parts.is_empty() {
+                lines.extend(field("fallback"));
+            } else {
+                lines.extend(parts);
+            }
+        }
+    }
+    lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join("\n")
+}
+
 /// Everything `to_incoming` needs besides the message.
 pub struct MapContext<'a> {
     pub chan: &'a Chan,
@@ -375,7 +465,8 @@ pub fn to_incoming(msg: &SlackMessage, cx: &MapContext) -> Option<IncomingMessag
     if !msg.shown() {
         return None;
     }
-    let mut body = render_text(&msg.text, cx.names, cx.channels);
+    let raw = if msg.text.trim().is_empty() { fallback_text(msg) } else { msg.text.clone() };
+    let mut body = render_text(&raw, cx.names, cx.channels);
     if msg.subtype.as_deref() == Some("me_message") {
         body = format!("_{body}_");
     }

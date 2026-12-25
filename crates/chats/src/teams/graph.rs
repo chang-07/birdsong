@@ -222,10 +222,7 @@ impl GraphClient {
                 self.tokens.invalidate();
                 continue;
             }
-            let throttled = matches!(
-                status,
-                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
-            );
+            let throttled = retryable(&method, status);
             if throttled && attempt < MAX_RETRIES {
                 let wait = retry_after.unwrap_or_else(|| Duration::from_secs(2u64.pow(attempt + 1)));
                 if wait <= MAX_RETRY_AFTER {
@@ -240,6 +237,18 @@ impl GraphClient {
             }
             return Err(GraphError::from_body(status.as_u16(), &bytes).into());
         }
+    }
+}
+
+/// True when a failed request may be sent again. A `429` means Graph refused
+/// the request before it ran, so any method may retry. A `503` or `504` can
+/// come after a POST already ran, and a second POST would send the message
+/// twice, so only a GET retries on those.
+pub fn retryable(method: &Method, status: StatusCode) -> bool {
+    match status {
+        StatusCode::TOO_MANY_REQUESTS => true,
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => *method == Method::GET,
+        _ => false,
     }
 }
 

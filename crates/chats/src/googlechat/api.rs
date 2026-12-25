@@ -209,6 +209,8 @@ pub struct ChatMessage {
     pub thread_reply: Option<bool>,
     pub attachment: Vec<AttachmentRef>,
     pub delete_time: Option<String>,
+    /// Set when the message was edited.
+    pub last_update_time: Option<String>,
     pub cards_v2: Vec<Value>,
 }
 
@@ -415,14 +417,18 @@ impl Api {
 
     /// Posts `text` to the space. With `thread`, the message joins that thread,
     /// or starts a new one if the thread is gone.
-    pub async fn create_message(&self, space: &str, text: &str, thread: Option<&str>) -> anyhow::Result<ChatMessage> {
+    ///
+    /// `request_id` makes the create idempotent: Google returns the message
+    /// already made with that id instead of a second copy. The retry loop in
+    /// `request` sends the same URL, so a `5xx` retry cannot post twice.
+    pub async fn create_message(&self, space: &str, text: &str, thread: Option<&str>, request_id: &str) -> anyhow::Result<ChatMessage> {
         let path = format!("{space}/messages");
         let (url, body) = match thread {
             Some(t) => (
-                self.url(&path, &[("messageReplyOption", "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD")])?,
+                self.url(&path, &[("requestId", request_id), ("messageReplyOption", "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD")])?,
                 json!({ "text": text, "thread": { "name": t } }),
             ),
-            None => (self.url(&path, &[])?, json!({ "text": text })),
+            None => (self.url(&path, &[("requestId", request_id)])?, json!({ "text": text })),
         };
         self.request(Verb::Post, &url, Some(&body)).await
     }
