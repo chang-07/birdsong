@@ -13,11 +13,12 @@ use birdsong_core::config::ConfigKind;
 use birdsong_core::{AccountConfig, Configuration, paths};
 
 /// Every built-in chat platform: config kind, id prefix and display name.
-const PLATFORMS: [(ConfigKind, &str, &str); 4] = [
+const PLATFORMS: [(ConfigKind, &str, &str); 5] = [
     (ConfigKind::Telegram, "telegram", "Telegram"),
     (ConfigKind::Slack, "slack", "Slack"),
     (ConfigKind::Teams, "teams", "Teams"),
     (ConfigKind::Googlechat, "googlechat", "Google Chat"),
+    (ConfigKind::Whatsapp, "whatsapp", "WhatsApp"),
 ];
 
 pub fn is_builtin(kind: ConfigKind) -> bool {
@@ -125,7 +126,8 @@ mod tests {
         assert_eq!(platform_of("Google Chat"), Some(ConfigKind::Googlechat));
         assert_eq!(platform_of("gchat"), Some(ConfigKind::Googlechat));
         assert_eq!(platform_of("MS Teams"), Some(ConfigKind::Teams));
-        assert_eq!(platform_of("whatsapp"), None);
+        assert_eq!(platform_of("whatsapp"), Some(ConfigKind::Whatsapp));
+        assert_eq!(platform_of("discord"), None);
         assert_eq!(name(ConfigKind::Googlechat), Some("Google Chat"));
         assert_eq!(name(ConfigKind::Beeper), None);
     }

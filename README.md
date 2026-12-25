@@ -11,6 +11,7 @@ It is a Rust workspace with a GPUI front end. It began as a Swift app called Omn
 | Mail (IMAP and SMTP) | Password, or OAuth sign-in for Google, Microsoft 365 and Fastmail. |
 | Apple Mail | Reads the mail Mail.app already has in `~/Library/Mail`. Needs Full Disk Access. |
 | iMessage and SMS | Reads `~/Library/Messages/chat.db` (Full Disk Access). Sends by asking Messages to send (Automation). |
+| WhatsApp | Reads the chats WhatsApp for Mac keeps in its group container (`ChatStorage.sqlite`, plain SQLite). Needs Full Disk Access. Birdsong never connects to WhatsApp's servers. To send, it opens the chat in WhatsApp with the text typed in (when WhatsApp knows the contact's phone number) or puts the text on the clipboard, and you press Send in WhatsApp. Shows what WhatsApp for Mac has synced from the phone. |
 | Beeper | Talks to Beeper Desktop's local API (`localhost:23373`) with an access token you create in Beeper's developer settings. Reaches WhatsApp, Instagram, Messenger, LinkedIn, Signal and the other networks Beeper bridges. |
 | Matrix | Any homeserver, with end-to-end encryption. |
 | Telegram | Telegram's own client API (MTProto, through the pure-Rust `grammers` crates). Register a free app at [my.telegram.org](https://my.telegram.org/apps) once and paste its api_id and api_hash, then sign in with your phone number, the login code and your two-step password if you have one. Syncs private chats, groups and channels: the last 30 days (up to 50 messages a chat) first, then live. The session is kept in the secrets folder, never in config.json. |

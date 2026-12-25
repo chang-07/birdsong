@@ -14,6 +14,7 @@ pub mod read_requests;
 mod shortcodes;
 mod sql;
 pub mod typedstream;
+pub mod whatsapp;
 
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ pub use imessage::{IMessageConnector, Reader as IMessageReader};
 pub fn connector(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
     match config.kind {
         ConfigKind::Imessage => Ok(Arc::new(IMessageConnector::new(config.account()))),
+        ConfigKind::Whatsapp => Ok(Arc::new(whatsapp::WhatsAppConnector::new(config.account()))),
         ConfigKind::Demo => Ok(Arc::new(DemoConnector::new(config.account(), config.live_interval))),
         other => bail!("birdsong-local does not handle {other:?} accounts"),
     }

@@ -12,7 +12,7 @@ use crate::setup::Choice;
 use crate::theme::{Theme, hex};
 
 const EMAIL: [Choice; 6] = [Choice::AppleMail, Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
-const CHATS: [Choice; 6] = [Choice::Imessage, Choice::Telegram, Choice::Slack, Choice::Teams, Choice::GoogleChat, Choice::Beeper];
+const CHATS: [Choice; 7] = [Choice::Imessage, Choice::WhatsApp, Choice::Telegram, Choice::Slack, Choice::Teams, Choice::GoogleChat, Choice::Beeper];
 
 pub const WELCOME: usize = 0;
 pub const ACCESS: usize = 1;
@@ -43,6 +43,7 @@ pub fn is_connected(choice: Choice, accounts: &[AccountConfig]) -> bool {
         Choice::Outlook => host(&|h| h == "outlook.office365.com"),
         Choice::Icloud => host(&|h| h.contains("mail.me.com")),
         Choice::Fastmail => host(&|h| h == "imap.fastmail.com"),
+        Choice::WhatsApp => accounts.iter().any(|a| a.kind == ConfigKind::Whatsapp),
         Choice::Telegram => accounts.iter().any(|a| a.kind == ConfigKind::Telegram),
         Choice::Slack => accounts.iter().any(|a| a.kind == ConfigKind::Slack),
         Choice::Teams => accounts.iter().any(|a| a.kind == ConfigKind::Teams),
@@ -124,9 +125,9 @@ impl Onboarding {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Let Birdsong read Messages and Mail"))
+                    .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Let Birdsong read Messages, Mail and WhatsApp"))
                     .child(div().text_size(px(13.5)).text_color(t.text2).child(
-                        "iMessage and Apple Mail keep their data in protected folders. macOS lets Birdsong read them only with Full Disk Access. Birdsong reads them on this Mac and uploads nothing.",
+                        "iMessage, Apple Mail and WhatsApp for Mac keep their data in protected folders. macOS lets Birdsong read them only with Full Disk Access. Birdsong reads them on this Mac and uploads nothing.",
                     )),
             )
             .child(
@@ -146,7 +147,7 @@ impl Onboarding {
                 on,
                 if on { "Full Disk Access is on" } else { "Waiting for Full Disk Access…" },
                 if on {
-                    "Birdsong can read iMessage and Apple Mail. It checks again each time it runs and tells you if access stops."
+                    "Birdsong can read iMessage, Apple Mail and WhatsApp. It checks again each time it runs and tells you if access stops."
                 } else {
                     "This page checks by itself. You do not need to press anything after you turn on the switch."
                 },
@@ -156,7 +157,7 @@ impl Onboarding {
                 div()
                     .flex()
                     .items_center()
-                    .child(button(t, "ob-access-skip", if on { "Back" } else { "Skip: I don't use iMessage or Apple Mail" }, Kind::Ghost, false, cx.listener(
+                    .child(button(t, "ob-access-skip", if on { "Back" } else { "Skip: I don't use these apps" }, Kind::Ghost, false, cx.listener(
                         move |this, _, _, cx| this.set_step(if on { WELCOME } else { CONNECT }, cx),
                     )))
                     .child(div().flex_1())
