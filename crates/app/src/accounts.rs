@@ -56,7 +56,7 @@ impl AccountBook {
                 Ok(())
             }
             Err(e) => anyhow::bail!(
-                "{} can't be read ({why}), so Birdsong won't overwrite it. Fix or delete the file, then try again. ({e:#})",
+                "Birdsong can't read your account list, so it won't overwrite it. Fix or delete the file, then try again.\nDetails: {} ({why}; {e:#})",
                 self.path.display()
             ),
         }
@@ -98,10 +98,21 @@ pub fn bad_config_message(path: &Path, error: &anyhow::Error, copy: Result<&Path
         Err(why) => format!("A copy could not be saved ({why})."),
     };
     format!(
-        "Birdsong couldn't read your accounts file, {}: {error:#}\n\n{saved} No accounts are loaded and nothing will be saved \
-         until the file is fixed or removed. Fix it (or delete it) and quit and reopen Birdsong.",
+        "Birdsong couldn't read your account list, so no accounts are loaded. Nothing will be saved until the file is \
+         fixed or removed. Fix or delete it, then quit and reopen Birdsong.\n\nDetails: {}: {error:#}. {saved}",
         path.display()
     )
+}
+
+/// Deletes the Keychain items a removed account leaves behind: the Matrix crypto store
+/// passphrase, and the Beeper token when no Beeper account is left.
+fn forget_keychain_items(id: &str, kind: Option<ConfigKind>, last_beeper: bool) {
+    if matches!(kind, Some(ConfigKind::Matrix | ConfigKind::Beeper)) {
+        birdsong_matrix::crypto::forget_store_passphrase(&birdsong_matrix::matrix::crypto_dir(id));
+    }
+    if kind == Some(ConfigKind::Beeper) && last_beeper {
+        birdsong_matrix::beeper::delete_token();
+    }
 }
 
 pub fn status_text(status: &AccountStatus) -> String {
@@ -321,11 +332,22 @@ impl AccountsUi {
 
     pub fn remove_account(&mut self, id: &str, cx: &mut Context<Self>) {
         let saved = self.book.remove(id);
+        // Keychain items that outlive the account's own files. The Beeper token is shared,
+        // so it stays while another Beeper account is still set up.
+        let removed_kind = self.pending_kind(id, &saved);
+        let last_beeper = !self.book.accounts().iter().any(|a| a.kind == ConfigKind::Beeper);
         self.model.update(cx, |m, cx| {
-            if let Err(e) = saved {
+            if let Err(e) = &saved {
                 m.error = Some(format!("Couldn't save the account list: {e:#}"));
             }
-            m.engine.remove_account(id);
+            // Stop it now so it leaves the lists at once; the database and disk work runs
+            // off the UI thread, and the engine's Changed event reloads the view when done.
+            m.engine.detach_account(id);
+            let (engine, id_owned) = (m.engine.clone(), id.to_string());
+            m.engine.runtime().spawn_blocking(move || {
+                engine.purge_account(&id_owned);
+                forget_keychain_items(&id_owned, removed_kind, last_beeper);
+            });
             if m.account_filter.as_deref() == Some(id) {
                 m.account_filter = None;
             }
@@ -334,10 +356,17 @@ impl AccountsUi {
                 m.thread = None;
             }
             m.statuses = crate::companion::statuses(&m.engine);
-            m.reload(cx);
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// The kind of the account being removed: from the saved list, else from the confirm dialog.
+    fn pending_kind(&self, id: &str, saved: &anyhow::Result<Option<AccountConfig>>) -> Option<ConfigKind> {
+        match saved {
+            Ok(Some(a)) => Some(a.kind),
+            _ => self.pending_removal.as_ref().filter(|a| a.id == id).map(|a| a.kind),
+        }
     }
 
     pub fn reconnect(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -429,7 +458,7 @@ impl AccountsUi {
                             .gap(px(2.))
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Accounts"))
                             .child(
-                                div().text_size(px(12.)).text_color(t.text3).child("Passwords and tokens stay on this Mac, never in config.json."),
+                                div().text_size(px(12.)).text_color(t.text3).child("Passwords and tokens stay on this Mac."),
                             ),
                     )
                     .child(button(t, "acct-close", "Done", Kind::Ghost, false, cx.listener(|this, _, w, cx| {
@@ -498,11 +527,15 @@ impl AccountsUi {
                             .gap(px(6.))
                             .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(config.label.clone()))
                             .when(config.kind == ConfigKind::Demo, |d| d.child(badge("demo", t.text3, t.selected)))
+                            .when(crate::setup::is_beta_kind(config.kind), |d| d.child(beta_badge(t)))
                             .when(config.auth_method() == AuthMethod::Oauth, |d| {
                                 d.child(badge("OAuth", hex("#2383E2"), tint("#2383E2", 0.13)))
                             }),
                     )
                     .child(div().text_size(px(12.)).text_color(t.text2).truncate().child(config.address.clone()))
+                    .when(crate::setup::is_beta_kind(config.kind), |d| {
+                        d.child(div().text_size(px(12.)).text_color(t.text3).child(crate::setup::BETA_NOTE))
+                    })
                     .child(
                         div()
                             .flex()
@@ -565,8 +598,9 @@ impl AccountsUi {
                         cx.notify();
                     })))
                     .child(button(t, "rm-confirm", "Remove", Kind::Danger, false, cx.listener(move |this, _, _, cx| {
-                        this.pending_removal = None;
+                        // Remove first: it reads the account's kind from pending_removal if the list can't be saved.
                         this.remove_account(&id, cx);
+                        this.pending_removal = None;
                     }))),
             )
     }
@@ -656,6 +690,20 @@ pub fn field(t: &Theme, label: &str, input: &Entity<InputState>, masked: bool) -
         .gap(px(4.))
         .when(!label.is_empty(), |d| d.child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child(label.to_string())))
         .child(i)
+}
+
+/// The small "Beta" label for chat platforms tested only with sample data.
+pub fn beta_badge(t: &Theme) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.5))
+        .rounded(px(3.))
+        .bg(tint("#D9A33D", 0.16))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if t.dark { hex("#E8B85A") } else { hex("#9A6A12") })
+        .child("Beta")
 }
 
 pub fn note(t: &Theme, text: impl Into<SharedString>) -> Div {

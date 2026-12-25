@@ -126,12 +126,29 @@ impl Engine {
     /// touch real data. Besides the rows and secrets it deletes the account's
     /// crypto store and cached media/avatars, best effort.
     pub fn remove_account_in(&self, id: &str, support: &std::path::Path) {
+        self.detach_account(id);
+        self.purge_account_in(id, support);
+    }
+
+    /// The fast half of removal, safe on the UI thread: stops the connector and
+    /// drops its status, so the account disappears from the lists at once.
+    pub fn detach_account(&self, id: &str) {
         if let Some(slot) = self.slots.write().remove(id)
             && let Some(t) = slot.task
         {
             t.abort();
         }
         self.statuses.write().retain(|s| s.account.id != id);
+    }
+
+    /// The slow half of removal: deletes the account's rows, secrets and files.
+    /// It touches the database and the disk, so run it off the UI thread. Emits
+    /// `Changed` when done.
+    pub fn purge_account(&self, id: &str) {
+        self.purge_account_in(id, &crate::paths::support_dir());
+    }
+
+    fn purge_account_in(&self, id: &str, support: &std::path::Path) {
         let footprint = self.store.account_footprint(id).unwrap_or_else(|e| {
             tracing::warn!("could not list cached files for {id}: {e}");
             Default::default()
@@ -488,8 +505,35 @@ mod tests {
             .unwrap();
         let cached = support.join("media").join(format!("{}.png", hex::encode(sha1::Sha1::digest(b"mxc://srv/p"))));
         std::fs::write(&cached, b"x").unwrap();
+        let draft = |account: &str, title: &str| crate::outbox::Draft {
+            account_id: account.into(),
+            conversation_id: format!("{account}-c"),
+            conversation_external_id: "x".into(),
+            conversation_title: title.into(),
+            network: Some("Mail".into()),
+            body: "secret words".into(),
+            ..Default::default()
+        };
+        let sent = engine.store.enqueue_draft(&draft("a", "Lunch")).unwrap();
+        engine.store.set_outbox_status(&sent.id, OutboxStatus::Sent, None).unwrap();
+        let failed = engine.store.enqueue_draft(&draft("a", "Rent")).unwrap();
+        engine.store.set_outbox_status(&failed.id, OutboxStatus::Failed, Some("boom")).unwrap();
+        engine.store.audit("app", "send-failed", Some("boom"));
+        engine.store.enqueue_draft(&draft("b", "Other")).unwrap();
+        let audit = |store: &Store| -> Vec<String> {
+            store
+                .read(|c| {
+                    let mut s = c.prepare("SELECT detail FROM audit_log ORDER BY id")?;
+                    Ok(s.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
+                })
+                .unwrap()
+        };
+        assert_eq!(audit(&engine.store).len(), 4);
 
         engine.remove_account_in("a", &support);
+        let left = engine.store.outbox(None).unwrap();
+        assert_eq!(left.iter().map(|i| i.account_id.as_str()).collect::<Vec<_>>(), ["b"], "sent and failed drafts go too");
+        assert_eq!(audit(&engine.store), ["Mail:Other"]);
         assert!(!support.join("crypto/a").exists());
         assert!(!cached.exists());
         assert!(support.join("crypto/other").exists());

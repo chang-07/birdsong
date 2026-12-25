@@ -93,7 +93,7 @@ fn list_accounts() {
     let env = Env::new();
     assert_eq!(
         ok(&env, "list_accounts", json!({})),
-        "chat  WhatsApp  Chang Li  [connected]
+        "chat  WhatsApp  Alex Li  [connected]
 chat  Discord  chang  [connected]
 chat  iMessage/SMS  (Messages app)
 mail  account=work  me@work.example
@@ -296,26 +296,26 @@ fn drafts_only_queue_and_never_send() {
     let env = Env::new();
     let before = writes();
     let a = ok(&env, "draft_message", json!({"chat": "Test Person", "body": "  see you then  "}));
-    assert_eq!(redact(&a), "Queued draft <ID> [pending] to iMessage · Test Person. Not sent: Chang approves it in Birdsong's Drafts.");
+    assert_eq!(redact(&a), "Queued draft <ID> [pending] to iMessage · Test Person. Not sent: the user approves it in Birdsong's Drafts.");
     let b = ok(&env, "draft_message", json!({"chat_id": "!dc1:beeper.com", "message": "gg"}));
     assert_eq!(
         redact(&b),
-        "Queued draft <ID> [pending] to Discord · Gaming. Not sent: Chang approves it in Birdsong's Drafts."
+        "Queued draft <ID> [pending] to Discord · Gaming. Not sent: the user approves it in Birdsong's Drafts."
     );
     let c = ok(&env, "draft_email", json!({"from": "work", "to": "a@x.example, b@y.example", "cc": ["c@z.example"], "subject": "Hi", "body": "Hello"}));
     assert_eq!(
         redact(&c),
-        "Queued draft <ID> [pending] email from me@work.example to a@x.example, b@y.example cc c@z.example, subject \"Hi\". Not sent: Chang approves it in Birdsong's Drafts."
+        "Queued draft <ID> [pending] email from me@work.example to a@x.example, b@y.example cc c@z.example, subject \"Hi\". Not sent: the user approves it in Birdsong's Drafts."
     );
     let d = ok(&env, "draft_email_reply", json!({"account": "work", "uid": 11, "text": "On it", "all": "yes"}));
     assert_eq!(
         redact(&d),
-        "Queued draft <ID> [pending] email from me@work.example to billing@vendor.example cc ann@client.example, carol@vendor.example, subject \"Re: Café order\". Not sent: Chang approves it in Birdsong's Drafts."
+        "Queued draft <ID> [pending] email from me@work.example to billing@vendor.example cc ann@client.example, carol@vendor.example, subject \"Re: Café order\". Not sent: the user approves it in Birdsong's Drafts."
     );
     let e = ok(&env, "draft_email_reply", json!({"message_id": "<m1@client.example>", "body": "Confirmed"}));
     assert_eq!(
         redact(&e),
-        "Queued draft <ID> [pending] email from me@work.example to ann@client.example, subject \"Re: Quarterly invoice\". Not sent: Chang approves it in Birdsong's Drafts."
+        "Queued draft <ID> [pending] email from me@work.example to ann@client.example, subject \"Re: Quarterly invoice\". Not sent: the user approves it in Birdsong's Drafts."
     );
 
     assert_eq!(err(&env, "draft_message", json!({"chat": "jordan", "body": "x"})).split('.').next(), Some("No chat matched \"jordan\""));
@@ -388,20 +388,55 @@ fn list_outbox_format() {
     );
 }
 
+const ALLOW: &[&str] = &["mcp", "--allow-mark-read"];
+
+fn ok_allowed(env: &Env, name: &str, args: Value) -> String {
+    let (text, err) = env.call_with(ALLOW, name, args);
+    assert!(!err, "{name} failed: {text}");
+    text
+}
+
+fn err_allowed(env: &Env, name: &str, args: Value) -> String {
+    let (text, err) = env.call_with(ALLOW, name, args);
+    assert!(err, "{name} should fail: {text}");
+    text
+}
+
+#[test]
+fn mark_read_is_off_by_default() {
+    let env = Env::new();
+    let replies = env.mcp(&[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})]);
+    let names: Vec<&str> = replies[0]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(!names.contains(&"mark_read"), "{names:?}");
+    assert!(err(&env, "mark_read", json!({"chats": ["Book Club"]})).starts_with("mark_read is off"));
+    assert!(!support(env.home.path()).join("requests").exists(), "nothing may be marked");
+
+    let replies = env.mcp_raw_with(ALLOW, b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}\n");
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "mark_read"));
+    let (code, _, stderr) = env.cli(&["mcp", "--bogus"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("mcp takes only --allow-mark-read"), "{stderr}");
+}
+
 #[test]
 fn mark_read_writes_read_requests() {
     let env = Env::new();
-    assert_eq!(err(&env, "mark_read", json!({})), "pass chats (ids or names from list_chats), or all: true");
+    assert_eq!(err_allowed(&env, "mark_read", json!({})), "pass chats (ids or names from list_chats), or all: true");
     assert_eq!(
-        ok(&env, "mark_read", json!({"chats": ["Book Club", "nope"]})),
+        err_allowed(&env, "mark_read", json!({"all": true})),
+        "all: true is not allowed over MCP; pass chats (ids or names from list_chats)"
+    );
+    assert_eq!(
+        ok_allowed(&env, "mark_read", json!({"chats": ["Book Club", "nope"]})),
         "Marked 1 conversation as read in Birdsong: Book Club (1). Not marked (already read, not synced into Birdsong, or no single match): nope."
     );
     assert_eq!(
-        ok(&env, "mark_read", json!({"chat_id": "!room1:beeper.com", "source": "mail"})),
+        ok_allowed(&env, "mark_read", json!({"chat_id": "!room1:beeper.com", "source": "mail"})),
         "Nothing marked: no unread conversation matched. Not marked (already read, not synced into Birdsong, or no single match): !room1:beeper.com."
     );
     assert_eq!(
-        ok(&env, "mark_read", json!({"all": true})),
+        ok_allowed(&env, "mark_read", json!({"chats": ["Book Club"], "all": false})),
         "Marked 1 conversation as read in Birdsong: Book Club (1)."
     );
     let dir = support(env.home.path()).join("requests");
@@ -453,7 +488,8 @@ fn cli_subcommands() {
     let (code, out, _) = env.cli(&[]);
     assert_eq!(code, 0);
     assert_eq!(out, format!("{}\n", birdsong_cli::cli::USAGE));
-    assert!(out.ends_with("  mcp                      stdio MCP server (read + draft only; no approve)\n"));
+    assert!(out.contains("  mcp [--allow-mark-read]  stdio MCP server (read + draft only; no approve)."));
+    assert!(out.ends_with("(it sends read receipts; all: true is always refused)\n"));
     assert_eq!(env.cli(&["frobnicate"]).0, 1);
     for (args, msg) in [
         (vec!["read"], "read needs a <chat id or name>"),
@@ -476,7 +512,7 @@ fn cli_subcommands() {
     let (_, out, _) = env.cli(&["mail", "--unread", "--account", "work"]);
     assert!(out.starts_with("## account=work  me@work.example\n● uid 11"));
     let (code, out, _) = env.cli(&["draft", "iMessage;-;+15550100", "hi", "there"]);
-    assert_eq!((code, redact(&out).as_str()), (0, "Queued draft <ID> [pending] to iMessage · Test Person. Not sent: Chang approves it in Birdsong's Drafts.\n"));
+    assert_eq!((code, redact(&out).as_str()), (0, "Queued draft <ID> [pending] to iMessage · Test Person. Not sent: the user approves it in Birdsong's Drafts.\n"));
     let (code, out, _) = env.cli(&["mail-draft", "work", "--to", "a@b.c, d@e.f", "--cc", "g@h.i", "--subject", "Plan", "see", "you"]);
     assert_eq!(code, 0);
     assert!(redact(&out).contains("email from me@work.example to a@b.c, d@e.f cc g@h.i, subject \"Plan\""));

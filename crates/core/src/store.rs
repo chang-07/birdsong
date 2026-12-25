@@ -948,7 +948,18 @@ impl Store {
         self.write(|c| {
             let tx = c.unchecked_transaction()?;
             tx.execute("DELETE FROM sync_state WHERE account_id = ?1", [id])?;
-            tx.execute("DELETE FROM outbox WHERE account_id = ?1 AND status IN ('pending', 'approved')", [id])?;
+            // audit_log has no account column: its rows name the draft's "network:title",
+            // its title, or the send error. Drop the ones that match this account's drafts.
+            tx.execute(
+                "DELETE FROM audit_log
+                 WHERE action IN ('draft', 'send', 'send-failed', 'reject', 'edit')
+                   AND detail IN (SELECT COALESCE(network, '?') || ':' || conversation_title FROM outbox WHERE account_id = ?1
+                                  UNION SELECT conversation_title FROM outbox WHERE account_id = ?1
+                                  UNION SELECT error FROM outbox WHERE account_id = ?1 AND error IS NOT NULL)",
+                [id],
+            )?;
+            // Every draft of the account, sent and failed included: their bodies are message text.
+            tx.execute("DELETE FROM outbox WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM pending_decryption WHERE account_id = ?1", [id])?;
             tx.execute("DELETE FROM accounts WHERE id = ?1", [id])?;
             tx.commit()?;

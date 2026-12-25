@@ -55,6 +55,10 @@ mod keychain {
     pub fn set(account: &str, value: &str) -> bool {
         security_framework::passwords::set_generic_password(super::KEYCHAIN_SERVICE, account, value.as_bytes()).is_ok()
     }
+
+    pub fn delete(account: &str) {
+        let _ = security_framework::passwords::delete_generic_password(super::KEYCHAIN_SERVICE, account);
+    }
 }
 
 /// Tests never touch the real login Keychain.
@@ -75,6 +79,10 @@ pub(crate) mod keychain {
         FAKE.lock().insert(account.to_string(), value.to_string());
         true
     }
+
+    pub fn delete(account: &str) {
+        FAKE.lock().remove(account);
+    }
 }
 
 fn keychain_account(dir: &Path) -> String {
@@ -94,6 +102,15 @@ fn saved_passphrase(dir: &Path, account: &str) -> Option<String> {
         cryptolog::write("found the crypto store passphrase under the old folder name but could not copy it to the new one");
     }
     Some(pass)
+}
+
+/// Deletes the crypto store passphrase for `dir` from the Keychain, including the copy
+/// filed under the pre-rename folder name. Call it when the account is removed.
+pub fn forget_store_passphrase(dir: &Path) {
+    keychain::delete(&keychain_account(dir));
+    if let Some(old) = birdsong_core::paths::swap_support_dir_name(dir) {
+        keychain::delete(&old.to_string_lossy());
+    }
 }
 
 /// Decides how to open the crypto store in `dir`. Never downgrades: a store
@@ -802,3 +819,23 @@ fn describe(r: &AnyOutgoingRequest) -> String {
     }
 }
 
+
+#[cfg(test)]
+mod removal_tests {
+    use ::core::prelude::v1::test;
+
+    use super::{forget_store_passphrase, keychain};
+
+    #[test]
+    fn forgetting_removes_the_passphrase_under_both_folder_names() {
+        let tmp = std::env::temp_dir().join(format!("birdsong-forget-{}", uuid::Uuid::new_v4().simple()));
+        let new = tmp.join("Birdsong/crypto/acct");
+        let old = tmp.join("Omnibox/crypto/acct");
+        let (new_key, old_key) = (new.to_string_lossy().into_owned(), old.to_string_lossy().into_owned());
+        assert!(keychain::set(&new_key, "p1"));
+        assert!(keychain::set(&old_key, "p1"));
+        forget_store_passphrase(&new);
+        assert!(keychain::get(&new_key).is_none());
+        assert!(keychain::get(&old_key).is_none());
+    }
+}

@@ -255,7 +255,7 @@ fn respond(mut s: TcpStream, status: &str, body: &str) {
 pub fn beeper_chats(now: i64) -> Value {
     json!([
         {"id": "!room1:beeper.com", "network": "WhatsApp", "title": "Sam Rivera", "lastActivity": iso(now - 20 * MIN), "unreadCount": 1,
-         "participants": {"items": [{"fullName": "Chang Li", "isSelf": true}, {"fullName": "Sam Rivera", "isSelf": false}]}},
+         "participants": {"items": [{"fullName": "Alex Li", "isSelf": true}, {"fullName": "Sam Rivera", "isSelf": false}]}},
         {"id": "!room2:beeper.com", "network": "Messenger", "title": "Book Club", "lastActivity": iso(now - DAY - HOUR), "unreadCount": 0,
          "participants": {"items": [{"username": "priya"}]}},
         {"id": "!dc1:beeper.com", "network": "Discord", "title": "Gaming", "lastActivity": iso(now - 2 * DAY), "unreadCount": 0}
@@ -292,7 +292,7 @@ pub fn spawn_beeper(now: i64) -> u16 {
             let chats = beeper_chats(now);
             let body = match route {
                 "/v1/accounts" => json!([
-                    {"accountID": "wa", "network": "WhatsApp", "user": {"fullName": "Chang Li"}, "status": "connected"},
+                    {"accountID": "wa", "network": "WhatsApp", "user": {"fullName": "Alex Li"}, "status": "connected"},
                     {"accountID": "dc", "network": "Discord", "user": {"username": "chang"}, "status": "connected"}
                 ]),
                 "/v1/chats" => json!({"items": chats, "hasMore": false}),
@@ -362,7 +362,11 @@ impl Env {
     }
 
     pub fn mcp_raw(&self, input: &[u8]) -> Vec<Value> {
-        let mut child = self.command(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        self.mcp_raw_with(&["mcp"], input)
+    }
+
+    pub fn mcp_raw_with(&self, args: &[&str], input: &[u8]) -> Vec<Value> {
+        let mut child = self.command(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let data = input.to_vec();
         let writer = thread::spawn(move || {
@@ -386,7 +390,13 @@ impl Env {
     }
 
     pub fn call(&self, name: &str, args: Value) -> (String, bool) {
-        let replies = self.mcp(&[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})]);
+        self.call_with(&["mcp"], name, args)
+    }
+
+    /// A tool call on a server started with `args` (for example `mcp --allow-mark-read`).
+    pub fn call_with(&self, server: &[&str], name: &str, args: Value) -> (String, bool) {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
+        let replies = self.mcp_raw_with(server, format!("{request}\n").as_bytes());
         let r = &replies[0]["result"];
         (r["content"][0]["text"].as_str().unwrap().to_string(), r["isError"].as_bool().unwrap_or(false))
     }

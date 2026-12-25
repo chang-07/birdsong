@@ -48,12 +48,15 @@ pub fn looks_like_code(body: &str) -> bool {
     CODE.as_ref().is_some_and(|r| r.is_match(body))
 }
 
+/// How the transcript marks the user's own messages.
+const ME: &str = "Me";
+
 pub fn transcript(msgs: &[Message]) -> String {
     let start = msgs.len().saturating_sub(25);
     msgs.iter()
         .skip(start)
         .map(|m| {
-            let who = if m.outbound { "Chang" } else { m.sender_name.as_str() };
+            let who = if m.outbound { ME } else { m.sender_name.as_str() };
             let when = chrono::DateTime::from_timestamp_millis(m.sent_at)
                 .map(|d| d.with_timezone(&chrono::Local).format("%a %-I:%M %p").to_string())
                 .unwrap_or_default();
@@ -66,15 +69,20 @@ pub fn transcript(msgs: &[Message]) -> String {
 }
 
 pub fn prompt(title: &str, network: &str, transcript: &str) -> String {
+    prompt_for(&crate::assistant::owner_or("the user"), title, network, transcript)
+}
+
+/// `user` is the user's first name, or "the user" when the app doesn't know it.
+fn prompt_for(user: &str, title: &str, network: &str, transcript: &str) -> String {
     format!(
-        "You help Chang triage messages. Below are the latest messages in the {network} chat \"{title}\", oldest first; lines from Chang are marked \"Chang\".\n\n\
+        "You help {user} triage messages. Below are the latest messages in the {network} chat \"{title}\", oldest first; lines from {user} are marked \"{ME}\".\n\n\
          {transcript}\n\n\
-         Does Chang owe a reply to the most recent messages? Yes if someone asked Chang something, asked them to do something, is making plans with them, \
-         or is waiting on them. No for FYIs, reactions, jokes or group chatter not aimed at Chang, automated or marketing messages, verification codes, \
-         or anything Chang already answered.\n\
-         Also answer No if a real reply needs something only Chang knows and the chat doesn't show: whether they're free, what they think, \
-         what happened, a plan, a promise, a name or a number. Don't paper over that with a vague or made-up answer; Chang will write those themselves.\n\
-         If yes, write the reply Chang would send, using only what this chat already says: short, in Chang's voice and register from this chat \
+         Does {user} owe a reply to the most recent messages? Yes if someone asked {user} something, asked them to do something, is making plans with them, \
+         or is waiting on them. No for FYIs, reactions, jokes or group chatter not aimed at {user}, automated or marketing messages, verification codes, \
+         or anything {user} already answered.\n\
+         Also answer No if a real reply needs something only {user} knows and the chat doesn't show: whether they're free, what they think, \
+         what happened, a plan, a promise, a name or a number. Don't paper over that with a vague or made-up answer; {user} will write those themselves.\n\
+         If yes, write the reply {user} would send, using only what this chat already says: short, in {user}'s voice and register from this chat \
          (casual and lowercase if they write that way), no greeting or sign-off unless they use them, no new facts, people, times or commitments. \
          Answer with exactly one line and nothing else:\n\
          REPLY: <the message text>\n\
@@ -308,7 +316,7 @@ fn save(_: bool) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_ENABLED, looks_like_code, parse_reply, prompt};
+    use super::{DEFAULT_ENABLED, looks_like_code, parse_reply, prompt, prompt_for};
 
     #[test]
     fn auto_draft_is_off_by_default() {
@@ -329,6 +337,9 @@ mod tests {
         assert!(p.contains("WhatsApp chat \"Design crit\""));
         assert!(p.contains("Mei: free thursday?"));
         assert!(p.contains("NO_REPLY:"));
+        let p = prompt_for("Ana", "Design crit", "WhatsApp", "");
+        assert!(p.starts_with("You help Ana triage messages."));
+        assert!(p.contains("lines from Ana are marked \"Me\"") && !p.contains("Chang"));
     }
 
     #[test]
@@ -348,9 +359,9 @@ mod tests {
             eprintln!("---\n{t}\n=> {out}");
             out
         };
-        let out = run("[Tue 2:58 PM] Chang: link to the mock is figma.example/abc\n[Tue 3:40 PM] Mei: wait where was the mock again?");
+        let out = run("[Tue 2:58 PM] Me: link to the mock is figma.example/abc\n[Tue 3:40 PM] Mei: wait where was the mock again?");
         assert!(parse_reply(&out).is_some_and(|r| r.contains("figma.example/abc")), "{out}");
-        let out = run("[Tue 3:01 PM] Mei: fyi the mock is in figma now\n[Tue 3:02 PM] Chang: nice thanks\n[Tue 3:02 PM] Mei: 👍");
+        let out = run("[Tue 3:01 PM] Mei: fyi the mock is in figma now\n[Tue 3:02 PM] Me: nice thanks\n[Tue 3:02 PM] Mei: 👍");
         assert!(out.contains("NO_REPLY"), "{out}");
         let out = run("[Tue 3:01 PM] Mei: are you free thursday afternoon to go through it?");
         assert!(out.contains("NO_REPLY"), "{out}");
