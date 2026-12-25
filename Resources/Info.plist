@@ -10,6 +10,8 @@
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>work.chang.birdsong</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>Birdsong</string>
 	<key>CFBundlePackageType</key>
@@ -18,6 +20,8 @@
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
@@ -28,6 +32,8 @@
 	<string>Birdsong asks Messages and Mail to send the replies you approve, and asks Mail to mark messages as read. It only sends what you approve.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Birdsong reads names and photos from your contacts so messages and chats show who they are from. It does not change your contacts.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 the Birdsong authors. MIT License.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>

@@ -2,8 +2,17 @@
 Omnibox.app/
 Birdsong.app/
 
-# Leftover from the Swift app; nothing in the build reads it.
-Vendor/
+# Leftovers from the Swift app; nothing in the build reads them. Anchored and specific
+# on purpose: macOS paths are case-insensitive, so a bare `Vendor/` would also match
+# the tracked `vendor/` folder that Cargo.toml patches gpui from.
+/Vendor/matrix-rust-sdk/
+/.build/
+/Sources/
 
+# Build output and local scratch folders.
 /target/
+/target-qa/
+/launch/
 bench-results/
+/Vendor/generated/
+/Vendor/libmatrix_sdk_crypto_ffi.a

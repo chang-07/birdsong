@@ -20,6 +20,7 @@ mod footprint;
 mod image_lru;
 mod keymap;
 mod keys;
+mod logging;
 mod media;
 mod mention;
 mod migrate;
@@ -39,6 +40,7 @@ mod snapshot;
 mod sources;
 mod views;
 mod theme;
+mod update;
 mod workspace;
 mod zoom;
 
@@ -167,7 +169,7 @@ fn private_umask() {
 fn main() {
     raise_file_limit();
     private_umask();
-    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).try_init();
+    logging::init();
     migrate::before_lock();
     let _instance = match storage::acquire_instance_lock(&paths::support_dir()) {
         Ok(Some(lock)) => Some(lock),
@@ -209,12 +211,16 @@ fn main() {
             KeyBinding::new("cmd-+", keymap::ZoomIn, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &logging::RevealLogs, _| logging::reveal());
+        cx.on_action(|_: &update::CheckForUpdates, cx| update::check_now(cx));
+        cx.on_action(|_: &update::ShowLicenses, _| update::open_licenses());
         shortcuts::bind_keys(cx);
         settings::bind_keys(cx);
         cx.set_menus(vec![Menu {
             name: "Birdsong".into(),
             items: vec![
                 MenuItem::action("Settings…", settings::OpenSettings),
+                MenuItem::action("Check for Updates…", update::CheckForUpdates),
                 MenuItem::action("Accounts…", accounts::OpenAccounts),
                 MenuItem::action("Keyboard Shortcuts…", keymap::ShowShortcuts),
                 MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding),
@@ -239,6 +245,13 @@ fn main() {
                 MenuItem::action("Calendar", workspace::GoCalendar),
             ],
             disabled: false,
+        }, Menu {
+            name: "Help".into(),
+            items: vec![
+                MenuItem::action("Reveal Logs in Finder", logging::RevealLogs),
+                MenuItem::action("Third-Party Licenses", update::ShowLicenses),
+            ],
+            disabled: false,
         }]);
         let model = cx.new(|cx| Model::new(app_engine.clone(), events, cx));
         if let Some(problem) = &config_problem {
@@ -253,6 +266,7 @@ fn main() {
         background::keep(&model, cx);
         agent::install(&model, cx);
         companion::install(&model, cx);
+        update::install(app_engine.runtime().clone(), cx);
         open_main_window(model, true, cx);
         cx.activate(true);
     });

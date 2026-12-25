@@ -21,10 +21,11 @@ pub enum Section {
     Privacy,
     Accounts,
     Shortcuts,
+    About,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [Section::General, Section::Appearance, Section::Assistant, Section::Privacy, Section::Accounts, Section::Shortcuts];
+    pub const ALL: [Section; 7] = [Section::General, Section::Appearance, Section::Assistant, Section::Privacy, Section::Accounts, Section::Shortcuts, Section::About];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -34,6 +35,7 @@ impl Section {
             Section::Privacy => "Privacy",
             Section::Accounts => "Accounts",
             Section::Shortcuts => "Shortcuts",
+            Section::About => "About",
         }
     }
 }
@@ -522,6 +524,64 @@ impl SettingsSheet {
         );
         out
     }
+
+    fn render_about(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let version = match crate::update::build_number() {
+            Some(build) => format!("{} ({build})", crate::update::current_version()),
+            None => crate::update::current_version(),
+        };
+        let available = crate::update::available(cx);
+        let update_help = available.as_ref().map(|r| format!("Birdsong {} is available on GitHub.", r.version.trim_start_matches(['v', 'V'])));
+        vec![
+            group_title(t, "About").into_any_element(),
+            row(t, "Version", None, div().text_size(px(13.)).text_color(t.text2).child(version)).into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .py(px(12.))
+                .border_b_1()
+                .border_color(t.divider)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(div().text_size(px(13.5)).text_color(t.text).child("Updates"))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(relative(1.4))
+                                .text_color(t.text3)
+                                .child(update_help.unwrap_or_else(|| "Birdsong checks GitHub for a new release once a day. It never installs anything by itself.".into())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .children(available.map(|r| small_button(t, "s-download", "Download", true).on_click(move |_, _, cx| cx.open_url(&r.url))))
+                        .child(small_button(t, "s-check-updates", "Check for Updates", false).on_click(|_, _, cx| crate::update::check_now(cx))),
+                )
+                .into_any_element(),
+            row(
+                t,
+                "Logs",
+                Some("Warnings and crash reports, in ~/Library/Logs/Birdsong. They never contain message text."),
+                small_button(t, "s-logs", "Reveal Logs", false).on_click(|_, _, _| crate::logging::reveal()),
+            )
+            .into_any_element(),
+            row(
+                t,
+                "Licenses",
+                Some("Birdsong is MIT licensed. It is built on open-source crates under their own licenses."),
+                small_button(t, "s-licenses", "Licenses", false).on_click(|_, _, _| crate::update::open_licenses()),
+            )
+            .into_any_element(),
+        ]
+    }
 }
 
 impl Render for SettingsSheet {
@@ -537,6 +597,7 @@ impl Render for SettingsSheet {
             Section::Privacy => self.render_privacy(&t, cx),
             Section::Accounts => self.render_accounts(&t, cx),
             Section::Shortcuts => self.render_shortcuts(&t, cx),
+            Section::About => self.render_about(&t, cx),
         };
         let nav = div()
             .w(px(184.))
