@@ -27,7 +27,7 @@ const GUTTER: f32 = 56.;
 const AGENDA_WIDTH: f32 = 300.;
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: f32 = 3_600_000.;
-const SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
+pub(crate) const SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
 const WEEK_PROMPT: &str =
     "Look at my calendar this week and my messages. Anything I should prepare for or reply to before these events?";
 

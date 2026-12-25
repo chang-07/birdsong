@@ -67,7 +67,8 @@ impl Theme {
             nav_hover: a(0x000000, 0.04),
             nav_active: a(0x000000, 0.07),
             highlight: a(0x000000, 0.05),
-            amber: c(0xA85B0A),
+            // Dark enough for 4.5:1 on its own 12% tint (warnings).
+            amber: c(0xA0570A),
             live: c(0x15803D),
             accent: c(0x0B7499),
             bubble_in: c(0xEFEFF2),
@@ -91,7 +92,8 @@ impl Theme {
             text: c(0xEDEDF0),
             text2: c(0xB4B4BE),
             text3: c(0x9494A0),
-            text4: c(0x7D7D88),
+            // 0x888892, not darker: the timestamp on a selected row needs 4.5:1 (WCAG AA).
+            text4: c(0x888892),
             divider: a(0xFFFFFF, 0.06),
             border: a(0xFFFFFF, 0.10),
             hover: a(0xFFFFFF, 0.04),

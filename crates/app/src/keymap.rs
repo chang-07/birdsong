@@ -482,8 +482,27 @@ pub fn install(model: Entity<Model>, cx: &mut App) {
             cx.notify();
         })
     };
-    cx.on_action(move |_: &GoAssistant, cx| set_mode(&model, Mode::Assistant, cx));
-    cx.on_action(|_: &ShowShortcuts, cx| crate::shortcuts::toggle(cx));
+    let assistant_model = model.clone();
+    cx.on_action(move |_: &GoAssistant, cx| set_mode(&assistant_model, Mode::Assistant, cx));
+    let shortcuts_model = model.clone();
+    cx.on_action(move |_: &ShowShortcuts, cx| {
+        ensure_window(&shortcuts_model, cx);
+        crate::shortcuts::toggle(cx);
+    });
+    // The workspace handles Settings while a window shows; this runs only when
+    // none does (every window closed, the app still in the menu bar).
+    cx.on_action(move |_: &crate::settings::OpenSettings, cx| {
+        ensure_window(&model, cx);
+        crate::settings::open(model.clone(), crate::settings::Section::General, cx);
+    });
+}
+
+/// Opens the main window when every window is closed, so a menu action has somewhere to show.
+fn ensure_window(model: &Entity<Model>, cx: &mut App) {
+    if cx.windows().is_empty() {
+        crate::open_main_window(model.clone(), false, cx);
+    }
+    cx.activate(true);
 }
 
 pub fn update(cx: &mut App, f: impl FnOnce(&mut KeyBindings)) {

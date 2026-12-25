@@ -35,7 +35,31 @@ pub async fn send_imessage_file(path: &Path, chat_guid: &str) -> anyhow::Result<
     let staged = stage(&dir, path).await?;
     let size = tokio::fs::metadata(&staged).await.map(|m| m.len()).unwrap_or(0);
     let linger = upload_linger(size).to_string();
-    run_script(SEND_FILE_SCRIPT, &[&staged.to_string_lossy(), chat_guid, &linger]).await
+    let wait = SEND_TIMEOUT + Duration::from_secs(upload_linger(size));
+    run_script(SEND_FILE_SCRIPT, &[&staged.to_string_lossy(), chat_guid, &linger], wait).await
+}
+
+/// How long a send may wait for Messages. An unanswered Automation consent
+/// dialog blocks osascript; without a limit the draft would stay "sending" forever.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// osascript's error when macOS has not allowed Birdsong to control the app.
+const NOT_AUTHORIZED: &str = "-1743";
+
+/// Turns osascript's error output into a message a person can act on.
+pub(crate) fn explain_failure(stderr: &str) -> String {
+    if stderr.contains(NOT_AUTHORIZED) {
+        "Allow Birdsong to control Messages in System Settings › Privacy & Security › Automation, then retry.".to_string()
+    } else {
+        format!("Messages refused the send: {}", stderr.trim())
+    }
+}
+
+pub(crate) fn timeout_message(wait: Duration) -> String {
+    format!(
+        "Messages did not answer in {} seconds. If macOS asks to let Birdsong control Messages, allow it in System Settings › Privacy & Security › Automation. Check the chat before you retry: the message may have gone out.",
+        wait.as_secs()
+    )
 }
 
 pub fn upload_linger(bytes: u64) -> u64 {
@@ -78,23 +102,25 @@ pub(crate) fn osascript_argv(script: &str, args: &[&str]) -> Vec<String> {
 }
 
 async fn run_send(script: &str, arg: &str, chat_guid: &str) -> anyhow::Result<()> {
-    run_script(script, &[arg, chat_guid]).await
+    run_script(script, &[arg, chat_guid], SEND_TIMEOUT).await
 }
 
-async fn run_script(script: &str, args: &[&str]) -> anyhow::Result<()> {
+async fn run_script(script: &str, args: &[&str], wait: Duration) -> anyhow::Result<()> {
     if !messages_running() {
-        bail!("Messages is not running; open it, then approve again");
+        bail!("Messages is not running. Open Messages, then retry.");
     }
-    let out = tokio::process::Command::new("/usr/bin/osascript")
+    let run = tokio::process::Command::new("/usr/bin/osascript")
         .args(osascript_argv(script, args))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
-        .output()
-        .await?;
+        // On timeout the future is dropped; this stops osascript with it.
+        .kill_on_drop(true)
+        .output();
+    let Ok(out) = tokio::time::timeout(wait, run).await else { bail!("{}", timeout_message(wait)) };
+    let out = out?;
     if !out.status.success() {
-        let detail = String::from_utf8_lossy(&out.stderr);
-        bail!("Messages refused the send: {}", detail.trim());
+        bail!("{}", explain_failure(&String::from_utf8_lossy(&out.stderr)));
     }
     Ok(())
 }
@@ -112,5 +138,13 @@ mod argv_tests {
         assert_eq!(argv[0], "-e");
         assert!(dd < body);
         assert_eq!(dd, 2);
+    }
+
+    #[test]
+    fn automation_denied_gets_a_plain_message() {
+        let denied = "execution error: Not authorized to send Apple events to Messages. (-1743)";
+        assert!(explain_failure(denied).starts_with("Allow Birdsong to control Messages in System Settings › Privacy & Security › Automation"));
+        assert_eq!(explain_failure("boom (-1708)\n"), "Messages refused the send: boom (-1708)");
+        assert!(timeout_message(SEND_TIMEOUT).starts_with("Messages did not answer in 30 seconds"));
     }
 }

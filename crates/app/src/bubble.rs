@@ -35,33 +35,43 @@ impl Prepared {
     }
 }
 
+fn body_key(body: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    h.finish()
+}
+
 #[derive(Default)]
 pub struct Cache {
-    bubbles: HashMap<String, (usize, Rc<Prepared>)>,
-    plain: HashMap<String, (usize, SharedString)>,
+    /// Keyed by message id; the u64 is a hash of the body, so an edit of the same length still shows.
+    bubbles: HashMap<String, (u64, Rc<Prepared>)>,
+    plain: HashMap<String, (u64, SharedString)>,
     media: BTreeSet<usize>,
 }
 
 impl Cache {
     pub fn get(&mut self, msg: &Message) -> Rc<Prepared> {
-        if let Some((len, p)) = self.bubbles.get(&msg.id)
-            && *len == msg.body.len()
+        let key = body_key(&msg.body);
+        if let Some((k, p)) = self.bubbles.get(&msg.id)
+            && *k == key
         {
             return p.clone();
         }
         let p = Rc::new(Prepared::new(msg));
-        self.bubbles.insert(msg.id.clone(), (msg.body.len(), p.clone()));
+        self.bubbles.insert(msg.id.clone(), (key, p.clone()));
         p
     }
 
     pub fn plain(&mut self, msg: &Message) -> SharedString {
-        if let Some((len, text)) = self.plain.get(&msg.id)
-            && *len == msg.body.len()
+        let key = body_key(&msg.body);
+        if let Some((k, text)) = self.plain.get(&msg.id)
+            && *k == key
         {
             return text.clone();
         }
         let text = SharedString::from(text::plain(&msg.body));
-        self.plain.insert(msg.id.clone(), (msg.body.len(), text.clone()));
+        self.plain.insert(msg.id.clone(), (key, text.clone()));
         text
     }
 
@@ -172,6 +182,13 @@ mod tests {
         assert_eq!(a.rest.as_ref(), "See this & that: https://example.com/post/0?ref=chat — thoughts?");
         first.body.push_str(" edited");
         assert!(!Rc::ptr_eq(&a, &cache.get(first)));
+        // An edit that keeps the length must still show the new text.
+        first.body = "short A".into();
+        assert_eq!(cache.get(first).rest.as_ref(), "short A");
+        assert_eq!(cache.plain(first).as_ref(), "short A");
+        first.body = "short B".into();
+        assert_eq!(cache.get(first).rest.as_ref(), "short B");
+        assert_eq!(cache.plain(first).as_ref(), "short B");
         let Some(reply) = msgs.get(1) else { return };
         let p = cache.get(reply);
         assert_eq!(p.quote.as_ref().map(|q| q.as_ref()), Some("Sam: earlier message 1"));

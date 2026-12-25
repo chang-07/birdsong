@@ -67,6 +67,15 @@ pub(crate) struct Snapshot {
     counts: birdsong_core::InboxCounts,
 }
 
+/// The id of the draft open in the editor, readable from background threads
+/// (auto-draft cleanup runs off the main thread). Kept in step by [`Model::set_outbox_editing`].
+static EDITING_DRAFT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The draft open in the drafts editor, if any. Pass it to `delete_stale_auto_drafts`.
+pub fn editing_draft() -> Option<String> {
+    EDITING_DRAFT.lock().ok().and_then(|g| g.clone())
+}
+
 pub struct Model {
     pub engine: Arc<Engine>,
     pub store: Arc<Store>,
@@ -96,6 +105,7 @@ pub struct Model {
     pub disk_access_missing: Vec<&'static str>,
     pub outbox: Vec<OutboxItem>,
     /// The draft open in the editor of the drafts sheet, kept from cleanup.
+    /// Set it with [`Model::set_outbox_editing`]; background work reads it with [`editing_draft`].
     pub outbox_editing: Option<String>,
     /// Drafts whose send is running, so a second click does nothing.
     pub sending: HashSet<String>,
@@ -887,12 +897,23 @@ impl Model {
         .detach();
     }
 
+    /// Marks the draft open in the editor, so cleanup on any thread leaves it alone.
+    pub fn set_outbox_editing(&mut self, id: Option<String>) {
+        if let Ok(mut slot) = EDITING_DRAFT.lock() {
+            slot.clone_from(&id);
+        }
+        self.outbox_editing = id;
+    }
+
+    /// Loads the drafts to approve, and the failed sends so their text is not lost.
     pub fn load_outbox(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let keep = self.outbox_editing.clone();
         let task = cx.background_executor().spawn(async move {
-            let _ = store.delete_stale_auto_drafts(keep.as_deref());
-            store.outbox(Some(OutboxStatus::Pending))
+            // Read when the cleanup runs, so a draft opened meanwhile is kept too.
+            let _ = store.delete_stale_auto_drafts(editing_draft().as_deref());
+            let mut items = store.outbox(Some(OutboxStatus::Pending))?;
+            items.extend(store.outbox(Some(OutboxStatus::Failed))?);
+            Ok::<_, birdsong_core::StoreError>(items)
         });
         cx.spawn(async move |this, cx| {
             let items = task.await.unwrap_or_default();
@@ -908,6 +929,30 @@ impl Model {
 
     pub fn pending_outbox(&self) -> impl Iterator<Item = &OutboxItem> {
         self.outbox.iter().filter(|o| o.status == OutboxStatus::Pending)
+    }
+
+    pub fn failed_outbox(&self) -> impl Iterator<Item = &OutboxItem> {
+        self.outbox.iter().filter(|o| o.status == OutboxStatus::Failed)
+    }
+
+    /// Puts a failed send back in the drafts to approve. It does not send: the person still presses Send.
+    pub fn retry_failed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (store, id) = (self.store.clone(), id.to_string());
+        self.run_draft_change(cx, move || {
+            if store.retry_failed_draft(&id, "user")? {
+                Ok(())
+            } else {
+                Err(birdsong_core::OutboxError::Dispatch("This draft is no longer in the failed list.".into()))
+            }
+        });
+    }
+
+    pub fn discard_failed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (store, id) = (self.store.clone(), id.to_string());
+        self.run_draft_change(cx, move || {
+            store.discard_failed_draft(&id, "user")?;
+            Ok(())
+        });
     }
 
     pub fn approve(&mut self, id: String, cx: &mut Context<Self>) {

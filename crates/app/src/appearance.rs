@@ -182,7 +182,8 @@ impl Accent {
         }
     }
 
-    /// The accent's color on a dark or a light theme. `None` for Mono, which uses the
+    /// The accent's color on a dark or a light theme. The light colors are links on
+    /// Paper and Mist too, so each keeps 4.5:1 there (WCAG AA). `None` for Mono, which uses the
     /// theme's own text color.
     pub fn color(self, dark: bool) -> Option<Hsla> {
         let v = match (self, dark) {
@@ -190,15 +191,15 @@ impl Accent {
             (Accent::Sky, true) => 0x55BDE0,
             (Accent::Sky, false) => 0x0B7499,
             (Accent::Blue, true) => 0x3B8EFF,
-            (Accent::Blue, false) => 0x0A6CF0,
+            (Accent::Blue, false) => 0x0A6BEE,
             (Accent::Teal, true) => 0x2DC2B4,
-            (Accent::Teal, false) => 0x0D8577,
+            (Accent::Teal, false) => 0x0D8073,
             (Accent::Green, true) => 0x3CCB7F,
-            (Accent::Green, false) => 0x12883E,
+            (Accent::Green, false) => 0x11833C,
             (Accent::Orange, true) => 0xFF8A3D,
-            (Accent::Orange, false) => 0xCB4E0A,
+            (Accent::Orange, false) => 0xC34B0A,
             (Accent::Pink, true) => 0xF0679A,
-            (Accent::Pink, false) => 0xD6336C,
+            (Accent::Pink, false) => 0xD03269,
         };
         Some(rgb(v).into())
     }
@@ -303,8 +304,8 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x2C2C2F,
             text: 0xECECEE,
             text2: 0xA8A8AD,
-            text3: 0x97979C,
-            text4: 0x858589,
+            text3: 0xA0A0A5,
+            text4: 0x98989B,
             divider: 0x2B2B2E,
             border: 0x38383C,
             hover: 0x252528,
@@ -320,7 +321,7 @@ pub fn dark(which: DarkTheme) -> Theme {
             text: 0xE6EBF2,
             text2: 0x9DA8B7,
             text3: 0x8492A4,
-            text4: 0x748091,
+            text4: 0x85909F,
             divider: 0x1C2430,
             border: 0x283343,
             hover: 0x151C26,
@@ -336,7 +337,7 @@ pub fn dark(which: DarkTheme) -> Theme {
             text: 0xF0E8E0,
             text2: 0xB3A69A,
             text3: 0x9B8E82,
-            text4: 0x897D72,
+            text4: 0x978D83,
             divider: 0x2A221C,
             border: 0x3A3029,
             hover: 0x201914,
@@ -351,8 +352,8 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x1C2820,
             text: 0xE4EEE7,
             text2: 0x9CB0A3,
-            text3: 0x7F9588,
-            text4: 0x6F8377,
+            text3: 0x8AA093,
+            text4: 0x829489,
             divider: 0x1C2820,
             border: 0x283830,
             hover: 0x141D17,
@@ -375,7 +376,7 @@ pub fn light(which: LightTheme) -> Theme {
             text: 0x1F1A15,
             text2: 0x5E554B,
             text3: 0x696055,
-            text4: 0x786F65,
+            text4: 0x6C635A,
             divider: 0xE8E0D4,
             border: 0xDDD3C5,
             hover: 0xF2ECE3,
@@ -391,7 +392,7 @@ pub fn light(which: LightTheme) -> Theme {
             text: 0x0F172A,
             text2: 0x4B5565,
             text3: 0x576174,
-            text4: 0x677082,
+            text4: 0x606879,
             divider: 0xE1E7EF,
             border: 0xD3DCE7,
             hover: 0xEDF2F7,
@@ -572,6 +573,84 @@ mod tests {
         assert_eq!(stock.primary_fg, Theme::light().primary_fg);
         let mono = with_accent(light(LightTheme::Paper), Accent::Mono);
         assert_eq!(mono.accent, mono.text);
+    }
+
+    /// WCAG relative luminance of a color laid over `bg` (fills such as `selected` carry alpha).
+    fn luminance(c: Hsla, bg: Hsla) -> f32 {
+        let (f, b) = (c.to_rgb(), bg.to_rgb());
+        let lin = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let ch = |fv: f32, bv: f32| lin(bv + (fv - bv) * f.a);
+        0.2126 * ch(f.r, b.r) + 0.7152 * ch(f.g, b.g) + 0.0722 * ch(f.b, b.b)
+    }
+
+    fn contrast(fg: Hsla, bg: Hsla, page: Hsla) -> f32 {
+        let bg_l = luminance(bg, page);
+        let bg_flat: Hsla = {
+            let (p, b) = (page.to_rgb(), bg.to_rgb());
+            gpui_kit::Rgba { r: p.r + (b.r - p.r) * b.a, g: p.g + (b.g - p.g) * b.a, b: p.b + (b.b - p.b) * b.a, a: 1. }.into()
+        };
+        let fg_l = luminance(fg, bg_flat);
+        let (hi, lo) = if fg_l > bg_l { (fg_l, bg_l) } else { (bg_l, fg_l) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn every_theme() -> Vec<(String, Theme)> {
+        let mut out = vec![];
+        for accent in Accent::ALL {
+            for d in DarkTheme::ALL {
+                out.push((format!("{} {}", d.label(), accent.label()), with_accent(dark(d), accent)));
+            }
+            for l in LightTheme::ALL {
+                out.push((format!("{} {}", l.label(), accent.label()), with_accent(light(l), accent)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn text_meets_wcag_aa_on_every_theme() {
+        let mut low = vec![];
+        for (name, t) in every_theme() {
+            let surfaces = [
+                ("page", t.page),
+                ("sidebar", t.sidebar),
+                ("field", t.field),
+                ("raised", t.raised),
+                ("muted", t.muted),
+                ("bubble_in", t.bubble_in),
+                ("hover", t.hover),
+                ("selected", t.selected),
+            ];
+            for (fg_name, fg) in [("text", t.text), ("text2", t.text2), ("text3", t.text3), ("text4", t.text4)] {
+                for (bg_name, bg) in surfaces {
+                    let c = contrast(fg, bg, t.page);
+                    if c < 4.5 {
+                        low.push(format!("{name}: {fg_name} on {bg_name} {c:.2}"));
+                    }
+                }
+            }
+            // Accent links sit on the page and on raised cards.
+            for (bg_name, bg) in [("page", t.page), ("raised", t.raised)] {
+                let c = contrast(t.accent, bg, t.page);
+                if c < 4.5 {
+                    low.push(format!("{name}: accent on {bg_name} {c:.2}"));
+                }
+            }
+            if !t.dark {
+                // Warnings: amber text on a 12% amber tint over a card.
+                let flat = {
+                    let (r, a) = (t.raised.to_rgb(), t.amber.to_rgb());
+                    let m = |x: f32, y: f32| x + (y - x) * 0.12;
+                    let v: Hsla = gpui_kit::Rgba { r: m(r.r, a.r), g: m(r.g, a.g), b: m(r.b, a.b), a: 1. }.into();
+                    v
+                };
+                let c = contrast(t.amber, flat, t.page);
+                if c < 4.5 {
+                    low.push(format!("{name}: amber on its tint {c:.2}"));
+                }
+            }
+        }
+        assert!(low.is_empty(), "below 4.5:1: {low:#?}");
     }
 
 }
