@@ -43,6 +43,11 @@ pub fn install(cx: &mut App) {
     cx.on_action(|_: &ActualSize, cx| set(1.0, true, cx));
 }
 
+/// Sets the zoom from the settings sheet, and saves it.
+pub fn choose(f: f32, cx: &mut App) {
+    set(f, true, cx);
+}
+
 fn set(f: f32, persist: bool, cx: &mut App) {
     FACTOR.store(f.to_bits(), Ordering::Relaxed);
     GENERATION.fetch_add(1, Ordering::Relaxed);

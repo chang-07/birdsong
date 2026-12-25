@@ -21,7 +21,7 @@ It is a Rust workspace with a GPUI front end. It began as a Swift app called Omn
 | Calendar | The Calendar app, Google Calendar, or Outlook. Read-only. |
 | Demo | Two accounts with scripted messages, for trying the app without credentials. |
 
-Add accounts from **Birdsong › Accounts…** inside the app.
+Add accounts from **Birdsong › Accounts…** inside the app. All other preferences are in **Birdsong › Settings…** (⌘,): open at login, text size, appearance (System, Light or Dark; five dark themes, three light themes and an accent color), the assistant, link previews and Full Disk Access.
 
 ## Build and run
 
@@ -91,8 +91,8 @@ macOS asks for most of these when the app first needs them:
 
 The assistant runs the `claude` command (Claude Code) on your Mac. When you ask it a question, summarize a thread or ask for a suggested reply, the message text it reads is sent to Anthropic.
 
-- **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on from the Birdsong menu.
-- **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off from the Birdsong menu if you do not want that.
+- **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on in Settings › Assistant.
+- **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off in Settings › Assistant if you do not want that.
 - Birdsong has no server of its own. It talks to your mail, Matrix and Beeper providers directly, and the database stays on your Mac.
 
 ## Layout

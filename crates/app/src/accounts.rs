@@ -17,10 +17,6 @@ use crate::theme::{Theme, hex, tint};
 
 actions!(accounts, [OpenAccounts, ShowOnboarding]);
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-,", OpenAccounts, None)]);
-}
-
 pub struct AccountBook {
     path: PathBuf,
     pub config: Configuration,

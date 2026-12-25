@@ -299,6 +299,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(300).await;
         shot("12-assistant-home-dark", cx);
         let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+        settings_scenes(window, &model, &shot, cx).await;
         crate::accounts::snapshot_scenes(window, &ws, &model, &shot, cx).await;
         cx.update(|cx| cx.quit());
     })
@@ -321,6 +322,53 @@ fn capture(dir: &std::path::Path, name: &str, window: AnyWindowHandle, cx: &mut 
         }
         Err(e) => eprintln!("snapshot {name}: {e:#}"),
     });
+}
+
+/// The Settings sheet, then the inbox in each theme.
+async fn settings_scenes(window: AnyWindowHandle, model: &Entity<Model>, shot: &impl Fn(&str, &mut AsyncApp), cx: &mut AsyncApp) {
+    use crate::appearance::{Accent, DarkTheme, LightTheme, dark, light, with_accent};
+    use crate::settings::Section;
+    let exec = cx.background_executor().clone();
+    let wait = |ms| exec.timer(Duration::from_millis(ms));
+    let refresh = |cx: &mut AsyncApp| {
+        let _ = window.update(cx, |_, w, _| w.refresh());
+    };
+    for (name, section) in [("15-settings-general", Section::General), ("16-settings-appearance", Section::Appearance), ("17-settings-privacy", Section::Privacy), ("18-settings-assistant", Section::Assistant)] {
+        let m = model.clone();
+        cx.update(|cx| crate::settings::open(m, section, cx));
+        wait(600).await;
+        refresh(cx);
+        wait(200).await;
+        shot(name, cx);
+    }
+    cx.update(crate::settings::close);
+    model.update(cx, |m, cx| m.show_space_at(1, cx));
+    wait(400).await;
+    let themes = [
+        ("19-theme-graphite-blue", with_accent(dark(DarkTheme::Graphite), Accent::Blue)),
+        ("20-theme-slate-teal", with_accent(dark(DarkTheme::Slate), Accent::Teal)),
+        ("21-theme-dusk-orange", with_accent(dark(DarkTheme::Dusk), Accent::Orange)),
+        ("22-theme-forest-green", with_accent(dark(DarkTheme::Forest), Accent::Green)),
+        ("23-theme-paper-mono", with_accent(light(LightTheme::Paper), Accent::Mono)),
+        ("24-theme-mist-blue", with_accent(light(LightTheme::Mist), Accent::Blue)),
+    ];
+    for (name, theme) in themes {
+        let _ = window.update(cx, |_, w, cx| crate::apply_theme(theme, w, cx));
+        wait(400).await;
+        refresh(cx);
+        wait(200).await;
+        shot(name, cx);
+    }
+    let m = model.clone();
+    let _ = window.update(cx, |_, w, cx| crate::apply_theme(with_accent(dark(DarkTheme::Slate), Accent::Blue), w, cx));
+    cx.update(|cx| crate::settings::open(m, Section::Appearance, cx));
+    wait(600).await;
+    refresh(cx);
+    wait(200).await;
+    shot("25-settings-appearance-slate", cx);
+    cx.update(crate::settings::close);
+    let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+    wait(300).await;
 }
 
 async fn media_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {

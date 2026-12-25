@@ -58,6 +58,7 @@ pub enum ShortcutAction {
     AgentSwitcher,
     Search,
     Shortcuts,
+    Settings,
     Accounts,
     Approvals,
     NextChat,
@@ -86,13 +87,14 @@ pub enum ShortcutAction {
 
 use ShortcutAction as S;
 
-pub const ALL: [ShortcutAction; 38] = [
+pub const ALL: [ShortcutAction; 39] = [
     S::NewAsk,
     S::Palette,
     S::ChatSwitcher,
     S::AgentSwitcher,
     S::Search,
     S::Shortcuts,
+    S::Settings,
     S::Accounts,
     S::Approvals,
     S::NextChat,
@@ -142,6 +144,7 @@ impl ShortcutAction {
             S::AgentSwitcher => "agentSwitcher",
             S::Search => "search",
             S::Shortcuts => "shortcuts",
+            S::Settings => "settings",
             S::Accounts => "accounts",
             S::Approvals => "approvals",
             S::NextChat => "nextChat",
@@ -181,6 +184,7 @@ impl ShortcutAction {
             S::AgentSwitcher => "Jump to an assistant chat",
             S::Search => "Search",
             S::Shortcuts => "Keyboard shortcuts",
+            S::Settings => "Settings",
             S::Accounts => "Accounts",
             S::Approvals => "Drafts to approve",
             S::NextChat => "Next chat",
@@ -210,7 +214,7 @@ impl ShortcutAction {
 
     pub fn group(self) -> &'static str {
         match self {
-            S::NewAsk | S::Palette | S::ChatSwitcher | S::AgentSwitcher | S::Search | S::Shortcuts | S::Accounts | S::Approvals => "General",
+            S::NewAsk | S::Palette | S::ChatSwitcher | S::AgentSwitcher | S::Search | S::Shortcuts | S::Settings | S::Accounts | S::Approvals => "General",
             S::NextChat
             | S::PreviousChat
             | S::NextSection
@@ -236,7 +240,8 @@ impl ShortcutAction {
             S::AgentSwitcher => b("p", COMMAND),
             S::Search => b("f", COMMAND),
             S::Shortcuts => b("/", COMMAND),
-            S::Accounts => b(",", COMMAND),
+            S::Settings => b(",", COMMAND),
+            S::Accounts => None,
             S::Approvals => b("e", COMMAND | SHIFT),
             S::NextChat => b("]", COMMAND | SHIFT),
             S::PreviousChat => b("[", COMMAND | SHIFT),
@@ -271,6 +276,7 @@ impl ShortcutAction {
             S::AgentSwitcher => Box::new(ws::AgentSwitcher),
             S::Search => Box::new(ws::FocusSearch),
             S::Shortcuts => Box::new(ShowShortcuts),
+            S::Settings => Box::new(crate::settings::OpenSettings),
             S::Accounts => Box::new(crate::accounts::OpenAccounts),
             S::Approvals => Box::new(ws::OpenApprovals),
             S::NextChat => Box::new(ws::OpenNextChat),
