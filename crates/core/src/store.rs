@@ -187,12 +187,13 @@ impl Store {
     }
 
     /// Reads mostly come straight from the memory-mapped file, so a reader's page cache
-    /// only holds pages still in the WAL; 8 MB covers that. The writer keeps a bigger
-    /// cache for ingest bursts (FTS updates touch many pages).
+    /// only holds pages still in the WAL; 4 MB covers that. The writer keeps a bigger
+    /// cache for ingest bursts (FTS updates touch many pages). The app also drops idle
+    /// caches every minute ([`Store::release_memory`]).
     fn configure(c: &Connection) -> Result<()> {
         c.busy_timeout(std::time::Duration::from_millis(2_000))?;
         c.pragma_update(None, "foreign_keys", "ON")?;
-        c.pragma_update(None, "cache_size", -8_000)?;
+        c.pragma_update(None, "cache_size", -4_000)?;
         c.pragma_update(None, "mmap_size", 268_435_456)?;
         c.pragma_update(None, "temp_store", "MEMORY")?;
         Ok(())
@@ -204,7 +205,7 @@ impl Store {
     /// back to 4 MB after a checkpoint instead of leaving it at its high-water mark.
     fn configure_writer(c: &Connection) -> Result<()> {
         c.set_prepared_statement_cache_capacity(64);
-        c.pragma_update(None, "cache_size", -16_000)?;
+        c.pragma_update(None, "cache_size", -8_000)?;
         c.pragma_update(None, "journal_size_limit", 4 * 1024 * 1024)?;
         Ok(())
     }
@@ -214,6 +215,13 @@ impl Store {
     /// doesn't while a reader holds an old snapshot; the next run retries).
     /// Hands every idle connection's page cache back to the allocator, for when the app
     /// goes to the background. Connections busy with a query are skipped.
+    /// Bytes SQLite holds on the heap right now, across every connection in the
+    /// process (page caches, prepared statements, schema), and its high-water mark.
+    pub fn heap_used() -> (i64, i64) {
+        // SAFETY: both are thread-safe reads of SQLite's global memory counters.
+        unsafe { (rusqlite::ffi::sqlite3_memory_used(), rusqlite::ffi::sqlite3_memory_highwater(0)) }
+    }
+
     pub fn release_memory(&self) {
         for c in self.readers.iter().filter_map(|r| r.try_lock()).chain(self.writer.try_lock()) {
             let _ = c.execute_batch("PRAGMA shrink_memory");
