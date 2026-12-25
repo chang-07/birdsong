@@ -2106,7 +2106,7 @@ impl Workspace {
                     .rounded(px(12.))
                     .bg(t.field)
                     .border_1()
-                    .border_color(t.primary.opacity(0.6))
+                    .border_color(t.accent.opacity(0.6))
                     .px(px(12.))
                     .py(px(10.))
                     .child(Textarea::new(&state).appearance(false))
@@ -2835,7 +2835,7 @@ fn chat_bubble(
                             .flex()
                             .items_center()
                             .text_size(px(16.))
-                            .text_color(if armed { t.primary } else { t.text4 })
+                            .text_color(if armed { t.accent } else { t.text4 })
                             .opacity((shift / crate::model::SWIPE_TRIGGER).min(1.))
                             .child("↩"),
                     )

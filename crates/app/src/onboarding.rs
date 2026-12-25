@@ -196,7 +196,7 @@ impl Onboarding {
                     .gap(px(6.))
                     .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Connect your inboxes"))
                     .child(div().text_size(px(13.5)).text_color(t.text2).child(
-                        "Add as many as you like now, or more later from Accounts (⌘,). Passwords and tokens stay on this Mac.",
+                        "Add as many as you like now, or more later from Settings (⌘,) › Accounts. Passwords and tokens stay on this Mac.",
                     )),
             )
             .child(section(t, "Email", &EMAIL, accounts, cx))

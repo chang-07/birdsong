@@ -326,6 +326,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(300).await;
         shot("12-assistant-home-dark", cx);
         let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+        settings_scenes(window, &model, &shot, cx).await;
         // Read everything: Inbox empties, while Chats and Mail still list it all.
         model.update(cx, |m, cx| {
             let ids: Vec<String> = m.store.feed(&birdsong_core::FeedQuery { filter: birdsong_core::FeedFilter::Unread, limit: 1000, ..Default::default() })
@@ -341,13 +342,12 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(700).await;
         refresh(cx);
         wait(200).await;
-        shot("15-inbox-empty", cx);
+        shot("26-inbox-empty", cx);
         model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
         wait(600).await;
         refresh(cx);
         wait(200).await;
-        shot("16-chats-all-read", cx);
-        settings_scenes(window, &model, &shot, cx).await;
+        shot("27-chats-all-read", cx);
         crate::accounts::snapshot_scenes(window, &ws, &model, &shot, cx).await;
         cx.update(|cx| cx.quit());
     })

@@ -1744,6 +1744,13 @@ impl AssistantView {
     /// Approve the confirmed drafts one at a time, stopping at the first failure.
     fn send_all(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let model = self.model.clone();
+        // Mark them as sending, so the drafts sheet does not offer Send for them.
+        let ids: Vec<String> = model.update(cx, |m, cx| {
+            let fresh: Vec<String> = ids.into_iter().filter(|id| m.sending.insert(id.clone())).collect();
+            cx.notify();
+            fresh
+        });
+        let sent_ids = ids.clone();
         let engine = model.read(cx).engine.clone();
         let rt = engine.runtime().clone();
         let task = cx.background_executor().spawn(async move {
@@ -1759,6 +1766,9 @@ impl AssistantView {
         cx.spawn(async move |_, cx| {
             let result = task.await;
             model.update(cx, |m, cx| {
+                for id in &sent_ids {
+                    m.sending.remove(id);
+                }
                 match result {
                     Ok((sent, None)) => cx.emit(crate::model::ModelEvent::Toast(format!("Sent {sent}"))),
                     Ok((sent, Some((_, e)))) => m.error = Some(format!("Sent {sent}, then stopped: {e}")),

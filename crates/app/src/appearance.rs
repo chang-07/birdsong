@@ -303,8 +303,8 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x2C2C2F,
             text: 0xECECEE,
             text2: 0xA8A8AD,
-            text3: 0x84848A,
-            text4: 0x55555A,
+            text3: 0x97979C,
+            text4: 0x858589,
             divider: 0x2B2B2E,
             border: 0x38383C,
             hover: 0x252528,
@@ -319,8 +319,8 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x1C2430,
             text: 0xE6EBF2,
             text2: 0x9DA8B7,
-            text3: 0x718095,
-            text4: 0x485466,
+            text3: 0x8492A4,
+            text4: 0x748091,
             divider: 0x1C2430,
             border: 0x283343,
             hover: 0x151C26,
@@ -335,8 +335,8 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x2A221C,
             text: 0xF0E8E0,
             text2: 0xB3A69A,
-            text3: 0x85786C,
-            text4: 0x584D44,
+            text3: 0x9B8E82,
+            text4: 0x897D72,
             divider: 0x2A221C,
             border: 0x3A3029,
             hover: 0x201914,
@@ -351,8 +351,8 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x1C2820,
             text: 0xE4EEE7,
             text2: 0x9CB0A3,
-            text3: 0x70867A,
-            text4: 0x47584E,
+            text3: 0x7F9588,
+            text4: 0x6F8377,
             divider: 0x1C2820,
             border: 0x283830,
             hover: 0x141D17,
@@ -374,8 +374,8 @@ pub fn light(which: LightTheme) -> Theme {
             muted: 0xECE5DA,
             text: 0x1F1A15,
             text2: 0x5E554B,
-            text3: 0x7A7064,
-            text4: 0xB3A99C,
+            text3: 0x696055,
+            text4: 0x786F65,
             divider: 0xE8E0D4,
             border: 0xDDD3C5,
             hover: 0xF2ECE3,
@@ -390,8 +390,8 @@ pub fn light(which: LightTheme) -> Theme {
             muted: 0xE4EAF1,
             text: 0x0F172A,
             text2: 0x4B5565,
-            text3: 0x667085,
-            text4: 0xA6B0BF,
+            text3: 0x576174,
+            text4: 0x677082,
             divider: 0xE1E7EF,
             border: 0xD3DCE7,
             hover: 0xEDF2F7,
@@ -411,17 +411,17 @@ fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
 /// fill of the accent. Buttons stay neutral. Mono uses the theme's text color and
 /// grey bubbles.
 pub fn with_accent(mut t: Theme, accent: Accent) -> Theme {
-    t.primary = t.text;
-    t.primary_fg = t.sidebar;
     // Black and White with Sky are the app's own tuned palettes: keep them exact.
     let stock = (t.dark && t.page == Theme::dark().page) || (!t.dark && t.page == Theme::light().page);
     if accent == Accent::Sky && stock {
         return t;
     }
+    t.primary = t.text;
+    t.primary_fg = if t.dark { t.sidebar } else { gpui_kit::rgb(0xFFFFFF).into() };
     match accent.color(t.dark) {
         None => {
             t.accent = t.text;
-            t.bubble_out = mix(t.page, t.text, if t.dark { 0.16 } else { 0.10 });
+            t.bubble_out = mix(t.page, t.text, if t.dark { 0.16 } else { 0.20 });
             t.bubble_out_text = t.text;
         }
         Some(color) => {
@@ -569,6 +569,7 @@ mod tests {
         assert_eq!(t.primary, t.text);
         let stock = with_accent(Theme::light(), Accent::Sky);
         assert_eq!(stock.bubble_out, Theme::light().bubble_out);
+        assert_eq!(stock.primary_fg, Theme::light().primary_fg);
         let mono = with_accent(light(LightTheme::Paper), Accent::Mono);
         assert_eq!(mono.accent, mono.text);
     }
