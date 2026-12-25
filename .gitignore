@@ -16,3 +16,6 @@ Birdsong.app/
 bench-results/
 /Vendor/generated/
 /Vendor/libmatrix_sdk_crypto_ffi.a
+
+# Release output (scripts/release.sh).
+/dist/

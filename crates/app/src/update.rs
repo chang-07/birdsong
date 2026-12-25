@@ -1,9 +1,11 @@
-//! Update check. At launch (at most once a day) and from "Check for Updates…",
-//! Birdsong asks GitHub for the latest release and compares its tag with the running
-//! version. When it is newer, a dialog offers to open the release page. Nothing is
-//! downloaded or installed by the app. Network errors are silent for the launch check.
+//! Update check. At launch (at most once a day after a successful check) and from
+//! "Check for Updates…", Birdsong asks for the latest release and compares its version
+//! with the running one. When it is newer, a dialog offers to open the download page.
+//! Nothing is downloaded or installed by the app. Errors are silent for the launch check.
 //!
-//! The only request is a GET to api.github.com; it carries no account or message data.
+//! The source is the GitHub releases API, or the JSON file at `BIRDSONG_UPDATE_URL` when
+//! that variable was set at build time. The only request is one GET; it carries no
+//! account or message data. Pre-releases are offered only to pre-release builds.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;
@@ -139,10 +141,77 @@ pub fn open_licenses() {
 
 // ---------- the check ----------
 
-#[derive(Clone, Debug)]
+/// Where releases are announced. Set `BIRDSONG_UPDATE_URL` when building to read a small
+/// JSON file (see [`Feed`]) from that https address instead of the GitHub API.
+const FEED_URL: Option<&str> = option_env!("BIRDSONG_UPDATE_URL");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Github,
+    Feed(&'static str),
+}
+
+fn source() -> Source {
+    match FEED_URL.map(str::trim) {
+        Some(u) if !u.is_empty() => Source::Feed(u),
+        _ => Source::Github,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
     pub url: String,
+    pub notes: Option<String>,
+    /// Marked as a pre-release by GitHub, or the version has a `-PRE` suffix.
+    pub prerelease: bool,
+}
+
+/// Why a check gave no answer. A check that worked but found nothing newer is not an error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckError {
+    /// HTTP 404: no published release (or the repository is not public).
+    NotFound,
+    /// HTTP 403 or 429 from GitHub, or 429 from a feed.
+    RateLimited,
+    /// No connection, a timeout, or another HTTP status.
+    Unreachable(String),
+    /// The answer did not have a usable version or download address.
+    Invalid(String),
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckError::NotFound => f.write_str("no release found (HTTP 404)"),
+            CheckError::RateLimited => f.write_str("rate limited"),
+            CheckError::Unreachable(e) => write!(f, "unreachable: {e}"),
+            CheckError::Invalid(e) => write!(f, "invalid answer: {e}"),
+        }
+    }
+}
+
+impl CheckError {
+    /// The text of the dialog after a manual check.
+    fn message(&self, source: Source) -> &'static str {
+        match (self, source) {
+            (CheckError::NotFound, _) => "No release found. Try again later.",
+            (CheckError::RateLimited, Source::Github) => "GitHub rate limit — try again later.",
+            (CheckError::RateLimited, Source::Feed(_)) => "The update server is busy — try again later.",
+            (CheckError::Unreachable(_), Source::Github) => "GitHub could not be reached. Try again later.",
+            (CheckError::Unreachable(_), Source::Feed(_)) => "The update server could not be reached. Try again later.",
+            (CheckError::Invalid(_), _) => "The update information could not be read. Try again later.",
+        }
+    }
+}
+
+/// Maps a non-success HTTP status to an error.
+fn status_error(status: u16, source: Source) -> CheckError {
+    match (status, source) {
+        (404, _) => CheckError::NotFound,
+        (403 | 429, Source::Github) | (429, Source::Feed(_)) => CheckError::RateLimited,
+        _ => CheckError::Unreachable(format!("HTTP {status}")),
+    }
 }
 
 struct Updates {
@@ -192,7 +261,6 @@ fn check_if_due(cx: &mut App) {
     if !is_due(now, defaults::last_check()) {
         return;
     }
-    defaults::set_last_check(now);
     check(false, cx);
 }
 
@@ -207,41 +275,62 @@ fn now_secs() -> f64 {
 
 fn check(manual: bool, cx: &mut App) {
     let Some(rt) = cx.try_global::<Updates>().map(|u| u.rt.clone()) else { return };
-    let task = rt.spawn(fetch_latest());
+    let task = rt.spawn(fetch_latest(source()));
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let result = task.await.unwrap_or_else(|e| Err(e.to_string()));
+        let result = task.await.unwrap_or_else(|e| Err(CheckError::Unreachable(e.to_string())));
         cx.update(|cx| report(result, manual, cx));
     })
     .detach();
 }
 
-fn report(result: Result<Release, String>, manual: bool, cx: &mut App) {
+/// True when `rel` should be offered to a user running `current`. Pre-releases are only
+/// offered to people who already run a pre-release.
+fn should_offer(rel: &Release, current: &str) -> bool {
+    let current_is_pre = Version::parse(current).is_some_and(|v| !v.pre.is_empty());
+    is_newer(&rel.version, current) && (!rel.prerelease || current_is_pre)
+}
+
+fn report(result: Result<Release, CheckError>, manual: bool, cx: &mut App) {
     let current = current_version();
-    match result {
+    let rel = match result {
         Err(e) => {
             tracing::info!("update check failed: {e}");
             if manual {
-                prompt(cx, "Couldn't check for updates", "GitHub could not be reached. Try again later.", None);
+                prompt(cx, "Couldn't check for updates", e.message(source()), None);
             }
+            return;
         }
-        Ok(rel) if is_newer(&rel.version, &current) => {
-            if cx.has_global::<Updates>() {
-                cx.global_mut::<Updates>().available = Some(rel.clone());
-            }
-            if manual || defaults::notified() != rel.version {
-                defaults::set_notified(&rel.version);
-                let title = format!("Birdsong {} is available", rel.version.trim_start_matches(['v', 'V']));
-                let detail = format!("You have {current}. Download the new version from GitHub, then replace the app in Applications.");
-                prompt(cx, &title, &detail, Some(rel.url));
-            }
-            cx.refresh_windows();
+        Ok(rel) => rel,
+    };
+    // A definitive answer: wait a day before the next launch check.
+    defaults::set_last_check(now_secs());
+    if should_offer(&rel, &current) {
+        if cx.has_global::<Updates>() {
+            cx.global_mut::<Updates>().available = Some(rel.clone());
         }
-        Ok(_) => {
-            if manual {
-                prompt(cx, "Birdsong is up to date", &format!("Version {current} is the latest."), None);
+        if manual || defaults::notified() != rel.version {
+            defaults::set_notified(&rel.version);
+            let title = format!("Birdsong {} is available", rel.version.trim_start_matches(['v', 'V']));
+            let mut detail = format!("You have {current}. Download the new version, then replace the app in Applications.");
+            if let Some(notes) = rel.notes.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                detail.push_str("\n\n");
+                detail.push_str(&clip(notes, 600));
             }
+            prompt(cx, &title, &detail, Some(rel.url));
         }
+        cx.refresh_windows();
+    } else if manual {
+        prompt(cx, "Birdsong is up to date", &format!("Version {current} is the latest."), None);
     }
+}
+
+fn clip(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push('…');
+    out
 }
 
 /// A native dialog on the front window. With `download`, it offers to open that page.
@@ -263,6 +352,8 @@ struct GithubRelease {
     tag_name: String,
     html_url: Option<String>,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
@@ -276,27 +367,77 @@ fn release_url(html_url: Option<&str>) -> String {
     }
 }
 
-async fn fetch_latest() -> Result<Release, String> {
+fn has_pre_suffix(version: &str) -> bool {
+    Version::parse(version).is_some_and(|v| !v.pre.is_empty())
+}
+
+fn parse_github(body: &[u8]) -> Result<Release, CheckError> {
+    let rel: GithubRelease = serde_json::from_slice(body).map_err(|e| CheckError::Invalid(e.to_string()))?;
+    if rel.draft {
+        return Err(CheckError::NotFound);
+    }
+    if Version::parse(&rel.tag_name).is_none() {
+        return Err(CheckError::Invalid(format!("tag {:?} is not a version", rel.tag_name)));
+    }
+    Ok(Release {
+        url: release_url(rel.html_url.as_deref()),
+        prerelease: rel.prerelease || has_pre_suffix(&rel.tag_name),
+        notes: rel.body,
+        version: rel.tag_name,
+    })
+}
+
+/// The file `BIRDSONG_UPDATE_URL` points at:
+/// `{ "version": "0.1.1", "url": "https://…/Birdsong-0.1.1.dmg", "notes": "…" }`.
+#[derive(serde::Deserialize)]
+struct Feed {
+    version: String,
+    url: String,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// True for an absolute `https://` address with a host.
+fn is_https(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|p| p.scheme() == "https" && p.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+fn parse_feed(body: &[u8]) -> Result<Release, CheckError> {
+    let feed: Feed = serde_json::from_slice(body).map_err(|e| CheckError::Invalid(e.to_string()))?;
+    if Version::parse(&feed.version).is_none() {
+        return Err(CheckError::Invalid(format!("{:?} is not a version", feed.version)));
+    }
+    if !is_https(&feed.url) {
+        return Err(CheckError::Invalid("the download address is not https".into()));
+    }
+    Ok(Release { prerelease: has_pre_suffix(&feed.version), version: feed.version, url: feed.url, notes: feed.notes })
+}
+
+async fn fetch_latest(source: Source) -> Result<Release, CheckError> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("Birdsong/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .build()
-        .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(LATEST_API)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status()));
+        .map_err(|e| CheckError::Unreachable(e.to_string()))?;
+    let request = match source {
+        Source::Github => client.get(LATEST_API).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28"),
+        Source::Feed(feed) => {
+            if !is_https(feed) {
+                return Err(CheckError::Invalid("BIRDSONG_UPDATE_URL is not an https address".into()));
+            }
+            client.get(feed).header("Accept", "application/json")
+        }
+    };
+    let resp = request.send().await.map_err(|e| CheckError::Unreachable(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(status_error(status.as_u16(), source));
     }
-    let rel: GithubRelease = resp.json().await.map_err(|e| e.to_string())?;
-    if rel.draft || rel.prerelease {
-        return Err("latest release is a draft or pre-release".into());
+    let body = resp.bytes().await.map_err(|e| CheckError::Unreachable(e.to_string()))?;
+    match source {
+        Source::Github => parse_github(&body),
+        Source::Feed(_) => parse_feed(&body),
     }
-    Ok(Release { url: release_url(rel.html_url.as_deref()), version: rel.tag_name })
 }
 
 // ---------- stored state ----------
@@ -394,5 +535,69 @@ mod tests {
     #[test]
     fn crate_version_parses() {
         assert!(Version::parse(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    fn rel(version: &str, prerelease: bool) -> Release {
+        Release { version: version.into(), url: RELEASES_PAGE.into(), notes: None, prerelease }
+    }
+
+    #[test]
+    fn pre_releases_are_offered_only_to_pre_release_builds() {
+        assert!(should_offer(&rel("v0.2.0", false), "0.1.0"));
+        assert!(!should_offer(&rel("v0.2.0-beta.1", true), "0.1.0"));
+        assert!(!should_offer(&rel("v0.2.0", true), "0.1.0"), "GitHub's prerelease flag counts too");
+        assert!(should_offer(&rel("v0.2.0-beta.2", true), "0.2.0-beta.1"));
+        assert!(should_offer(&rel("v0.2.0", false), "0.2.0-beta.1"));
+        assert!(!should_offer(&rel("v0.1.0", false), "0.1.0"));
+    }
+
+    #[test]
+    fn feed_json_parses() {
+        let r = parse_feed(br#"{ "version": "0.1.1", "url": "https://example.com/Birdsong-0.1.1.dmg", "notes": "Fixes." }"#).unwrap();
+        assert_eq!(r, Release { version: "0.1.1".into(), url: "https://example.com/Birdsong-0.1.1.dmg".into(), notes: Some("Fixes.".into()), prerelease: false });
+        let r = parse_feed(br#"{ "version": "v0.2.0-rc.1", "url": "https://example.com/b.dmg" }"#).unwrap();
+        assert!(r.prerelease);
+        assert_eq!(r.notes, None);
+    }
+
+    #[test]
+    fn feed_json_is_rejected_when_unsafe_or_broken() {
+        assert!(matches!(parse_feed(br#"{ "version": "0.1.1", "url": "http://example.com/b.dmg" }"#), Err(CheckError::Invalid(_))));
+        assert!(matches!(parse_feed(br#"{ "version": "0.1.1", "url": "file:///tmp/b.dmg" }"#), Err(CheckError::Invalid(_))));
+        assert!(matches!(parse_feed(br#"{ "version": "0.1.1", "url": "javascript:alert(1)" }"#), Err(CheckError::Invalid(_))));
+        assert!(matches!(parse_feed(br#"{ "version": "latest", "url": "https://example.com/b.dmg" }"#), Err(CheckError::Invalid(_))));
+        assert!(matches!(parse_feed(br#"{ "url": "https://example.com/b.dmg" }"#), Err(CheckError::Invalid(_))));
+        assert!(matches!(parse_feed(b"<html>"), Err(CheckError::Invalid(_))));
+    }
+
+    #[test]
+    fn github_json_parses() {
+        let body = br#"{ "tag_name": "v0.2.0", "html_url": "https://github.com/chang-07/birdsong/releases/tag/v0.2.0", "body": "Notes", "draft": false, "prerelease": false }"#;
+        let r = parse_github(body).unwrap();
+        assert_eq!(r.version, "v0.2.0");
+        assert_eq!(r.url, "https://github.com/chang-07/birdsong/releases/tag/v0.2.0");
+        assert_eq!(r.notes.as_deref(), Some("Notes"));
+        assert!(!r.prerelease);
+        assert!(parse_github(br#"{ "tag_name": "v0.3.0", "prerelease": true }"#).unwrap().prerelease);
+        assert_eq!(parse_github(br#"{ "tag_name": "v0.3.0", "draft": true }"#), Err(CheckError::NotFound));
+        assert!(matches!(parse_github(br#"{ "tag_name": "nightly" }"#), Err(CheckError::Invalid(_))));
+    }
+
+    #[test]
+    fn http_statuses_get_distinct_messages() {
+        assert_eq!(status_error(404, Source::Github), CheckError::NotFound);
+        assert_eq!(status_error(403, Source::Github), CheckError::RateLimited);
+        assert_eq!(status_error(429, Source::Github), CheckError::RateLimited);
+        assert!(matches!(status_error(500, Source::Github), CheckError::Unreachable(_)));
+        assert!(matches!(status_error(403, Source::Feed("https://example.com/latest.json")), CheckError::Unreachable(_)));
+        assert_eq!(CheckError::NotFound.message(Source::Github), "No release found. Try again later.");
+        assert_eq!(CheckError::RateLimited.message(Source::Github), "GitHub rate limit — try again later.");
+        assert_ne!(CheckError::NotFound.message(Source::Github), CheckError::Unreachable(String::new()).message(Source::Github));
+    }
+
+    #[test]
+    fn long_notes_are_clipped() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("abcdef", 3), "abc…");
     }
 }
