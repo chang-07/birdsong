@@ -39,6 +39,13 @@ fi
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
 EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+for bin in "$APP/Contents/MacOS/$EXECUTABLE" "$APP/Contents/MacOS/birdsong-cli"; do
+    ARCHS="$(lipo -archs "$bin")"
+    case " $ARCHS " in
+        *" arm64 "*) case " $ARCHS " in *" x86_64 "*) ;; *) echo "warning: $(basename "$bin") is $ARCHS only; Intel Macs cannot run it (build without BIRDSONG_ARCH=native)" >&2 ;; esac ;;
+        *) echo "warning: $(basename "$bin") is $ARCHS only; Apple silicon needs arm64" >&2 ;;
+    esac
+done
 
 echo "Signing with the hardened runtime…"
 # Inside out: the helper executable first, then the bundle.

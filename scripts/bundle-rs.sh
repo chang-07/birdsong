@@ -12,7 +12,12 @@
 #                            building never touches anything outside <output-dir>)
 #   BIRDSONG_SIGN_IDENTITY   override the signing identity
 #   BIRDSONG_APP_FEATURES    extra cargo features for birdsong-app, e.g. "snapshot"
+#   BIRDSONG_ARCH            universal (default): build arm64 and x86_64 and join them
+#                            with lipo; native: build only this Mac's arch (faster)
 #   CARGO_TARGET_DIR         build somewhere other than <repo>/target
+#
+# The bundle version comes from the workspace version in Cargo.toml
+# (CFBundleShortVersionString) and the git commit count (CFBundleVersion).
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ -z "$1" ]; then
@@ -33,21 +38,74 @@ if [ ! -f "$PLIST" ]; then
     exit 1
 fi
 
-echo "Building (release)…"
+# Match LSMinimumSystemVersion in Info.plist.
+export MACOSX_DEPLOYMENT_TARGET=14.0
+ARCH_MODE="${BIRDSONG_ARCH:-universal}"
+case "$ARCH_MODE" in
+    universal) TRIPLES=(aarch64-apple-darwin x86_64-apple-darwin) ;;
+    native) TRIPLES=() ;;
+    *)
+        echo "error: BIRDSONG_ARCH must be universal or native, not '$ARCH_MODE'" >&2
+        exit 64
+        ;;
+esac
+
 FEATURE_ARGS=()
 if [ -n "${BIRDSONG_APP_FEATURES:-}" ]; then
     FEATURE_ARGS=(--features "birdsong-app/${BIRDSONG_APP_FEATURES//,/,birdsong-app/}")
 fi
-(cd "$ROOT" && cargo build --release -p birdsong-app -p birdsong-cli ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"})
+build() {
+    (cd "$ROOT" && cargo build --release -p birdsong-app -p birdsong-cli ${FEATURE_ARGS[@]+"${FEATURE_ARGS[@]}"} "$@")
+}
 
-APP_BIN="$TARGET/release/birdsong-app"
-CLI_BIN="$TARGET/release/birdsong"
+STAGE_BIN="$(mktemp -d)"
+trap 'rm -rf "$STAGE_BIN"' EXIT
+APP_BIN="$STAGE_BIN/birdsong-app"
+CLI_BIN="$STAGE_BIN/birdsong"
+if [ "$ARCH_MODE" = native ]; then
+    echo "Building (release, $(uname -m) only)…"
+    build
+    cp "$TARGET/release/birdsong-app" "$APP_BIN"
+    cp "$TARGET/release/birdsong" "$CLI_BIN"
+else
+    INSTALLED="$(rustup target list --installed 2>/dev/null || true)"
+    for triple in "${TRIPLES[@]}"; do
+        if ! grep -qx "$triple" <<<"$INSTALLED"; then
+            echo "Installing the Rust target $triple…"
+            rustup target add "$triple"
+        fi
+    done
+    APP_PARTS=()
+    CLI_PARTS=()
+    for triple in "${TRIPLES[@]}"; do
+        echo "Building (release, $triple)…"
+        build --target "$triple"
+        APP_PARTS+=("$TARGET/$triple/release/birdsong-app")
+        CLI_PARTS+=("$TARGET/$triple/release/birdsong")
+    done
+    for bin in "${APP_PARTS[@]}" "${CLI_PARTS[@]}"; do
+        if [ ! -x "$bin" ]; then
+            echo "error: no executable at $bin" >&2
+            exit 1
+        fi
+    done
+    lipo -create "${APP_PARTS[@]}" -output "$APP_BIN"
+    lipo -create "${CLI_PARTS[@]}" -output "$CLI_BIN"
+fi
 for bin in "$APP_BIN" "$CLI_BIN"; do
     if [ ! -x "$bin" ]; then
         echo "error: no executable at $bin" >&2
         exit 1
     fi
+    echo "$(basename "$bin"): $(lipo -archs "$bin")"
 done
+
+VERSION="$(awk '/^\[workspace.package\]/ {p = 1; next} /^\[/ {p = 0} p && /^version *=/ {gsub(/[" ]/, "", $0); sub(/^version=/, "", $0); print; exit}' "$ROOT/Cargo.toml")"
+if [ -z "$VERSION" ]; then
+    echo "error: no version under [workspace.package] in $ROOT/Cargo.toml" >&2
+    exit 1
+fi
+BUILD_NUMBER="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
 
 EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST" 2>/dev/null || echo Birdsong)"
 
@@ -59,6 +117,14 @@ cp "$CLI_BIN" "$APP/Contents/MacOS/birdsong-cli"
 ln -s birdsong-cli "$APP/Contents/MacOS/OmniboxCLI"
 ln -s birdsong-cli "$APP/Contents/MacOS/omnibox"
 cp "$PLIST" "$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist"
+for doc in LICENSE THIRD_PARTY_NOTICES; do
+    if [ -f "$ROOT/$doc" ]; then
+        cp "$ROOT/$doc" "$APP/Contents/Resources/$doc.txt"
+    else
+        echo "warning: no $doc at $ROOT/$doc; it will be missing from the bundle" >&2
+    fi
+done
 if [ -f "$ICON" ]; then
     cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 else
@@ -94,7 +160,7 @@ else
     echo "warning: ad-hoc signed; Full Disk Access resets on every rebuild" >&2
 fi
 
-echo "Built $APP"
+echo "Built $APP (version $VERSION, build $BUILD_NUMBER, $ARCH_MODE)"
 
 if [ "${BIRDSONG_INSTALL:-0}" = 1 ]; then
     BIN_DIR="$HOME/.local/bin"
