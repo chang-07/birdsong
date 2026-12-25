@@ -39,6 +39,11 @@ codegen-units = 1
 opt-level = 3
 panic = "unwind"
 debug = "line-tables-only"
+# Debug info goes to a .dSYM next to each binary (scripts/bundle-rs.sh keeps them in
+# <output-dir>/dSYMs); the shipped binaries keep only their symbol names, so panic
+# backtraces in the log still name functions.
+split-debuginfo = "packed"
+strip = "debuginfo"
 
 [profile.dev.package."*"]
 opt-level = 2
