@@ -87,10 +87,10 @@ fn parse_with(data: &[u8], lean: bool) -> ParsedEmail {
 
     let parsed = MessageParser::default().parse(data);
     if let Some(msg) = &parsed {
-        let mut walk = Walk { msg, attachments: Vec::new(), html: None, depth: 0, lean };
+        let mut walk = Walk { msg, attachments: Vec::new(), html: Vec::new(), depth: 0, lean };
         email.text = walk.extract(0);
         email.attachments = walk.attachments;
-        email.html = walk.html;
+        email.html = (!walk.html.is_empty()).then(|| walk.html.concat());
     }
     email.date_millis = email
         .header("date")
@@ -115,7 +115,9 @@ pub fn thread_key(email: &ParsedEmail) -> String {
 struct Walk<'a, 'b> {
     msg: &'a mail_parser::Message<'b>,
     attachments: Vec<Attachment>,
-    html: Option<String>,
+    /// HTML body parts in document order. Parts of a multipart/mixed (text split around
+    /// an inline image) are all kept; of alternatives, only the chosen one.
+    html: Vec<String>,
     depth: usize,
     lean: bool,
 }
@@ -138,6 +140,9 @@ impl Walk<'_, '_> {
                     return String::new();
                 }
                 self.depth += 1;
+                let alternative = mime.starts_with("multipart/alternative");
+                // The html parts the latest html-bearing alternative added, as a range of `self.html`.
+                let mut chosen_html: Option<(usize, usize)> = None;
                 let mut alternatives: Vec<(String, String)> = Vec::new();
                 for child_id in children {
                     let child_id = *child_id as usize;
@@ -160,36 +165,166 @@ impl Walk<'_, '_> {
                         });
                         continue;
                     }
+                    let html_before = self.html.len();
                     let text = self.extract(child_id);
+                    if alternative && self.html.len() > html_before {
+                        // Alternatives are the same content: keep only the last (best) html.
+                        if let Some((start, end)) = chosen_html.take() {
+                            self.html.drain(start..end);
+                            let removed = end - start;
+                            chosen_html = Some((html_before - removed, self.html.len()));
+                        } else {
+                            chosen_html = Some((html_before, self.html.len()));
+                        }
+                    }
                     if !text.is_empty() {
                         alternatives.push((mime_type(child), text));
                     }
                 }
                 self.depth -= 1;
-                if let Some((_, plain)) = alternatives.iter().find(|(t, _)| t.starts_with("text/plain")) {
-                    return clean_plain(plain);
+                if alternative {
+                    if let Some((_, plain)) = alternatives.iter().find(|(t, _)| t.starts_with("text/plain")) {
+                        return clean_plain(plain);
+                    }
+                    return alternatives.into_iter().next().map(|(_, t)| t).unwrap_or_default();
                 }
-                alternatives.into_iter().next().map(|(_, t)| t).unwrap_or_default()
+                join_parts(alternatives)
             }
             PartType::Html(html) => {
-                if self.html.is_none() {
-                    self.html = Some(html.to_string());
-                }
+                self.html.push(html.to_string());
                 html_to_text(html)
             }
             PartType::Text(text) => {
                 if mime.starts_with("text/html") {
-                    if self.html.is_none() {
-                        self.html = Some(text.to_string());
-                    }
+                    self.html.push(text.to_string());
                     return html_to_text(text);
+                }
+                if mime.starts_with("text/calendar") {
+                    return ics_summary(text);
                 }
                 text.trim().to_string()
             }
-            PartType::Message(inner) => String::from_utf8_lossy(inner.raw_message()).trim().to_string(),
+            PartType::Message(inner) => {
+                if self.depth >= MAX_DEPTH {
+                    return String::new();
+                }
+                let mut walk = Walk { msg: inner, attachments: Vec::new(), html: Vec::new(), depth: self.depth + 1, lean: self.lean };
+                let body = walk.extract(0);
+                let (header_bytes, _) = split_headers_and_body(inner.raw_message());
+                let headers = ParsedEmail { headers: parse_headers(header_bytes), ..Default::default() };
+                embedded_message_text(&headers, &body)
+            }
             PartType::Binary(_) | PartType::InlineBinary(_) => String::new(),
         }
     }
+}
+
+/// The body parts of a multipart/mixed (or related) in order, joined. When plain text is
+/// there, html siblings are dropped, as before: they usually repeat it.
+fn join_parts(parts: Vec<(String, String)>) -> String {
+    let has_plain = parts.iter().any(|(t, _)| t.starts_with("text/plain"));
+    let pieces: Vec<String> = parts
+        .into_iter()
+        .filter(|(t, _)| !(has_plain && t.starts_with("text/html")))
+        .map(|(t, text)| if t.starts_with("text/plain") { clean_plain(&text) } else { text })
+        .filter(|t| !t.is_empty())
+        .collect();
+    pieces.join("\n\n")
+}
+
+/// An inline message/rfc822 part as a short header block and its readable body,
+/// instead of its raw source.
+fn embedded_message_text(headers: &ParsedEmail, body: &str) -> String {
+    let mut out = String::from("---------- Forwarded message ----------");
+    if let Some(from) = headers.from() {
+        let who = match &from.name {
+            Some(n) if !n.is_empty() => format!("{n} <{}>", from.address),
+            _ => from.address.clone(),
+        };
+        out.push_str(&format!("\nFrom: {who}"));
+    }
+    if let Some(date) = headers.header("date") {
+        out.push_str(&format!("\nDate: {date}"));
+    }
+    if let Some(subject) = headers.subject() {
+        out.push_str(&format!("\nSubject: {subject}"));
+    }
+    if !body.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(body);
+    }
+    out
+}
+
+/// A text/calendar part as a short summary (what, when, where) instead of raw iCalendar.
+/// Text that is not iCalendar is returned trimmed.
+pub fn ics_summary(ics: &str) -> String {
+    if !ics.contains("BEGIN:VCALENDAR") {
+        return ics.trim().to_string();
+    }
+    // Unfold (RFC 5545 3.1): a line starting with a space or tab continues the last.
+    let mut lines: Vec<String> = Vec::new();
+    for raw in ics.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        match (line.strip_prefix(' ').or_else(|| line.strip_prefix('\t')), lines.last_mut()) {
+            (Some(rest), Some(last)) => last.push_str(rest),
+            _ => lines.push(line.to_string()),
+        }
+    }
+    let unescape = |v: &str| v.replace("\\n", "\n").replace("\\N", "\n").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\");
+    let (mut summary, mut start, mut location) = (None, None, None);
+    let mut in_event = false;
+    for line in &lines {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_event = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VEVENT") {
+            break;
+        }
+        if !in_event {
+            continue;
+        }
+        let Some((name_params, value)) = line.split_once(':') else { continue };
+        let mut params = name_params.split(';');
+        let name = params.next().unwrap_or_default().to_ascii_uppercase();
+        match name.as_str() {
+            "SUMMARY" if summary.is_none() => summary = Some(unescape(value)),
+            "LOCATION" if location.is_none() => location = Some(unescape(value)),
+            "DTSTART" if start.is_none() => {
+                let tzid = params.find_map(|p| p.strip_prefix("TZID=")).map(|t| t.trim_matches('"').to_string());
+                start = Some(ics_time(value.trim(), tzid.as_deref()));
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::from("Calendar invitation");
+    for (label, value) in [("What", summary), ("When", start), ("Where", location)] {
+        if let Some(v) = value.filter(|v| !v.trim().is_empty()) {
+            out.push_str(&format!("\n{label}: {}", v.trim()));
+        }
+    }
+    out
+}
+
+/// `20261103T100000Z` as `2026-11-03 10:00 UTC`, `20261103` as `2026-11-03`; anything
+/// else unchanged. A TZID is named after the time.
+fn ics_time(value: &str, tzid: Option<&str>) -> String {
+    let digits = |r: std::ops::Range<usize>| value.get(r).filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
+    let date = match (digits(0..4), digits(4..6), digits(6..8)) {
+        (Some(y), Some(m), Some(d)) => format!("{y}-{m}-{d}"),
+        _ => return value.to_string(),
+    };
+    if value.len() == 8 {
+        return date;
+    }
+    let (Some("T"), Some(h), Some(min)) = (value.get(8..9), digits(9..11), digits(11..13)) else { return value.to_string() };
+    let zone = if value.ends_with('Z') {
+        " UTC".to_string()
+    } else {
+        tzid.map(|t| format!(" ({t})")).unwrap_or_default()
+    };
+    format!("{date} {h}:{min}{zone}")
 }
 
 fn mime_type(part: &mail_parser::MessagePart) -> String {
@@ -589,6 +724,82 @@ pub fn html_to_text(html: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
+
+    fn with_charset(charset: &str, body: &[u8]) -> Vec<u8> {
+        let mut raw = format!("Message-ID: <cs@x.test>\r\nContent-Type: text/plain; charset={charset}\r\n\r\n").into_bytes();
+        raw.extend_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn legacy_cjk_charsets_decode() {
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("ISO-2022-JP", b"\x1b$B$3$s$K$A$O@$3&\x1b(B", "こんにちは世界"),
+            ("Shift_JIS", b"\x93\xfa\x96{\x8c\xea\x82\xcc\x83e\x83L\x83X\x83g", "日本語のテキスト"),
+            ("GB2312", b"\xd6\xd0\xce\xc4\xd3\xca\xbc\xfe", "中文邮件"),
+            ("Big5", b"\xc1c\xc5\xe9\xa4\xa4\xa4\xe5", "繁體中文"),
+            ("EUC-KR", b"\xc7\xd1\xb1\xb9\xbe\xee \xb8\xde\xc0\xcf", "한국어 메일"),
+        ];
+        for (charset, body, want) in cases {
+            assert_eq!(parse(&with_charset(charset, body)).text, *want, "{charset}");
+        }
+    }
+
+    #[test]
+    fn mixed_keeps_text_after_an_inline_image() {
+        let raw = fixture(
+            "Message-ID: <mix@x.test>\r\nContent-Type: multipart/mixed; boundary=b",
+            "--b\r\nContent-Type: text/plain\r\n\r\nBefore the picture.\r\n--b\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b\r\nContent-Type: text/plain\r\n\r\nAfter the picture.\r\n--b--\r\n",
+        );
+        let e = parse(&raw);
+        assert_eq!(e.text, "Before the picture.\n\nAfter the picture.");
+    }
+
+    #[test]
+    fn mixed_html_parts_are_joined_but_alternatives_are_not() {
+        let raw = fixture(
+            "Message-ID: <mixh@x.test>\r\nContent-Type: multipart/alternative; boundary=a",
+            "--a\r\nContent-Type: text/plain\r\n\r\nOne. Two.\r\n--a\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\nContent-Type: text/html\r\n\r\n<p>One.</p>\r\n--m\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--m\r\nContent-Type: text/html\r\n\r\n<p>Two.</p>\r\n--m--\r\n--a--\r\n",
+        );
+        let e = parse(&raw);
+        assert_eq!(e.text, "One. Two.");
+        assert_eq!(e.html.as_deref(), Some("<p>One.</p><p>Two.</p>"));
+        let alt = fixture(
+            "Message-ID: <alt@x.test>\r\nContent-Type: multipart/alternative; boundary=a",
+            "--a\r\nContent-Type: text/html\r\n\r\n<p>simple</p>\r\n--a\r\nContent-Type: text/html\r\n\r\n<p>rich</p>\r\n--a--\r\n",
+        );
+        assert_eq!(parse(&alt).html.as_deref(), Some("<p>rich</p>"));
+    }
+
+    #[test]
+    fn inline_rfc822_shows_headers_and_body_not_source() {
+        let raw = fixture(
+            "Message-ID: <fwd@x.test>\r\nContent-Type: multipart/mixed; boundary=b",
+            "--b\r\nContent-Type: text/plain\r\n\r\nSee below.\r\n--b\r\nContent-Type: message/rfc822\r\n\r\nFrom: Ann <ann@x.test>\r\nSubject: =?utf-8?Q?Caf=C3=A9?=\r\nDate: Tue, 3 Nov 2026 10:00:00 +0000\r\nMessage-ID: <inner@x.test>\r\nContent-Type: text/plain\r\n\r\nInner body.\r\n--b--\r\n",
+        );
+        let e = parse(&raw);
+        assert!(e.text.starts_with("See below.\n\n---------- Forwarded message ----------"), "{}", e.text);
+        assert!(e.text.contains("From: Ann <ann@x.test>"));
+        assert!(e.text.contains("Subject: Café"));
+        assert!(e.text.contains("Date: Tue, 3 Nov 2026 10:00:00 +0000"));
+        assert!(e.text.ends_with("Inner body."));
+        assert!(!e.text.contains("Message-ID"), "raw source leaked: {}", e.text);
+    }
+
+    #[test]
+    fn calendar_only_mail_shows_a_summary() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Quarterly review\\, part 2\r\nDTSTART;TZID=Europe/Berlin:20261103T100000\r\nLOCATION:Room 4\r\n  (third floor)\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let raw = fixture("Message-ID: <ics@x.test>\r\nContent-Type: text/calendar; method=REQUEST", ics);
+        assert_eq!(
+            parse(&raw).text,
+            "Calendar invitation\nWhat: Quarterly review, part 2\nWhen: 2026-11-03 10:00 (Europe/Berlin)\nWhere: Room 4 (third floor)"
+        );
+        assert_eq!(ics_time("20261103T100000Z", None), "2026-11-03 10:00 UTC");
+        assert_eq!(ics_time("20261103", None), "2026-11-03");
+        assert_eq!(ics_time("junk", None), "junk");
+        assert_eq!(ics_summary("not ics"), "not ics");
+    }
 
     fn fixture(headers: &str, body: &str) -> Vec<u8> {
         format!("{headers}\r\n\r\n{body}").into_bytes()
@@ -724,6 +935,7 @@ mod tests {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod swift_parity {
     use super::*;
+    use ::core::prelude::v1::test;
 
     /// expected.json was produced by the original Swift MIME parser (since
     /// removed from the repo) run against the .eml corpus beside it.

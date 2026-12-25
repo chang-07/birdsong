@@ -9,6 +9,10 @@ use crate::oauth::{OAuthClient, OAuthProvider, OAuthTokens};
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
     fn set(&self, key: &str, value: &str) -> std::io::Result<()>;
+    /// Forgets a secret. The default blanks it, which every reader treats as missing.
+    fn delete(&self, key: &str) {
+        let _ = self.set(key, "");
+    }
 }
 
 /// `birdsong_core::secrets`, the same files the Swift app's SecretStorage wrote.
@@ -21,6 +25,10 @@ impl SecretStore for CoreSecrets {
 
     fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
         secrets::set(key, value)
+    }
+
+    fn delete(&self, key: &str) {
+        secrets::delete(key)
     }
 }
 
@@ -57,6 +65,9 @@ pub struct CredentialResolver {
     /// The refresh token the provider rejected with `invalid_grant`. While the
     /// stored token is still this one we skip the network call.
     dead_refresh_token: parking_lot::Mutex<Option<String>>,
+    /// The mail server refused an access token since the last accepted sign-in, and the
+    /// cached token was dropped so the next attempt refreshes.
+    rejected_once: parking_lot::Mutex<bool>,
 }
 
 impl CredentialResolver {
@@ -68,6 +79,7 @@ impl CredentialResolver {
             provider_override: None,
             lock_dir: birdsong_core::paths::support_dir(),
             dead_refresh_token: parking_lot::Mutex::new(None),
+            rejected_once: parking_lot::Mutex::new(false),
         }
     }
 
@@ -135,7 +147,7 @@ impl CredentialResolver {
                 None
             }
         };
-        let Some(refresh_token) = self.secrets.get(&refresh_key) else {
+        let Some(refresh_token) = self.secrets.get(&refresh_key).filter(|t| !t.is_empty()) else {
             anyhow::bail!("\"{label}\" is not signed in \u{2014} open Accounts and reconnect")
         };
         if self.dead_refresh_token.lock().as_deref() == Some(refresh_token.as_str()) {
@@ -169,6 +181,34 @@ impl CredentialResolver {
     }
 }
 
+impl CredentialResolver {
+    /// The mail server accepted the OAuth access token.
+    pub fn oauth_accepted(&self) {
+        *self.rejected_once.lock() = false;
+    }
+
+    /// The mail server refused the OAuth access token. The first time, the cached token
+    /// is dropped so the next attempt refreshes it. If the server also refuses the token
+    /// that refresh gave, the stored sign-in is useless: it is deleted, so the account
+    /// shows as signed out and the user is asked to sign in again.
+    pub async fn oauth_rejected(&self) -> Option<NeedsReauth> {
+        let mut cached = self.cached.lock().await;
+        *cached = None;
+        let mut rejected = self.rejected_once.lock();
+        if !*rejected {
+            *rejected = true;
+            return None;
+        }
+        *rejected = false;
+        self.secrets.delete(&secrets::key(&self.config.id, Purpose::OauthRefresh));
+        tracing::warn!(account = %self.config.id, "the mail server refused a freshly refreshed OAuth token; the stored sign-in was removed");
+        Some(NeedsReauth(format!(
+            "The mail server refused the sign-in for \"{}\". Open Accounts and sign in again.",
+            self.config.label
+        )))
+    }
+}
+
 fn reconnect_message(label: &str) -> String {
     format!("The sign-in for \"{label}\" expired or was revoked. Open Accounts and reconnect it.")
 }
@@ -180,6 +220,35 @@ pub(crate) mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn a_refused_token_after_a_refresh_signs_the_account_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (provider, hits) = fake_token_endpoint(200, r#"{"access_token":"at","expires_in":3600}"#).await;
+        let store = Arc::new(MemorySecrets::default());
+        let key = secrets::key("acct-1", Purpose::OauthRefresh);
+        store.set(&key, "r1").unwrap();
+        let r = oauth_resolver(store.clone(), provider, dir.path());
+        let hits = || hits.load(std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(r.access_token().await.unwrap(), "at");
+        assert_eq!(hits(), 1);
+        // First refusal: drop the cached token and refresh on the next try.
+        assert!(r.oauth_rejected().await.is_none());
+        assert_eq!(r.access_token().await.unwrap(), "at");
+        assert_eq!(hits(), 2, "the refused token was not reused");
+        // An accepted sign-in clears the strike.
+        r.oauth_accepted();
+        assert!(r.oauth_rejected().await.is_none());
+        assert!(store.get(&key).is_some());
+        let _ = r.access_token().await.unwrap();
+        // Refused again right after a refresh: the stored sign-in goes.
+        let e = r.oauth_rejected().await.expect("needs reauth");
+        assert!(e.0.contains("sign in again"), "{}", e.0);
+        assert!(store.get(&key).is_none(), "refresh token deleted");
+        let e = r.access_token().await.unwrap_err().to_string();
+        assert!(e.contains("not signed in"), "{e}");
+    }
+
     #[derive(Default)]
     pub struct MemorySecrets(pub parking_lot::Mutex<HashMap<String, String>>);
 
@@ -190,6 +259,9 @@ pub(crate) mod tests {
         fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
             self.0.lock().insert(key.into(), value.into());
             Ok(())
+        }
+        fn delete(&self, key: &str) {
+            self.0.lock().remove(key);
         }
     }
 

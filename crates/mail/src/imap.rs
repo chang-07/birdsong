@@ -13,6 +13,9 @@ use crate::oauth::xoauth2_initial_response;
 pub enum ImapError {
     #[error("{0}")]
     Protocol(String),
+    /// The server refused the OAuth access token.
+    #[error("OAuth sign-in was rejected: {0}")]
+    AuthRejected(String),
     #[error(transparent)]
     Net(#[from] NetError),
 }
@@ -128,14 +131,14 @@ impl ImapClient {
             if line.starts_with('+') {
                 challenges += 1;
                 if challenges > 4 {
-                    return err("OAuth sign-in was rejected: the server kept challenging");
+                    return Err(ImapError::AuthRejected("the server kept challenging".into()));
                 }
                 self.conn.write(b"\r\n").await?;
                 continue;
             }
             if let Some(rest) = line.strip_prefix(&prefix) {
                 if !rest.starts_with("OK") {
-                    return err(format!("OAuth sign-in was rejected: {rest}"));
+                    return Err(ImapError::AuthRejected(rest.to_string()));
                 }
                 return Ok(());
             }
@@ -165,10 +168,7 @@ impl ImapClient {
     pub async fn fetch(&mut self, range: &str, by_uid: bool) -> ImapResult<Vec<FetchedMessage>> {
         let cmd = format!("{}FETCH {range} (UID FLAGS BODY.PEEK[])", if by_uid { "UID " } else { "" });
         let r = self.execute(&cmd).await?;
-        if !r.is_ok() {
-            return err(format!("fetch failed: {}", r.text));
-        }
-        Ok(parse_fetch(r.untagged))
+        fetch_outcome(r)
     }
 
     /// Like [`Self::fetch`], but leaves attachment bodies on the server: reads BODYSTRUCTURE
@@ -524,6 +524,22 @@ fn search_results(r: &ImapResponse) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// The messages of a body FETCH reply. A tagged NO means the server could not return
+/// some messages (for example, one was expunged or is damaged); the untagged replies
+/// that did arrive are kept, so the caller can store them and retry or skip the rest.
+/// Any other status is an error.
+pub fn fetch_outcome(r: ImapResponse) -> ImapResult<Vec<FetchedMessage>> {
+    match r.status.as_str() {
+        "OK" => Ok(parse_fetch(r.untagged)),
+        "NO" => {
+            let got = parse_fetch(r.untagged);
+            tracing::warn!(kept = got.len(), reason = %truncate(&r.text), "imap: FETCH ended with NO; keeping the partial result");
+            Ok(got)
+        }
+        _ => err(format!("fetch failed: {}", r.text)),
+    }
+}
+
 pub fn parse_fetch(untagged: Vec<ImapLine>) -> Vec<FetchedMessage> {
     let mut out = Vec::new();
     for mut line in untagged {
@@ -605,6 +621,23 @@ pub fn uid_set(uids: &[u32]) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn fetch_no_keeps_partial_results() {
+        let line = |uid: u32| ImapLine {
+            text: format!("* {uid} FETCH (UID {uid} FLAGS () BODY[] )"),
+            literals: vec![b"x".to_vec()],
+            literal_at: vec![],
+        };
+        let no = ImapResponse { untagged: vec![line(5), line(7)], status: "NO".into(), text: "Some messages could not be FETCHed".into() };
+        let got: Vec<u32> = fetch_outcome(no).unwrap().into_iter().map(|m| m.uid).collect();
+        assert_eq!(got, vec![5, 7]);
+        let empty_no = ImapResponse { untagged: vec![], status: "NO".into(), text: "gone".into() };
+        assert!(fetch_outcome(empty_no).unwrap().is_empty());
+        let bad = ImapResponse { untagged: vec![line(5)], status: "BAD".into(), text: "syntax".into() };
+        assert!(fetch_outcome(bad).is_err());
+    }
 
     #[test]
     fn literal_sizes() {

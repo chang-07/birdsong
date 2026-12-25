@@ -1116,9 +1116,51 @@ enum EngineReload {
 fn read_thread(store: &Store, id: &str, from: Option<&str>) -> Result<Option<ThreadPage>, birdsong_core::StoreError> {
     let mut page = store.conversation_window(id, from, THREAD_PAGE)?;
     for m in page.iter_mut().flat_map(|p| &mut p.messages) {
-        m.html = m.html.take().and_then(|h| birdsong_mail::reader::readable(&h));
+        m.html = m.html.take().and_then(|h| READABLE.lock().get_or_make(&m.id, &h, birdsong_mail::reader::readable));
     }
     Ok(page)
+}
+
+/// Readable HTML of recently opened messages, so opening a thread again does not parse
+/// its mail again. Keyed by message id and a hash of the HTML, so a changed body is
+/// parsed afresh.
+static READABLE: std::sync::LazyLock<parking_lot::Mutex<ReadableCache>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(ReadableCache::new(READABLE_CACHE_CAP)));
+const READABLE_CACHE_CAP: usize = 64;
+
+/// A small least-recently-used map from (message id, HTML hash) to the reader's output.
+pub(crate) struct ReadableCache {
+    cap: usize,
+    tick: u64,
+    entries: std::collections::HashMap<(String, u64), (u64, Option<String>)>,
+}
+
+impl ReadableCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), tick: 0, entries: std::collections::HashMap::new() }
+    }
+
+    /// The cached result for this message and HTML, or `make(html)`, remembered.
+    /// `make` runs with the lock held, so two loads of one message never both parse it.
+    pub(crate) fn get_or_make(&mut self, id: &str, html: &str, make: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        html.hash(&mut h);
+        let key = (id.to_string(), h.finish());
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.0 = self.tick;
+            return entry.1.clone();
+        }
+        let made = make(html);
+        if self.entries.len() >= self.cap
+            && let Some(oldest) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (self.tick, made.clone()));
+        made
+    }
 }
 
 /// A freshly loaded window of a thread, keeping the older messages that were
@@ -1243,6 +1285,7 @@ pub(crate) fn compute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
     use birdsong_core::now_millis;
 
     #[test]
@@ -1254,6 +1297,33 @@ mod tests {
         assert_eq!(next_limit(FEED_PAGE, 2 * FEED_PAGE), None);
         // Everything is listed.
         assert_eq!(next_limit(12, FEED_PAGE), None);
+    }
+
+    #[test]
+    fn readable_html_is_parsed_once_per_message() {
+        let mut cache = ReadableCache::new(2);
+        let mut calls = 0;
+        let mut read = |cache: &mut ReadableCache, id: &str, html: &str| {
+            cache.get_or_make(id, html, |h| {
+                calls += 1;
+                Some(format!("<p>{h}</p>"))
+            })
+        };
+        assert_eq!(read(&mut cache, "m1", "a").as_deref(), Some("<p>a</p>"));
+        assert_eq!(read(&mut cache, "m1", "a").as_deref(), Some("<p>a</p>"));
+        read(&mut cache, "m2", "b");
+        read(&mut cache, "m1", "a"); // m1 is now the most recent
+        read(&mut cache, "m3", "c"); // evicts m2
+        read(&mut cache, "m1", "a");
+        read(&mut cache, "m1", "changed"); // a new body is parsed afresh
+        drop(read);
+        assert_eq!(calls, 4);
+        let mut none_calls = 0;
+        let mut cache = ReadableCache::new(4);
+        for _ in 0..3 {
+            assert_eq!(cache.get_or_make("x", "h", |_| { none_calls += 1; None }), None);
+        }
+        assert_eq!(none_calls, 1, "a None result is cached too");
     }
 
     fn pending(id: u64, conversation: &str, started: i64, state: PendingState) -> PendingSend {
