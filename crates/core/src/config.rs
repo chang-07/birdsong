@@ -25,6 +25,7 @@ pub enum ConfigKind {
     Slack,
     Teams,
     Googlechat,
+    Whatsapp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,7 +91,8 @@ impl AccountConfig {
             | ConfigKind::Telegram
             | ConfigKind::Slack
             | ConfigKind::Teams
-            | ConfigKind::Googlechat => AccountKind::Matrix,
+            | ConfigKind::Googlechat
+            | ConfigKind::Whatsapp => AccountKind::Matrix,
             ConfigKind::Demo => self.presents_as.unwrap_or(AccountKind::Email),
         }
     }

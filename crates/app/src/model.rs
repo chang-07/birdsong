@@ -222,7 +222,7 @@ impl Model {
                             if disk_access::needed(&accounts) && !disk_access::granted() { disk_access::affected(&accounts) } else { Vec::new() };
                         let ids: Vec<String> = accounts
                             .iter()
-                            .filter(|a| matches!(a.kind, birdsong_core::ConfigKind::Imessage | birdsong_core::ConfigKind::Applemail))
+                            .filter(|a| matches!(a.kind, birdsong_core::ConfigKind::Imessage | birdsong_core::ConfigKind::Applemail | birdsong_core::ConfigKind::Whatsapp))
                             .map(|a| a.id.clone())
                             .collect();
                         (missing, ids)

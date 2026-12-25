@@ -30,7 +30,7 @@ pub fn granted_in(home: &Path) -> bool {
 
 /// True when one of these accounts reads a protected local database.
 pub fn needed(accounts: &[AccountConfig]) -> bool {
-    accounts.iter().any(|a| matches!(a.kind, ConfigKind::Imessage | ConfigKind::Applemail))
+    accounts.iter().any(|a| matches!(a.kind, ConfigKind::Imessage | ConfigKind::Applemail | ConfigKind::Whatsapp))
 }
 
 /// Names of the accounts that stop working without Full Disk Access, for a banner.
@@ -41,6 +41,9 @@ pub fn affected(accounts: &[AccountConfig]) -> Vec<&'static str> {
     }
     if accounts.iter().any(|a| a.kind == ConfigKind::Applemail) {
         names.push("Apple Mail");
+    }
+    if accounts.iter().any(|a| a.kind == ConfigKind::Whatsapp) {
+        names.push("WhatsApp");
     }
     names
 }
