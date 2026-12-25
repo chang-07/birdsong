@@ -16,7 +16,7 @@ use crate::imessage::{IMessageReader, is_imessage_chat};
 use crate::matcher::{self, ChatCandidate, ChatMatch, DISTANT_PAST};
 use birdsong_mail::CredentialResolver;
 use birdsong_mail::imap::uid_set;
-use birdsong_mail::mime::{self, EmailAddress};
+use birdsong_mail::mime;
 use crate::oauth::{self, Secret};
 use crate::read_requests;
 
@@ -552,29 +552,14 @@ impl Commands {
             return fail(format!("{} cannot send (no SMTP settings)", acct.address));
         }
         let e = mime::parse(&m.source);
-        let me = acct.address.to_lowercase();
-        let reply_to = e.addresses("reply-to");
-        let reply_to: Vec<EmailAddress> = if reply_to.is_empty() { e.from().into_iter().collect() } else { reply_to };
-        let not_me = |v: Vec<EmailAddress>| -> Vec<String> { v.into_iter().map(|a| a.address).filter(|a| a.to_lowercase() != me).collect() };
-        let mut to = not_me(reply_to);
-        if to.is_empty() {
-            to = not_me(e.addresses("to"));
-        }
-        if to.is_empty() {
-            to = e.addresses("to").into_iter().map(|a| a.address).collect();
-        }
+        let mine = birdsong_mail::connector::account_addresses(&acct);
+        let (to, cc) = match birdsong_mail::connector::reply_targets(&e, &mine, reply_all) {
+            Some(found) => found,
+            // A mail the user sent only to themselves: reply to the same place.
+            None => (e.addresses("to").into_iter().map(|a| a.address).collect(), vec![]),
+        };
         if to.is_empty() {
             return fail(format!("could not work out who to reply to for uid {uid}; use draft_email with explicit to"));
-        }
-        let mut cc = vec![];
-        if reply_all {
-            cc = e
-                .addresses("to")
-                .into_iter()
-                .chain(e.addresses("cc"))
-                .map(|a| a.address)
-                .filter(|a| a.to_lowercase() != me && !to.iter().any(|t| t.to_lowercase() == a.to_lowercase()))
-                .collect();
         }
         let subj = e.subject().unwrap_or_default();
         let subject = if subj.to_lowercase().starts_with("re:") { subj } else { format!("Re: {subj}") };

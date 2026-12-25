@@ -170,6 +170,17 @@ pub trait Connector: Send + Sync {
         self.send(conversation, body, None).await
     }
 
+    /// Replies to the thread's newest message and everyone on it (email Reply All).
+    /// Networks without the idea send a normal reply.
+    async fn send_reply_all(&self, conversation: &Conversation, body: &str) -> anyhow::Result<()> {
+        self.send(conversation, body, None).await
+    }
+
+    /// Whether [`Self::send_reply_all`] differs from a plain reply.
+    fn supports_reply_all(&self) -> bool {
+        false
+    }
+
     fn threads_replies(&self) -> bool {
         false
     }
