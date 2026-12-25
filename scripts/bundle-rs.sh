@@ -14,10 +14,16 @@
 #   BIRDSONG_APP_FEATURES    extra cargo features for birdsong-app, e.g. "snapshot"
 #   BIRDSONG_ARCH            universal (default): build arm64 and x86_64 and join them
 #                            with lipo; native: build only this Mac's arch (faster)
+#   BIRDSONG_BUILD           override the build number (CFBundleVersion)
 #   CARGO_TARGET_DIR         build somewhere other than <repo>/target
 #
 # The bundle version comes from the workspace version in Cargo.toml
-# (CFBundleShortVersionString) and the git commit count (CFBundleVersion).
+# (CFBundleShortVersionString). The build number (CFBundleVersion) is
+# MAJOR*10000 + MINOR*100 + PATCH of that version, so it only goes up when the
+# version does, whatever branch is built. BIRDSONG_BUILD overrides it.
+#
+# Local paths ($HOME and the repo folder) are remapped in the binaries, and the
+# debug info goes to .dSYM bundles in <output-dir>/dSYMs for crash symbolication.
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ -z "$1" ]; then
@@ -50,6 +56,44 @@ case "$ARCH_MODE" in
         ;;
 esac
 
+VERSION="$(awk '/^\[workspace.package\]/ {p = 1; next} /^\[/ {p = 0} p && /^version *=/ {gsub(/[" ]/, "", $0); sub(/^version=/, "", $0); print; exit}' "$ROOT/Cargo.toml")"
+if [ -z "$VERSION" ]; then
+    echo "error: no version under [workspace.package] in $ROOT/Cargo.toml" >&2
+    exit 1
+fi
+if [[ ! "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    echo "error: workspace version '$VERSION' is not MAJOR.MINOR.PATCH" >&2
+    exit 1
+fi
+V_MAJOR=$((10#${BASH_REMATCH[1]}))
+V_MINOR=$((10#${BASH_REMATCH[2]}))
+V_PATCH=$((10#${BASH_REMATCH[3]}))
+if [ -z "${BIRDSONG_BUILD:-}" ] && { [ "$V_MINOR" -gt 99 ] || [ "$V_PATCH" -gt 99 ]; }; then
+    echo "error: MINOR and PATCH must be 0-99 for the build number (version $VERSION); set BIRDSONG_BUILD" >&2
+    exit 1
+fi
+BUILD_NUMBER="${BIRDSONG_BUILD:-$((V_MAJOR * 10000 + V_MINOR * 100 + V_PATCH))}"
+if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+    echo "error: BIRDSONG_BUILD must be digits (with up to two dots), not '$BUILD_NUMBER'" >&2
+    exit 64
+fi
+
+# Keep this Mac's paths out of the binaries (panic locations, debug info). Later
+# remappings win, so the repo (inside $HOME) comes last. CARGO_ENCODED_RUSTFLAGS
+# separates flags with 0x1f, so paths with spaces survive.
+SEP=$'\x1f'
+REMAP="--remap-path-prefix=$HOME=~${SEP}--remap-path-prefix=$ROOT=/birdsong"
+if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+    export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS${SEP}$REMAP"
+elif [ -n "${RUSTFLAGS:-}" ]; then
+    read -r -a EXTRA_FLAGS <<<"$RUSTFLAGS"
+    JOINED="$(IFS="$SEP"; echo "${EXTRA_FLAGS[*]}")"
+    export CARGO_ENCODED_RUSTFLAGS="$JOINED${SEP}$REMAP"
+    unset RUSTFLAGS
+else
+    export CARGO_ENCODED_RUSTFLAGS="$REMAP"
+fi
+
 FEATURE_ARGS=()
 if [ -n "${BIRDSONG_APP_FEATURES:-}" ]; then
     FEATURE_ARGS=(--features "birdsong-app/${BIRDSONG_APP_FEATURES//,/,birdsong-app/}")
@@ -62,11 +106,27 @@ STAGE_BIN="$(mktemp -d)"
 trap 'rm -rf "$STAGE_BIN"' EXIT
 APP_BIN="$STAGE_BIN/birdsong-app"
 CLI_BIN="$STAGE_BIN/birdsong"
+DSYM_DIR="$OUT/dSYMs"
+rm -rf "$DSYM_DIR"
+# Copies the .dSYM bundles cargo writes next to the binaries (split-debuginfo = "packed").
+keep_dsyms() {
+    local from="$1" to="$2" name
+    mkdir -p "$to"
+    for name in birdsong-app birdsong; do
+        if [ -d "$from/$name.dSYM" ]; then
+            rm -rf "$to/$name.dSYM"
+            cp -R "$from/$name.dSYM" "$to/$name.dSYM"
+        else
+            echo "warning: no $from/$name.dSYM; crash reports from this build cannot be symbolicated" >&2
+        fi
+    done
+}
 if [ "$ARCH_MODE" = native ]; then
     echo "Building (release, $(uname -m) only)…"
     build
     cp "$TARGET/release/birdsong-app" "$APP_BIN"
     cp "$TARGET/release/birdsong" "$CLI_BIN"
+    keep_dsyms "$TARGET/release" "$DSYM_DIR/$(uname -m)"
 else
     INSTALLED="$(rustup target list --installed 2>/dev/null || true)"
     for triple in "${TRIPLES[@]}"; do
@@ -82,6 +142,7 @@ else
         build --target "$triple"
         APP_PARTS+=("$TARGET/$triple/release/birdsong-app")
         CLI_PARTS+=("$TARGET/$triple/release/birdsong")
+        keep_dsyms "$TARGET/$triple/release" "$DSYM_DIR/$triple"
     done
     for bin in "${APP_PARTS[@]}" "${CLI_PARTS[@]}"; do
         if [ ! -x "$bin" ]; then
@@ -99,13 +160,6 @@ for bin in "$APP_BIN" "$CLI_BIN"; do
     fi
     echo "$(basename "$bin"): $(lipo -archs "$bin")"
 done
-
-VERSION="$(awk '/^\[workspace.package\]/ {p = 1; next} /^\[/ {p = 0} p && /^version *=/ {gsub(/[" ]/, "", $0); sub(/^version=/, "", $0); print; exit}' "$ROOT/Cargo.toml")"
-if [ -z "$VERSION" ]; then
-    echo "error: no version under [workspace.package] in $ROOT/Cargo.toml" >&2
-    exit 1
-fi
-BUILD_NUMBER="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
 
 EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST" 2>/dev/null || echo Birdsong)"
 
@@ -152,7 +206,10 @@ IDENTITY="${BIRDSONG_SIGN_IDENTITY:-$(pick_identity)}"
 if [ -n "$IDENTITY" ] \
     && codesign --force --sign "$IDENTITY" --timestamp=none "$APP/Contents/MacOS/birdsong-cli" >/dev/null 2>&1 \
     && codesign --force --sign "$IDENTITY" --timestamp=none "$APP" >/dev/null 2>&1; then
-    echo "Signed with $(security find-identity -v -p codesigning | awk -v id="$IDENTITY" '$2 == id {sub(/^[^"]*"/, ""); sub(/"$/, ""); print; exit}')"
+    # The identity can be a SHA-1 hash or a (part of a) certificate name; show the name.
+    SIGNER="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -v id="$IDENTITY" '{name = $0; sub(/^[^"]*"/, "", name); sub(/".*$/, "", name)} $2 == id || index(name, id) {print name; exit}' || true)"
+    echo "Signed with ${SIGNER:-$IDENTITY}"
 else
     { codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/birdsong-cli" \
         && codesign --force --sign - --timestamp=none "$APP"; } >/dev/null 2>&1 \
@@ -161,6 +218,7 @@ else
 fi
 
 echo "Built $APP (version $VERSION, build $BUILD_NUMBER, $ARCH_MODE)"
+echo "Debug symbols: $DSYM_DIR"
 
 if [ "${BIRDSONG_INSTALL:-0}" = 1 ]; then
     BIN_DIR="$HOME/.local/bin"

@@ -25,6 +25,40 @@ It is a Rust workspace with a GPUI front end. It began as a Swift app called Omn
 
 Add accounts from **Birdsong › Accounts…** inside the app. All other preferences are in **Birdsong › Settings…** (⌘,): open at login, text size, appearance (System, Light or Dark; five dark themes, three light themes and an accent color), the assistant, link previews and Full Disk Access. **Settings › About** shows the version and has Check for Updates, Reveal Logs and Licenses.
 
+## Install
+
+1. Download `Birdsong-X.Y.Z.dmg` from the release page. To check the download, compare `shasum -a 256 Birdsong-X.Y.Z.dmg` with the `.sha256` file of the release.
+2. Open the DMG.
+3. Drag **Birdsong** onto the **Applications** folder in the DMG window. Then eject the DMG.
+4. Open Birdsong from Applications. The app is notarized by Apple. macOS asks once if you want to open an app that you downloaded from the internet. Click **Open**.
+5. Give Birdsong **Full Disk Access**, so it can read iMessage, WhatsApp and Apple Mail data. Onboarding shows this step and checks it for you. To do it by hand: open System Settings › Privacy & Security › Full Disk Access, click **+**, select Birdsong in Applications, and turn it on. macOS does not show a prompt for this permission.
+6. Add your accounts in **Birdsong › Accounts…**.
+7. Approve your first reply. macOS then asks if Birdsong can control **Messages** (for iMessage and SMS) or **Mail** (for Apple Mail). Click **OK**. If you click **Don't Allow**, turn it on later in System Settings › Privacy & Security › Automation › Birdsong.
+
+macOS asks for Calendars and Notifications when Birdsong first needs them. [Permissions](#permissions) lists all of them.
+
+## Uninstall
+
+1. Quit Birdsong (⌘Q). If you use the MCP server, run `claude mcp remove birdsong -s user`.
+2. Move `/Applications/Birdsong.app` to the Trash.
+3. Delete the data folder `~/Library/Application Support/Birdsong`. It holds the message store, the account list and the `secrets/` folder with your passwords and tokens. If you used the Omnibox build, also delete the `~/Library/Application Support/Omnibox` link.
+4. Delete the logs folder `~/Library/Logs/Birdsong`.
+5. Open Keychain Access and delete these items, if they exist:
+   - **Birdsong crypto store**: one item for each Matrix or Beeper account (the passphrase of the encrypted Matrix store).
+   - **beeper-desktop-api**: the Beeper Desktop token. Keep it if another tool uses it.
+   - **work.chang.birdsong** and **com.omnibox.app**: sign-ins that older builds kept in the Keychain.
+6. Delete the saved settings: `defaults delete work.chang.birdsong`.
+7. If you installed the command-line tool, delete `~/.local/bin/birdsong` and `~/.local/bin/omnibox`.
+8. Optional: remove Birdsong from the privacy lists with `tccutil reset All work.chang.birdsong`.
+
+## Report a bug
+
+1. Choose **Help › Reveal Logs in Finder** (or **Settings › About › Reveal Logs**).
+2. Attach `birdsong.log` (and `birdsong.1.log`, if it exists) to a new issue on GitHub.
+3. Write what you did, what you expected and what happened. Add the version from **Settings › About**.
+
+The code does not write message text, passwords or tokens to the log. A log line can contain account names, email addresses, chat IDs, file names, folder paths and error text from servers. Read the file before you attach it, and remove what you do not want to share.
+
 ## Build and run
 
 You need a recent stable Rust toolchain (edition 2024) and the Xcode command line tools.
@@ -35,13 +69,15 @@ BIRDSONG_ARCH=native scripts/bundle-rs.sh out  # this Mac's arch only; faster
 open out/Birdsong.app
 ```
 
-By default the script builds for both `aarch64-apple-darwin` and `x86_64-apple-darwin` (it installs the missing Rust target with `rustup`) and joins each binary with `lipo`. It sets `MACOSX_DEPLOYMENT_TARGET=14.0`, takes the bundle version from `Cargo.toml` and uses the git commit count as the build number. It also copies `LICENSE` and `THIRD_PARTY_NOTICES` into `Contents/Resources`.
+By default the script builds for both `aarch64-apple-darwin` and `x86_64-apple-darwin` (it installs the missing Rust target with `rustup`) and joins each binary with `lipo`. It sets `MACOSX_DEPLOYMENT_TARGET=14.0`, takes the bundle version from `Cargo.toml` and computes the build number as MAJOR×10000 + MINOR×100 + PATCH of that version (`BIRDSONG_BUILD` overrides it). It removes local paths from the binaries and keeps the debug symbols as `.dSYM` bundles in `<output-dir>/dSYMs`. It also copies `LICENSE` and `THIRD_PARTY_NOTICES` into `Contents/Resources`.
 
 The script builds `crates/app` as the bundle executable (`Contents/MacOS/Birdsong`) and puts the command-line tool next to it as `Contents/MacOS/birdsong-cli`. The old names `OmniboxCLI` and `omnibox` are kept there as symlinks. It signs with the first valid Apple Development identity it finds, or with `BIRDSONG_SIGN_IDENTITY` if set. With an ad-hoc signature, macOS forgets the permissions below on every rebuild.
 
 The script installs nothing outside the output folder. To also install the command-line tool as `~/.local/bin/birdsong` (with `~/.local/bin/omnibox` as a link to it), run it with `BIRDSONG_INSTALL=1`.
 
-`scripts/notarize.sh out/Birdsong.app` signs a built app with a Developer ID certificate, has Apple notarize it and wraps it in a DMG. `scripts/third-party-notices.sh` regenerates `THIRD_PARTY_NOTICES` with `cargo about` after a dependency change.
+`scripts/notarize.sh out/Birdsong.app` signs a built app with a Developer ID certificate, has Apple notarize it and wraps it in a DMG. `scripts/release.sh X.Y.Z` does a full release build: universal app, notarized DMG, checksum, debug symbols, release notes from [CHANGELOG.md](CHANGELOG.md) and a local tag. It pushes and publishes nothing; it prints the `gh release create --draft` command to run.
+
+The update check reads the GitHub releases API by default. To use a JSON file on your own server instead, build with `BIRDSONG_UPDATE_URL=https://…/latest.json`. The file has the form `{ "version": "0.1.1", "url": "https://…/Birdsong-0.1.1.dmg", "notes": "…" }`; the download URL must be https. `scripts/release.sh` writes `dist/latest.json` when `BIRDSONG_DOWNLOAD_BASE` is set. `scripts/third-party-notices.sh` regenerates `THIRD_PARTY_NOTICES` with `cargo about` after a dependency change.
 
 ## Tests
 
@@ -59,11 +95,11 @@ Everything is under `~/Library/Application Support/Birdsong/`:
 - `config.json`: the account list (no secrets).
 - `birdsong.sqlite`: the message store and the outbox.
 - `secrets/`: passwords, OAuth refresh tokens and Matrix tokens, one file each, mode 0600.
-- `media/`, `avatars/`, `link-previews/`, `crypto/`: caches and Matrix key state.
+- `media/`, `avatars/`, `link-previews/`, `crypto/`: caches and Matrix key state. The passphrase of each encrypted Matrix store is in the Keychain (item **Birdsong crypto store**), not in this folder.
 
 Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script do this so they never touch your real data.
 
-Logs are in `~/Library/Logs/Birdsong/birdsong.log` (about 5 MB, with one older file kept as `birdsong.1.log`). They hold warnings, errors and crash reports, never message text or tokens. **Help › Reveal Logs in Finder** and **Settings › About › Reveal Logs** show the folder. `RUST_LOG` changes the level, for example `RUST_LOG=birdsong=debug`.
+Logs are in `~/Library/Logs/Birdsong/birdsong.log` (about 5 MB, with one older file kept as `birdsong.1.log`). They hold warnings, errors and crash reports. The code does not log message text or tokens, but a line can contain account names, addresses, chat IDs and file paths. **Help › Reveal Logs in Finder** and **Settings › About › Reveal Logs** show the folder. `RUST_LOG` changes the level, for example `RUST_LOG=birdsong=debug`.
 
 ## Drafts, approval and the MCP server
 
@@ -93,24 +129,26 @@ claude mcp add birdsong -s user -- ~/.local/bin/birdsong mcp
 
 macOS asks for most of these when the app first needs them:
 
-- **Full Disk Access** (System Settings › Privacy & Security): to read iMessage and Apple Mail data. Add the app by hand; macOS does not prompt for this one.
-- **Contacts**: names and photos for the people in your messages. Birdsong never changes contacts.
+- **Full Disk Access** (System Settings › Privacy & Security): to read iMessage, WhatsApp and Apple Mail data. Add the app by hand; macOS does not prompt for this one.
+- **Contacts**: names and photos for the people in your messages, read from the Contacts database on your Mac. Birdsong never changes contacts.
 - **Automation** (Messages and Mail): to send the replies you approve and to mark Mail messages read.
 - **Calendars**: to show events. Birdsong never changes events.
+- **Notifications**: to tell you about new messages and drafts. Turn them off in System Settings › Notifications › Birdsong.
 
 ## Privacy
 
 Birdsong has no server of its own and no telemetry. It does not collect analytics or crash reports and sends nothing to its authors.
 
-**What stays on your Mac.** All of your data: the message store, the outbox, the account list, caches and logs are in `~/Library/Application Support/Birdsong/` and `~/Library/Logs/Birdsong/`. Passwords, OAuth refresh tokens and session keys are files in `secrets/` with mode 0600, readable only by your user.
+**What stays on your Mac.** All of your data: the message store, the outbox, the account list, caches and logs are in `~/Library/Application Support/Birdsong/` and `~/Library/Logs/Birdsong/`. Passwords, OAuth refresh tokens and session keys are files in `secrets/` with mode 0600, readable only by your user. The passphrase of the encrypted Matrix store and the Beeper Desktop token are in your login Keychain.
 
 **What Birdsong connects to.** Only the services you add, directly from your Mac:
 
 - your mail servers (IMAP and SMTP), and the OAuth sign-in pages of Google, Microsoft and Fastmail;
+- Mozilla's mail settings database (`autoconfig.thunderbird.net`), when you add a mail account whose provider Birdsong does not know. The request carries only the domain of the address (for example `example.com`), not the full address or a password;
 - Matrix homeservers, and Beeper Desktop's local API on `localhost`;
 - Telegram, Slack, Microsoft Graph (Outlook, Teams, Outlook calendar) and Google APIs (Gmail, Google Chat, Google Calendar), when you add those accounts;
-- the sites of links you receive, for link previews (you can turn these off in Settings › Privacy);
-- GitHub (`api.github.com`), once a day and when you choose **Check for Updates…**, to see if a newer release exists. The request carries no account or message data. Birdsong never downloads or installs updates by itself.
+- the sites of links you receive, for link previews. For x.com and twitter.com posts the preview comes from `api.fxtwitter.com` instead, which receives the post's URL. Link previews are off by default; turn them on or off in Settings › Privacy;
+- GitHub (`api.github.com`), once a day and when you choose **Check for Updates…**, to see if a newer release exists. A build made with `BIRDSONG_UPDATE_URL` asks that address instead. The request carries no account or message data. Birdsong never downloads or installs updates by itself.
 
 iMessage, WhatsApp and Apple Mail are read from the files those apps keep on your Mac; Birdsong does not contact their servers.
 

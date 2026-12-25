@@ -1,0 +1,41 @@
+name: PR checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep the update check and any real data folder out of the tests.
+  BIRDSONG_NO_UPDATE_CHECK: "1"
+
+jobs:
+  check:
+    # The app is macOS-only: GPUI's build script compiles Metal shaders with `xcrun metal`,
+    # which comes with the runner's Xcode. The patched gpui crates are tracked in vendor/,
+    # so no submodule or extra checkout is needed.
+    #
+    # No `cargo fmt --check` step: the code is not formatted with rustfmt's defaults and
+    # the repo has no rustfmt.toml yet.
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
