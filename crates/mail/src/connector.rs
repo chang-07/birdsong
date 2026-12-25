@@ -80,7 +80,11 @@ struct FetchMisses(HashMap<u32, u8>);
 
 impl FetchMisses {
     /// The first UID of `asked` missing from `got` that has not yet used up its retries.
+    /// Every missing UID uses one try per call, so a chunk the server refused as a whole
+    /// (a tagged NO with no replies) is skipped after [`MAX_FETCH_MISSES`] drains, not
+    /// after that many drains per message.
     fn first_stuck(&mut self, asked: &[u32], got: &HashSet<u32>) -> Option<u32> {
+        let mut first = None;
         for uid in asked {
             if got.contains(uid) {
                 self.0.remove(uid);
@@ -89,11 +93,12 @@ impl FetchMisses {
             let n = self.0.entry(*uid).or_insert(0);
             *n = n.saturating_add(1);
             if *n < MAX_FETCH_MISSES {
-                return Some(*uid);
+                first = first.or(Some(*uid));
+            } else {
+                self.0.remove(uid);
             }
-            self.0.remove(uid);
         }
-        None
+        first
     }
 }
 
@@ -167,7 +172,11 @@ impl ImapConnector {
         let mut client = ImapClient::connect(&self.imap.host, port, security).await?;
         match &auth.secret {
             ResolvedSecret::Password(p) => client.login(&auth.username, p).await?,
-            ResolvedSecret::AccessToken(t) => client.authenticate_oauth(&auth.username, t).await?,
+            ResolvedSecret::AccessToken(t) => match client.authenticate_oauth(&auth.username, t).await {
+                Ok(()) => self.credentials.oauth_accepted(),
+                Err(e @ crate::imap::ImapError::AuthRejected(_)) => return Err(self.oauth_refused(e).await),
+                Err(e) => return Err(e.into()),
+            },
         }
         Ok(client)
     }
@@ -453,7 +462,16 @@ impl ImapConnector {
         let auth = self.credentials.smtp_auth().await?;
         let port = Self::smtp_port(smtp);
         let security = self.security.unwrap_or_else(|| security_for_port(port));
-        let mut client = SmtpClient::open_with(&smtp.host, port, security, &auth.username, &auth.secret).await?;
+        let mut client = match SmtpClient::open_with(&smtp.host, port, security, &auth.username, &auth.secret).await {
+            Ok(c) => {
+                if matches!(auth.secret, ResolvedSecret::AccessToken(_)) {
+                    self.credentials.oauth_accepted();
+                }
+                c
+            }
+            Err(e @ crate::smtp::SmtpError::AuthRejected(_)) => return Err(self.oauth_refused(e).await),
+            Err(e) => return Err(e.into()),
+        };
         client.deliver(&self.account.self_handle, recipients, message).await?;
         client.quit().await;
         Ok(())
@@ -461,6 +479,15 @@ impl ImapConnector {
 }
 
 impl ImapConnector {
+    /// The error for a server that refused the OAuth token: the original one the first
+    /// time (the next attempt refreshes), [`NeedsReauth`] once a fresh token is refused too.
+    async fn oauth_refused(&self, e: impl Into<anyhow::Error>) -> anyhow::Error {
+        match self.credentials.oauth_rejected().await {
+            Some(reauth) => reauth.into(),
+            None => e.into(),
+        }
+    }
+
     /// Who a reply to the thread goes to: the newest message's Reply-To (or From) plus its Cc,
     /// read from the server. Falls back to the newest inbound sender, then to the thread's
     /// participants, when the headers can't be read.
@@ -506,6 +533,20 @@ impl ImapConnector {
         client.logout().await;
         result
     }
+}
+
+/// Message-IDs a reply carries in References: the thread root plus the newest
+/// [`REFERENCES_TAIL`] ids, so clients that thread by the first id (and those that thread
+/// by the parent) still group the reply. Synthetic `imap:` ids are not real Message-IDs.
+const REFERENCES_TAIL: usize = 9;
+
+fn reply_references<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let real: Vec<&str> = ids.into_iter().filter(|id| !id.starts_with("imap:")).collect();
+    if real.len() <= REFERENCES_TAIL + 1 {
+        return real.into_iter().map(String::from).collect();
+    }
+    let tail = real.get(real.len() - REFERENCES_TAIL..).unwrap_or_default();
+    real.first().into_iter().chain(tail).map(|s| (*s).to_string()).collect()
 }
 
 /// Addresses with `me` and anything in `skip` removed, compared without case, each kept once.
@@ -603,7 +644,7 @@ impl Connector for ImapConnector {
             anyhow::bail!("{} has no SMTP settings, so replies cannot be sent", self.account.label)
         };
         let ctx = self.context()?;
-        let message_id = new_message_id();
+        let message_id = new_message_id(&self.account.self_handle);
         let now = chrono::Local::now();
 
         let (recipients, subject, raw, from_name) = match envelope {
@@ -643,12 +684,7 @@ impl Connector for ImapConnector {
                 }
                 let recipients: Vec<String> = to.iter().chain(&cc).cloned().collect();
                 let subject = reply_subject(last.and_then(|m| m.subject.as_deref()), &conversation.title);
-                let references: Vec<String> = messages
-                    .iter()
-                    .skip(messages.len().saturating_sub(3))
-                    .map(|m| m.external_id.clone())
-                    .filter(|id| !id.starts_with("imap:"))
-                    .collect();
+                let references = reply_references(messages.iter().map(|m| m.external_id.as_str()));
                 let raw = build_message(
                     &OutgoingMessage {
                         from_name: &self.display_name,
@@ -722,6 +758,7 @@ impl Connector for ImapConnector {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use ::core::prelude::v1::test;
 
     #[test]
     fn backoff_resets_only_after_a_healthy_session() {
@@ -762,6 +799,31 @@ mod tests {
         }
         assert_eq!(misses.first_stuck(&[5, 6, 7], &got), None, "skipped after the last try");
         assert_eq!(misses.first_stuck(&[5, 7], &got), None);
+    }
+
+    #[test]
+    fn a_refused_chunk_is_skipped_after_a_few_drains() {
+        let mut misses = FetchMisses::default();
+        let got: HashSet<u32> = [2].into_iter().collect();
+        let asked: Vec<u32> = (1..=50).collect();
+        for _ in 1..MAX_FETCH_MISSES {
+            assert_eq!(misses.first_stuck(&asked, &got), Some(1));
+        }
+        assert_eq!(misses.first_stuck(&asked, &got), None, "all missing UIDs used their tries together");
+        assert!(misses.0.is_empty());
+    }
+
+    #[test]
+    fn references_keep_the_root_and_the_newest_ids() {
+        let ids: Vec<String> = (1..=20).map(|i| format!("<m{i}@x.test>")).collect();
+        let refs = reply_references(ids.iter().map(String::as_str));
+        assert_eq!(refs.len(), 10);
+        assert_eq!(refs[0], "<m1@x.test>");
+        assert_eq!(refs[1], "<m12@x.test>");
+        assert_eq!(refs[9], "<m20@x.test>");
+        let short = reply_references(["<a@x>", "imap:7:3", "<b@x>"]);
+        assert_eq!(short, vec!["<a@x>".to_string(), "<b@x>".to_string()]);
+        assert!(reply_references([]).is_empty());
     }
 
     #[test]

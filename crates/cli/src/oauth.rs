@@ -61,6 +61,10 @@ impl SecretStore for CliSecrets {
     fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
         secrets::set(key, value)
     }
+
+    fn delete(&self, key: &str) {
+        secrets::delete(key)
+    }
 }
 
 pub fn imap_auth(resolver: &CredentialResolver) -> Res<ResolvedAuth> {

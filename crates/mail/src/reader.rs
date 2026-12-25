@@ -14,7 +14,12 @@ use html5ever::{Attribute, ParseOpts, parse_document};
 use markup5ever_rcdom::{Node, NodeData, RcDom};
 
 /// HTML longer than this is shown as the message's plain text instead.
-pub const MAX_HTML: usize = 2 * 1024 * 1024;
+pub const MAX_HTML: usize = 512 * 1024;
+/// Open-tag nesting past this is shown as plain text: html5ever's parse time grows with
+/// the square of nesting depth, so one crafted mail could hold a core for minutes.
+pub const MAX_TAG_DEPTH: usize = 512;
+/// More tags than this is shown as plain text, for the same reason.
+pub const MAX_TAGS: usize = 20_000;
 /// Real mail nests a few dozen deep; anything past this is dropped, not recursed into.
 const MAX_DEPTH: usize = 256;
 /// A table row whose cells are all short reads better on one line ("Total · $12.00").
@@ -26,7 +31,7 @@ const SEPARATOR: &str = " · ";
 /// `html` reduced to headings, paragraphs, lists, quotes, links and data tables, or
 /// `None` when nothing readable is left and the plain text body should be shown.
 pub fn readable(html: &str) -> Option<String> {
-    if html.len() > MAX_HTML {
+    if html.len() > MAX_HTML || too_complex(html) {
         return None;
     }
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
@@ -40,6 +45,85 @@ pub fn readable(html: &str) -> Option<String> {
         r = with_alts;
     }
     (r.text_len > 0).then(|| r.blocks.concat())
+}
+
+/// Elements that never take children, so their start tags do not nest.
+const VOID: [&str; 16] =
+    ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr", "keygen", "frame"];
+/// Elements the parser closes when a sibling of the same kind starts, so a run of them
+/// unclosed (as mail often writes `<p>`, `<li>` and `<td>`) does not nest.
+const SELF_CLOSING_SIBLINGS: [&str; 10] = ["p", "li", "td", "th", "tr", "option", "dt", "dd", "thead", "tbody"];
+
+/// A linear pre-scan, before any parsing, for HTML that would take the parser too long:
+/// open-tag nesting deeper than [`MAX_TAG_DEPTH`] or more than [`MAX_TAGS`] tags. The
+/// depth is approximate (start tags minus end tags, ignoring void elements, `/>` and
+/// elements that close on a sibling), which is enough to catch hostile input.
+fn too_complex(html: &str) -> bool {
+    let b = html.as_bytes();
+    let (mut depth, mut tags) = (0usize, 0usize);
+    let mut i = 0;
+    while let Some(off) = b.get(i..).and_then(|rest| rest.iter().position(|&c| c == b'<')) {
+        i += off + 1;
+        match b.get(i) {
+            Some(b'!') => {
+                // Comment, doctype or CDATA: skip to its end.
+                let end = if b.get(i..i + 3) == Some(b"!--") { "-->" } else { ">" };
+                match html.get(i..).and_then(|r| r.find(end)) {
+                    Some(e) => i += e + end.len(),
+                    None => break,
+                }
+            }
+            Some(b'/') => {
+                tags += 1;
+                let name = tag_name(b, i + 1);
+                if !VOID.contains(&name.as_str()) && !SELF_CLOSING_SIBLINGS.contains(&name.as_str()) {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            Some(c) if c.is_ascii_alphabetic() => {
+                tags += 1;
+                let name = tag_name(b, i);
+                // Stop at the next `<` too, so each byte is looked at a bounded number of times.
+                let close = b.get(i..).and_then(|r| r.iter().position(|&c| c == b'>' || c == b'<')).map(|p| i + p);
+                let self_closed = close.is_some_and(|p| b.get(p) == Some(&b'>') && b.get(p - 1) == Some(&b'/'));
+                if !self_closed && !VOID.contains(&name.as_str()) && !SELF_CLOSING_SIBLINGS.contains(&name.as_str()) {
+                    depth += 1;
+                    if depth > MAX_TAG_DEPTH {
+                        return true;
+                    }
+                }
+                // Script and style content is text, not tags.
+                if matches!(name.as_str(), "script" | "style") {
+                    let end = format!("</{name}");
+                    match find_ignore_case(b, i, end.as_bytes()) {
+                        Some(e) => i = e,
+                        None => break,
+                    }
+                }
+            }
+            _ => {}
+        }
+        if tags > MAX_TAGS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Where `needle` (lowercase ASCII) next occurs at or after `from`, ignoring ASCII case.
+fn find_ignore_case(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    hay.get(from..)?.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle)).map(|p| from + p)
+}
+
+/// The lowercased tag name starting at `at` (letters, digits, `-` and `:`), at most 16 bytes.
+fn tag_name(b: &[u8], at: usize) -> String {
+    b.get(at..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b':'))
+        .take(16)
+        .map(|c| char::from(c.to_ascii_lowercase()))
+        .collect()
 }
 
 /// Inline formatting in force at a point in the tree. It is carried down instead of
@@ -417,6 +501,7 @@ fn push_run(line: &mut Vec<Run>, text: &str, marks: &Marks) {
 
 fn finish(line: &mut Vec<Run>, out: &mut Vec<(usize, String)>) {
     let mut runs = std::mem::take(line);
+    annotate_spoofed_links(&mut runs);
     while let Some(last) = runs.last_mut() {
         let kept = last.text.trim_end().len();
         last.text.truncate(kept);
@@ -430,6 +515,72 @@ fn finish(line: &mut Vec<Run>, out: &mut Vec<(usize, String)>) {
     }
     let chars = runs.iter().map(|r| r.text.trim().chars().count()).sum();
     out.push((chars, runs.iter().map(render).collect()));
+}
+
+/// After a link whose visible text names one host but whose target is another, adds the
+/// real host in brackets: `https://paypal.com [paypal.com.evil.example]`.
+fn annotate_spoofed_links(runs: &mut Vec<Run>) {
+    let mut i = 0;
+    while let Some(run) = runs.get(i) {
+        let Some(href) = run.marks.link.clone() else {
+            i += 1;
+            continue;
+        };
+        let mut text = String::new();
+        let mut j = i;
+        while let Some(r) = runs.get(j).filter(|r| r.marks.link.as_ref() == Some(&href)) {
+            text.push_str(&r.text);
+            j += 1;
+        }
+        if let Some(real) = spoofed_host(&text, &href)
+            && let Some(last) = runs.get(j - 1)
+        {
+            let marks = Marks { pre: last.marks.pre, ..Marks::default() };
+            runs.insert(j, Run { text: format!(" [{real}]"), marks });
+            j += 1;
+        }
+        i = j;
+    }
+}
+
+/// The href's host when `text` looks like a URL or host name for a different host.
+/// A `www.` prefix and subdomains of the shown host count as the same site.
+fn spoofed_host(text: &str, href: &str) -> Option<String> {
+    let target = url::Url::parse(href).ok()?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return None;
+    }
+    let real = target.host_str()?.to_ascii_lowercase();
+    let shown = shown_host(text)?;
+    let bare = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_string();
+    let (real_bare, shown_bare) = (bare(&real), bare(&shown));
+    if real_bare == shown_bare || real_bare.ends_with(&format!(".{shown_bare}")) {
+        return None;
+    }
+    Some(real)
+}
+
+/// The host a link's visible text names, if the text is a URL or a bare host name
+/// (`https://paypal.com/login`, `www.paypal.com`, `paypal.com`), normalized the way a
+/// URL parser would (lowercase, punycode).
+fn shown_host(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    let lower = t.to_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")).unwrap_or(&lower);
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = host.split(':').next()?.trim_end_matches('.');
+    let (_, tld) = host.rsplit_once('.')?;
+    if tld.chars().count() < 2 || !tld.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    if !host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')) {
+        return None;
+    }
+    url::Url::parse(&format!("http://{host}/")).ok()?.host_str().map(str::to_ascii_lowercase)
 }
 
 fn render(run: &Run) -> String {
@@ -529,6 +680,50 @@ fn is_zero(v: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::readable;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn pathological_nesting_is_refused_fast() {
+        let started = std::time::Instant::now();
+        assert_eq!(readable(&"<div>".repeat(100_000)), None);
+        assert_eq!(readable(&"<b><i>".repeat(40_000)), None);
+        assert_eq!(readable(&"<span>x</span>".repeat(30_000)), None, "too many tags");
+        assert_eq!(readable(&"<a".repeat(200_000)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn ordinary_mail_passes_the_pre_scan() {
+        assert!(!super::too_complex("<p>one<p>two<li>a<li>b<br><img src=x><hr/><!-- <div><div> --><script>if (a<b) {}</script>"));
+        let unclosed_paragraphs = "<p>line".repeat(2_000);
+        assert!(!super::too_complex(&unclosed_paragraphs));
+        let nested = format!("{}deep{}", "<div>".repeat(200), "</div>".repeat(200));
+        assert_eq!(read(&nested), "<p>deep</p>");
+        assert!(super::too_complex(&"<div>".repeat(super::MAX_TAG_DEPTH + 1)));
+    }
+
+    #[test]
+    fn links_that_name_another_host_show_the_real_one() {
+        assert_eq!(
+            read("<p><a href='https://paypal.com.evil.example/login'>https://paypal.com</a></p>"),
+            "<p><a href=\"https://paypal.com.evil.example/login\">https://paypal.com</a> [paypal.com.evil.example]</p>"
+        );
+        assert_eq!(
+            read("<p>Go to <a href='http://203.0.113.9/'><b>www.mybank.example</b></a> now</p>"),
+            "<p>Go to <a href=\"http://203.0.113.9/\"><strong>www.mybank.example</strong></a> [203.0.113.9] now</p>"
+        );
+        // Same site, subdomain, plain words and mailto links stay as they are.
+        for html in [
+            "<a href='https://www.paypal.com/x'>paypal.com</a>",
+            "<a href='https://paypal.com/'>https://www.paypal.com/login</a>",
+            "<a href='https://mail.example.com/'>example.com</a>",
+            "<a href='https://evil.example/'>Click here</a>",
+            "<a href='https://evil.example/'>Version 2.0</a>",
+            "<a href='mailto:a@evil.example'>a@paypal.com</a>",
+        ] {
+            assert!(!read(html).contains(" ["), "{html} -> {}", read(html));
+        }
+    }
 
     fn read(html: &str) -> String {
         readable(html).unwrap_or_default()
@@ -607,7 +802,8 @@ mod tests {
     fn empty_huge_and_deep_mail_are_safe() {
         assert_eq!(readable("<p> &nbsp; </p><br><br>"), None);
         assert_eq!(readable(&"x".repeat(super::MAX_HTML + 1)), None);
+        // Too deep to parse safely: the plain text body is shown instead.
         let deep = format!("<p>top</p>{}deep{}", "<div>".repeat(3_000), "</div>".repeat(3_000));
-        assert_eq!(read(&deep), "<p>top</p>");
+        assert_eq!(readable(&deep), None);
     }
 }

@@ -3117,6 +3117,8 @@ fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: b
                         .child(match html {
                             Some(h) => gpui_kit::component::text::TextView::html(SharedString::from(format!("html-{}", msg.id)), h)
                                 .selectable(true)
+                                // Show where a link really goes before it is clicked.
+                                .link_tooltip(|href, w, cx| gpui_kit::component::tooltip::Tooltip::new(href.clone()).build(w, cx))
                                 .text_size(px(13.5))
                                 .into_any_element(),
                             // Selectable, so the text can be copied with the mouse and ⌘C.
