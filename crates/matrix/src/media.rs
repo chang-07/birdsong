@@ -11,10 +11,12 @@ use url::Url;
 use crate::ssss;
 
 const MAX_MEDIA: usize = 200 * 1024 * 1024;
-const FAILURE_TTL: Duration = Duration::from_secs(60);
+/// How long a failed download is answered from memory instead of tried again. Short,
+/// because the usual cause (Beeper Desktop not started yet) goes away by itself.
+const FAILURE_TTL: Duration = Duration::from_secs(4);
 
 static TOKENS: LazyLock<RwLock<HashMap<String, String>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
-static FAILED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static FAILED: LazyLock<Mutex<HashMap<String, (Instant, String)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static INFLIGHT: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
@@ -148,20 +150,21 @@ pub(crate) async fn write_atomic(dir: &Path, file: &Path, data: &[u8]) -> anyhow
     Ok(())
 }
 
-fn recently_failed(url: &str) -> bool {
+/// The reason the last download of `url` failed, if that was less than `FAILURE_TTL` ago.
+fn recent_failure(url: &str) -> Option<String> {
     let mut failed = FAILED.lock();
     match failed.get(url) {
-        Some(at) if at.elapsed() < FAILURE_TTL => true,
+        Some((at, why)) if at.elapsed() < FAILURE_TTL => Some(why.clone()),
         Some(_) => {
             failed.remove(url);
-            false
+            None
         }
-        None => false,
+        None => None,
     }
 }
 
-pub(crate) fn record_failure(url: &str, at: Instant) {
-    FAILED.lock().insert(url.to_string(), at);
+pub(crate) fn record_failure(url: &str, at: Instant, why: &str) {
+    FAILED.lock().insert(url.to_string(), (at, why.to_string()));
 }
 
 pub async fn fetch(att: &Attachment) -> anyhow::Result<PathBuf> {
@@ -178,22 +181,27 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
     if file.is_file() {
         return Ok(file);
     }
-    if recently_failed(url_str) {
-        anyhow::bail!("this attachment could not be loaded");
+    if let Some(why) = recent_failure(url_str) {
+        anyhow::bail!(why);
     }
     let gate = INFLIGHT.lock().entry(url_str.to_string()).or_default().clone();
     let _held = gate.lock().await;
     if file.is_file() {
         return Ok(file);
     }
-    let (url, own) = source(url_str)?;
-    let bearer = own.or_else(|| bearer.map(str::to_string)).or_else(|| url.host_str().and_then(token_for));
-    let result = download(url, bearer.as_deref()).await;
+    let result = match source(url_str) {
+        Ok((url, own)) => {
+            let via_beeper = own.is_some();
+            let bearer = own.or_else(|| bearer.map(str::to_string)).or_else(|| url.host_str().and_then(token_for));
+            download(url, bearer.as_deref()).await.map_err(|e| if via_beeper { beeper_reason(e) } else { e })
+        }
+        Err(e) => Err(e),
+    };
     INFLIGHT.lock().remove(url_str);
     let raw = match result {
         Ok(r) => r,
         Err(e) => {
-            record_failure(url_str, Instant::now());
+            record_failure(url_str, Instant::now(), &e.to_string());
             return Err(e);
         }
     };
@@ -205,7 +213,7 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
             Some(p) => p,
             None => {
                 // Never cache the ciphertext as if it were the file.
-                record_failure(url_str, Instant::now());
+                record_failure(url_str, Instant::now(), "the attachment could not be decrypted");
                 anyhow::bail!("the attachment could not be decrypted");
             }
         }
@@ -213,11 +221,31 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
         raw
     };
     if bytes.is_empty() {
-        record_failure(url_str, Instant::now());
+        record_failure(url_str, Instant::now(), "the attachment was empty");
         anyhow::bail!("the attachment was empty");
     }
     write_atomic(&dir, &file, &bytes).await?;
     Ok(file)
+}
+
+/// Says what went wrong with a Beeper download in words the person can act on.
+fn beeper_reason(e: anyhow::Error) -> anyhow::Error {
+    if let Some(r) = e.downcast_ref::<reqwest::Error>() {
+        if r.is_connect() {
+            return anyhow::anyhow!("Beeper Desktop is not running");
+        }
+        if r.is_timeout() {
+            return anyhow::anyhow!("Beeper did not answer in time");
+        }
+    }
+    let text = e.to_string();
+    if text.contains("HTTP 401") || text.contains("HTTP 403") {
+        return anyhow::anyhow!("Beeper refused the token: connect Beeper again in Settings › Accounts");
+    }
+    if text.contains("HTTP 404") {
+        return anyhow::anyhow!("Beeper no longer has this file");
+    }
+    e
 }
 
 async fn download(mut url: Url, bearer: Option<&str>) -> anyhow::Result<Vec<u8>> {

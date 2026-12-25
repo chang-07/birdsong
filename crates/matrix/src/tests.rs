@@ -981,6 +981,21 @@ async fn beeper_mxc_attachments_come_through_its_local_api() {
     assert_eq!(media::cached_path(&att), Some(path));
     let log = m.log.lock().clone();
     assert_eq!(log[0].headers.get("authorization").map(String::as_str), Some("Bearer btok"), "Beeper gets its own token");
+
+    // A refused token and a closed Beeper say so, instead of a bare HTTP code.
+    let gone = birdsong_core::Attachment { url: Some("mxc://local.beeper.com/other".into()), ..att.clone() };
+    let m401 = mock(Arc::new(|_: &Req| (401, vec![], vec![]))).await;
+    beeper::BeeperClient::new(&m401.base, "old").serve_media();
+    let e = media::fetch(&gone).await.unwrap_err().to_string();
+    assert!(e.contains("refused the token"), "{e}");
+    assert!(media::fetch(&gone).await.unwrap_err().to_string().contains("refused the token"), "a fresh failure keeps its reason");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    beeper::BeeperClient::new(&format!("http://127.0.0.1:{port}"), "btok").serve_media();
+    let later = birdsong_core::Attachment { url: Some("mxc://local.beeper.com/third".into()), ..att };
+    let e = media::fetch(&later).await.unwrap_err().to_string();
+    assert_eq!(e, "Beeper Desktop is not running");
 }
 
 #[cfg(target_os = "macos")]
@@ -1009,8 +1024,8 @@ async fn media_cache_is_quarantined_and_failures_expire() {
     assert!(media::fetch(&att).await.is_err());
     assert!(media::fetch(&att).await.is_err());
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a fresh failure is not retried immediately");
-    let past = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(61)).unwrap();
-    media::record_failure(&url, past);
+    let past = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(11)).unwrap();
+    media::record_failure(&url, past, "HTTP 500");
     let path = media::fetch(&att).await.unwrap();
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(std::fs::read(&path).unwrap(), b"%PDF fake");

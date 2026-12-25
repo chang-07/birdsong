@@ -32,7 +32,8 @@ pub struct Media {
 enum State {
     Loading,
     Ready(Media),
-    Failed,
+    /// The load failed for this reason; it is tried again after `retry_delay`.
+    Failed(String),
 }
 
 static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
@@ -43,8 +44,17 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static REDRAW: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Loads that finish within this window share one redraw.
 const REDRAW_COALESCE: Duration = Duration::from_millis(100);
-static FAILED_AT: LazyLock<Mutex<HashMap<String, std::time::Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+/// Per attachment: how many loads in a row failed, and when the last one did.
+static FAILED_AT: LazyLock<Mutex<HashMap<String, (u32, std::time::Instant)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// How long to wait before the next try after `failures` failed loads in a row. The
+/// first tries come fast, because the usual cause (Beeper Desktop still starting)
+/// clears in seconds; a file that stays broken is tried every 15 minutes.
+fn retry_delay(failures: u32) -> Duration {
+    const STEPS: [u64; 5] = [5, 15, 60, 300, 900];
+    let ix = usize::try_from(failures.saturating_sub(1)).unwrap_or(usize::MAX).min(STEPS.len() - 1);
+    Duration::from_secs(STEPS.get(ix).copied().unwrap_or(900))
+}
 
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -98,26 +108,41 @@ fn key(att: &Attachment) -> Option<String> {
 }
 
 fn state(att: &Attachment) -> State {
-    let Some(k) = key(att) else { return State::Failed };
+    let Some(k) = key(att) else { return State::Failed("no address to load it from".into()) };
     let mut states = STATES.lock();
     if let Some(s) = states.get(&k) {
-        let stale = matches!(s, State::Failed) && FAILED_AT.lock().get(&k).is_none_or(|t| t.elapsed() > RETRY_AFTER);
+        let stale = matches!(s, State::Failed(_))
+            && FAILED_AT.lock().get(&k).is_none_or(|(n, t)| t.elapsed() >= retry_delay(*n));
         if !stale {
             return s.clone();
         }
         states.remove(&k);
     }
-    let Some(rt) = runtime() else { return State::Failed };
+    let Some(rt) = runtime() else { return State::Failed("the app is still starting".into()) };
     states.insert(k.clone(), State::Loading);
     drop(states);
     let att = att.clone();
     rt.spawn(async move {
         let next = match load(&att).await {
-            Ok(m) => State::Ready(m),
+            Ok(m) => {
+                FAILED_AT.lock().remove(&k);
+                State::Ready(m)
+            }
             Err(e) => {
-                tracing::debug!("attachment {}: {e:#}", att.filename);
-                FAILED_AT.lock().insert(k.clone(), std::time::Instant::now());
-                State::Failed
+                tracing::warn!("attachment {}: {e:#}", att.filename);
+                let failures = {
+                    let mut failed = FAILED_AT.lock();
+                    let n = failed.get(&k).map_or(0, |(n, _)| *n).saturating_add(1);
+                    failed.insert(k.clone(), (n, std::time::Instant::now()));
+                    n
+                };
+                // Nothing else may redraw the thread, so wake it when the retry is due:
+                // the next draw sees a stale failure and loads again.
+                tokio::spawn(async move {
+                    tokio::time::sleep(retry_delay(failures)).await;
+                    bump();
+                });
+                State::Failed(reason(&e))
             }
         };
         STATES.lock().insert(k, next);
@@ -303,7 +328,10 @@ fn inline_image(t: &Theme, id: SharedString, att: &Attachment) -> AnyElement {
                 .into_any_element()
         }
         State::Loading => placeholder(t, id, "Loading image…"),
-        State::Failed => placeholder(t, id, if att.filename.is_empty() { "Image unavailable" } else { att.filename.as_str() }),
+        State::Failed(why) => {
+            let name = if att.filename.is_empty() { "Image unavailable" } else { att.filename.as_str() };
+            failed_placeholder(t, id, name, &why)
+        }
     }
 }
 
@@ -321,6 +349,79 @@ fn placeholder(t: &Theme, id: SharedString, label: &str) -> AnyElement {
         .text_size(px(12.))
         .text_color(t.text3)
         .child(div().truncate().child(label.to_string()))
+        .into_any_element()
+}
+
+/// Says why an image failed in a fixed, short sentence. Raw errors can hold signed
+/// URLs or file paths, which must not show in a chat or a screenshot; they go to the log.
+fn reason(e: &anyhow::Error) -> String {
+    const KNOWN: [&str; 6] = [
+        "Beeper Desktop is not running",
+        "Beeper did not answer in time",
+        "Beeper refused the token",
+        "Beeper no longer has this file",
+        "the attachment could not be decrypted",
+        "the attachment was empty",
+    ];
+    let text = e.to_string();
+    if let Some(k) = KNOWN.iter().find(|k| text.starts_with(**k)) {
+        return if *k == "Beeper refused the token" { text } else { (*k).to_string() };
+    }
+    if text.contains("is missing") {
+        return "The file is no longer on this Mac".into();
+    }
+    if text.contains("Beeper is not connected") {
+        return "Beeper is not connected".into();
+    }
+    if text.contains("HTTP") {
+        return "The server would not send this image".into();
+    }
+    if text.contains("convert") || text.contains("unreadable") || text.contains("empty image") {
+        return "This image format cannot be shown".into();
+    }
+    "Could not load this image".into()
+}
+
+/// Forget every failed image so the next draw loads it again. Called when an account
+/// comes up, and when the person clicks a failed image.
+pub fn forget_failures() {
+    let failed: Vec<String> = FAILED_AT.lock().drain().map(|(k, _)| k).collect();
+    if failed.is_empty() {
+        return;
+    }
+    let mut states = STATES.lock();
+    for k in failed {
+        if matches!(states.get(&k), Some(State::Failed(_))) {
+            states.remove(&k);
+        }
+    }
+    drop(states);
+    birdsong_matrix::media::clear_failures();
+    bump();
+}
+
+/// A failed image: its name, and below it why it failed, so the person (and a bug
+/// report) can tell "Beeper is closed" from a broken file.
+fn failed_placeholder(t: &Theme, id: SharedString, name: &str, why: &str) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(220.))
+        .h(px(150.))
+        .rounded(px(10.))
+        .bg(t.hover)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .px(px(12.))
+        .text_size(px(12.))
+        .text_color(t.text3)
+        .child(div().max_w_full().truncate().child(name.to_string()))
+        .child(div().max_w_full().text_center().text_size(px(11.)).text_color(t.text4).line_clamp(3).child(why.to_string()))
+        .child(div().text_size(px(11.)).text_color(t.text4).child("Click to try again"))
+        .cursor_pointer()
+        .on_click(|_, _, _| forget_failures())
         .into_any_element()
 }
 
@@ -559,9 +660,30 @@ impl Render for ImageViewer {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{decode_oriented, fit, probe, shows_body, suggested_filename, thumb_size, thumbnail};
+    use super::{decode_oriented, fit, probe, reason, retry_delay, shows_body, suggested_filename, thumb_size, thumbnail};
+    use std::time::Duration;
     use birdsong_core::Attachment;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn failure_reasons_never_show_urls_or_paths() {
+        let e = anyhow::anyhow!("error sending request for url (https://cdn.example/x?sig=abc)");
+        assert_eq!(reason(&e), "Could not load this image");
+        let e = anyhow::anyhow!("could not convert /Users/someone/Library/x.heic");
+        assert_eq!(reason(&e), "This image format cannot be shown");
+        let e = anyhow::anyhow!("Beeper Desktop is not running");
+        assert_eq!(reason(&e), "Beeper Desktop is not running");
+        let e = anyhow::anyhow!("media download failed (HTTP 500)");
+        assert_eq!(reason(&e), "The server would not send this image");
+    }
+
+    #[test]
+    fn failed_images_retry_fast_then_slow() {
+        let secs: Vec<u64> = (1..=7).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(secs, [5, 15, 60, 300, 900, 900, 900]);
+        assert_eq!(retry_delay(0), Duration::from_secs(5));
+        assert_eq!(retry_delay(u32::MAX), Duration::from_secs(900));
+    }
 
     fn photo(dir: &Path, w: u32, h: u32) -> PathBuf {
         let img = image::RgbImage::from_fn(w, h, |x, y| {
