@@ -61,6 +61,8 @@ pub struct ImapConnector {
     mailbox: String,
     backfill: u32,
     display_name: String,
+    /// The user's own addresses, left out of reply recipients.
+    addresses: Vec<String>,
     credentials: CredentialResolver,
     ctx: Mutex<Option<Context>>,
     seen_queue: Mutex<Vec<String>>,
@@ -141,6 +143,7 @@ impl ImapConnector {
             backfill: u32::try_from(config.backfill.unwrap_or(150).clamp(0, 1_000_000)).unwrap_or(150),
             // Only a real name: never the label ("Gmail"), the local part or an empty string.
             display_name: config.person_name().unwrap_or_default(),
+            addresses: account_addresses(config),
             credentials: CredentialResolver::new(config.clone(), secrets),
             ctx: Mutex::new(None),
             seen_queue: Mutex::new(Vec::new()),
@@ -479,6 +482,96 @@ impl ImapConnector {
 }
 
 impl ImapConnector {
+    /// Sends `body`: to the envelope's recipients when there is one, else as a reply to the
+    /// thread, to everyone on the newest message when `reply_all` is set.
+    async fn send_mail(&self, conversation: &Conversation, body: &str, envelope: Option<&MailEnvelope>, reply_all: bool) -> anyhow::Result<()> {
+        let Some(smtp) = self.smtp.clone() else {
+            anyhow::bail!("{} has no SMTP settings, so replies cannot be sent", self.account.label)
+        };
+        let ctx = self.context()?;
+        let message_id = new_message_id(&self.account.self_handle);
+        let now = chrono::Local::now();
+
+        let (recipients, subject, raw, from_name) = match envelope {
+            Some(env) => {
+                let recipients: Vec<String> = env.to.iter().chain(env.cc.iter()).cloned().collect();
+                if recipients.is_empty() {
+                    anyhow::bail!("email has no recipients");
+                }
+                let from_name = self.display_name.clone();
+                let raw = build_message(
+                    &OutgoingMessage {
+                        from_name: &from_name,
+                        from_address: &self.account.self_handle,
+                        to: &env.to,
+                        cc: &env.cc,
+                        subject: &env.subject,
+                        body,
+                        in_reply_to: env.in_reply_to.as_deref(),
+                        references: &env.references,
+                    },
+                    now,
+                    &message_id,
+                );
+                (recipients, env.subject.clone(), raw, from_name)
+            }
+            None => {
+                let store = ctx.store.clone();
+                let id = conversation.id.clone();
+                let thread = tokio::task::spawn_blocking(move || store.conversation(&id))
+                    .await??
+                    .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
+                let messages = &thread.1;
+                let last = messages.last();
+                let (to, cc) = self.reply_recipients(conversation, messages, reply_all).await;
+                if to.is_empty() {
+                    anyhow::bail!("this thread has no other recipients");
+                }
+                let recipients: Vec<String> = to.iter().chain(&cc).cloned().collect();
+                let subject = reply_subject(last.and_then(|m| m.subject.as_deref()), &conversation.title);
+                let references = reply_references(messages.iter().map(|m| m.external_id.as_str()));
+                let raw = build_message(
+                    &OutgoingMessage {
+                        from_name: &self.display_name,
+                        from_address: &self.account.self_handle,
+                        to: &to,
+                        cc: &cc,
+                        subject: &subject,
+                        body,
+                        in_reply_to: last.map(|m| m.external_id.as_str()).filter(|id| !id.starts_with("imap:")),
+                        references: &references,
+                    },
+                    now,
+                    &message_id,
+                );
+                (recipients, subject, raw, self.display_name.clone())
+            }
+        };
+
+        self.smtp_deliver(&smtp, &recipients, &raw).await?;
+        if let Err(e) = self.save_to_sent(&raw).await {
+            // The message is already on its way; a missing Sent copy must not fail the send.
+            tracing::warn!(account = %self.account.id, "could not save a copy to Sent: {e:#}");
+        }
+
+        let echo = IncomingMessage {
+            external_id: message_id,
+            thread_key: conversation.external_id.clone(),
+            thread_title: conversation.title.clone(),
+            participants: conversation.participants.clone(),
+            sender_name: if from_name.is_empty() { self.account.self_handle.clone() } else { from_name },
+            sender_handle: self.account.self_handle.clone(),
+            sent_at: now.timestamp_millis(),
+            subject: Some(subject),
+            body: body.to_string(),
+            outbound: true,
+            read: true,
+            ..Default::default()
+        };
+        tokio::task::spawn_blocking(move || ctx.deliver(echo)).await?;
+        Ok(())
+    }
+
     /// The error for a server that refused the OAuth token: the original one the first
     /// time (the next attempt refreshes), [`NeedsReauth`] once a fresh token is refused too.
     async fn oauth_refused(&self, e: impl Into<anyhow::Error>) -> anyhow::Error {
@@ -488,29 +581,44 @@ impl ImapConnector {
         }
     }
 
-    /// Who a reply to the thread goes to: the newest message's Reply-To (or From) plus its Cc,
-    /// read from the server. Falls back to the newest inbound sender, then to the thread's
-    /// participants, when the headers can't be read.
-    async fn reply_recipients(&self, conversation: &Conversation, messages: &[Message]) -> (Vec<String>, Vec<String>) {
-        let me = self.account.self_handle.to_lowercase();
+    /// Who a reply to the thread goes to, from the newest message's headers read from the
+    /// server (see [`reply_targets`]). Falls back to the newest inbound sender, then to the
+    /// thread's participants (all of them only for a reply-all), when the headers can't be read.
+    async fn reply_recipients(&self, conversation: &Conversation, messages: &[Message], reply_all: bool) -> (Vec<String>, Vec<String>) {
+        let mine = self.my_addresses();
         let last_inbound = messages.iter().rev().find(|m| !m.outbound);
         let candidates: Vec<&Message> = messages.last().into_iter().chain(last_inbound).collect();
-        match self.headers_of(&candidates).await {
+        match self.headers_of(&candidates, reply_all).await {
             Ok(Some(found)) => return found,
             Ok(None) => {}
             Err(e) => tracing::warn!(account = %self.account.id, "imap: could not read reply headers: {e:#}"),
         }
-        if let Some(m) = last_inbound.filter(|m| m.sender_handle.to_lowercase() != me && m.sender_handle.contains('@')) {
-            return (vec![m.sender_handle.clone()], vec![]);
+        let sender = last_inbound
+            .filter(|m| m.sender_handle.contains('@') && !mine.iter().any(|a| a.eq_ignore_ascii_case(&m.sender_handle)))
+            .map(|m| m.sender_handle.clone());
+        match sender {
+            Some(s) if reply_all => {
+                let cc = dedupe_without(conversation.participants.iter().cloned(), &mine, std::slice::from_ref(&s));
+                (vec![s], cc)
+            }
+            Some(s) => (vec![s], vec![]),
+            None => (dedupe_without(conversation.participants.iter().cloned(), &mine, &[]), vec![]),
         }
-        (dedupe_without(conversation.participants.iter().cloned(), &me, &[]), vec![])
     }
 
-    async fn headers_of(&self, candidates: &[&Message]) -> anyhow::Result<Option<(Vec<String>, Vec<String>)>> {
+    fn my_addresses(&self) -> Vec<String> {
+        let mut mine = self.addresses.clone();
+        if !mine.iter().any(|a| a.eq_ignore_ascii_case(&self.account.self_handle)) {
+            mine.push(self.account.self_handle.to_lowercase());
+        }
+        mine
+    }
+
+    async fn headers_of(&self, candidates: &[&Message], reply_all: bool) -> anyhow::Result<Option<(Vec<String>, Vec<String>)>> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let me = self.account.self_handle.to_lowercase();
+        let mine = self.my_addresses();
         let mut client = self.open_client().await?;
         let result = async {
             client.select(&self.mailbox).await?;
@@ -523,7 +631,9 @@ impl ImapConnector {
                     None => client.search_message_id(&m.external_id).await?.into_iter().max(),
                 };
                 let Some(uid) = uid else { continue };
-                if let Some(found) = client.fetch_address_headers(uid).await?.and_then(|h| reply_targets(&h, &me)) {
+                if let Some(found) =
+                    client.fetch_address_headers(uid).await?.and_then(|h| reply_targets(&mime::parse(&h), &mine, reply_all))
+                {
                     return anyhow::Ok(Some(found));
                 }
             }
@@ -549,28 +659,49 @@ fn reply_references<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     real.first().into_iter().chain(tail).map(|s| (*s).to_string()).collect()
 }
 
-/// Addresses with `me` and anything in `skip` removed, compared without case, each kept once.
-fn dedupe_without(addresses: impl IntoIterator<Item = String>, me: &str, skip: &[String]) -> Vec<String> {
-    let mut seen: HashSet<String> = skip.iter().map(|a| a.to_lowercase()).collect();
-    seen.insert(me.to_lowercase());
+/// Addresses with any of `mine` and anything in `skip` removed, compared without case,
+/// each kept once.
+fn dedupe_without(addresses: impl IntoIterator<Item = String>, mine: &[String], skip: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = skip.iter().chain(mine).map(|a| a.to_lowercase()).collect();
     addresses.into_iter().filter(|a| seen.insert(a.to_lowercase())).collect()
 }
 
-/// To and Cc for a reply to the message whose headers are `headers`: its Reply-To or From
-/// (its To when that is only the user), plus its Cc, never the user's own address.
-fn reply_targets(headers: &[u8], me: &str) -> Option<(Vec<String>, Vec<String>)> {
-    let e = mime::parse(headers);
-    let addrs = |h: &str| e.addresses(h).into_iter().map(|a| a.address).collect::<Vec<_>>();
+/// Every address the user sends or signs in as on this account: the account address and
+/// the IMAP and SMTP user names that are addresses. A reply never goes to any of them.
+pub fn account_addresses(config: &AccountConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let candidates = [Some(config.address.as_str()), config.imap.as_ref().map(|s| s.user.as_str()), config.smtp.as_ref().map(|s| s.user.as_str())];
+    for a in candidates.into_iter().flatten().map(str::trim).filter(|a| a.contains('@')) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(a)) {
+            out.push(a.to_lowercase());
+        }
+    }
+    out
+}
+
+/// To and Cc for a reply to `email`. To is its Reply-To, or its From when there is none
+/// (its To when those are only the user). A plain reply has no Cc. A reply-all also
+/// sends to everyone on its To and Cc. None of the user's own addresses (`mine`) is ever
+/// a recipient, and each address appears once, compared without case.
+pub fn reply_targets(email: &mime::ParsedEmail, mine: &[String], reply_all: bool) -> Option<(Vec<String>, Vec<String>)> {
+    let addrs = |h: &str| email.addresses(h).into_iter().map(|a| a.address).collect::<Vec<_>>();
     let reply_to = addrs("reply-to");
-    let primary = if reply_to.is_empty() { e.from().into_iter().map(|a| a.address).collect() } else { reply_to };
-    let mut to = dedupe_without(primary, me, &[]);
-    if to.is_empty() {
-        to = dedupe_without(addrs("to"), me, &[]);
+    let primary = if reply_to.is_empty() { email.from().into_iter().map(|a| a.address).collect() } else { reply_to };
+    let mut to = dedupe_without(primary, mine, &[]);
+    let fell_back = to.is_empty();
+    if fell_back {
+        to = dedupe_without(addrs("to"), mine, &[]);
     }
     if to.is_empty() {
         return None;
     }
-    let cc = dedupe_without(addrs("cc"), me, &to);
+    let cc = if reply_all {
+        // When the newest mail is the user's own, To is already its recipients.
+        let others = if fell_back { addrs("cc") } else { addrs("to").into_iter().chain(addrs("cc")).collect() };
+        dedupe_without(others, mine, &to)
+    } else {
+        Vec::new()
+    };
     Some((to, cc))
 }
 
@@ -640,91 +771,15 @@ impl Connector for ImapConnector {
     }
 
     async fn send(&self, conversation: &Conversation, body: &str, envelope: Option<&MailEnvelope>) -> anyhow::Result<()> {
-        let Some(smtp) = self.smtp.clone() else {
-            anyhow::bail!("{} has no SMTP settings, so replies cannot be sent", self.account.label)
-        };
-        let ctx = self.context()?;
-        let message_id = new_message_id(&self.account.self_handle);
-        let now = chrono::Local::now();
+        self.send_mail(conversation, body, envelope, false).await
+    }
 
-        let (recipients, subject, raw, from_name) = match envelope {
-            Some(env) => {
-                let recipients: Vec<String> = env.to.iter().chain(env.cc.iter()).cloned().collect();
-                if recipients.is_empty() {
-                    anyhow::bail!("email has no recipients");
-                }
-                let from_name = self.display_name.clone();
-                let raw = build_message(
-                    &OutgoingMessage {
-                        from_name: &from_name,
-                        from_address: &self.account.self_handle,
-                        to: &env.to,
-                        cc: &env.cc,
-                        subject: &env.subject,
-                        body,
-                        in_reply_to: env.in_reply_to.as_deref(),
-                        references: &env.references,
-                    },
-                    now,
-                    &message_id,
-                );
-                (recipients, env.subject.clone(), raw, from_name)
-            }
-            None => {
-                let store = ctx.store.clone();
-                let id = conversation.id.clone();
-                let thread = tokio::task::spawn_blocking(move || store.conversation(&id))
-                    .await??
-                    .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
-                let messages = &thread.1;
-                let last = messages.last();
-                let (to, cc) = self.reply_recipients(conversation, messages).await;
-                if to.is_empty() {
-                    anyhow::bail!("this thread has no other recipients");
-                }
-                let recipients: Vec<String> = to.iter().chain(&cc).cloned().collect();
-                let subject = reply_subject(last.and_then(|m| m.subject.as_deref()), &conversation.title);
-                let references = reply_references(messages.iter().map(|m| m.external_id.as_str()));
-                let raw = build_message(
-                    &OutgoingMessage {
-                        from_name: &self.display_name,
-                        from_address: &self.account.self_handle,
-                        to: &to,
-                        cc: &cc,
-                        subject: &subject,
-                        body,
-                        in_reply_to: last.map(|m| m.external_id.as_str()).filter(|id| !id.starts_with("imap:")),
-                        references: &references,
-                    },
-                    now,
-                    &message_id,
-                );
-                (recipients, subject, raw, self.display_name.clone())
-            }
-        };
+    async fn send_reply_all(&self, conversation: &Conversation, body: &str) -> anyhow::Result<()> {
+        self.send_mail(conversation, body, None, true).await
+    }
 
-        self.smtp_deliver(&smtp, &recipients, &raw).await?;
-        if let Err(e) = self.save_to_sent(&raw).await {
-            // The message is already on its way; a missing Sent copy must not fail the send.
-            tracing::warn!(account = %self.account.id, "could not save a copy to Sent: {e:#}");
-        }
-
-        let echo = IncomingMessage {
-            external_id: message_id,
-            thread_key: conversation.external_id.clone(),
-            thread_title: conversation.title.clone(),
-            participants: conversation.participants.clone(),
-            sender_name: if from_name.is_empty() { self.account.self_handle.clone() } else { from_name },
-            sender_handle: self.account.self_handle.clone(),
-            sent_at: now.timestamp_millis(),
-            subject: Some(subject),
-            body: body.to_string(),
-            outbound: true,
-            read: true,
-            ..Default::default()
-        };
-        tokio::task::spawn_blocking(move || ctx.deliver(echo)).await?;
-        Ok(())
+    fn supports_reply_all(&self) -> bool {
+        true
     }
 
     async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
@@ -778,16 +833,52 @@ mod tests {
         assert!(!server_saves_sent_copy("mail.notgmail.com"));
     }
 
+    fn targets(h: &[u8], mine: &[&str], all: bool) -> Option<(Vec<String>, Vec<String>)> {
+        let mine: Vec<String> = mine.iter().map(|s| s.to_string()).collect();
+        reply_targets(&mime::parse(h), &mine, all)
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn replies_go_to_reply_to_or_from_plus_cc() {
+    fn reply_goes_only_to_reply_to_or_from() {
         let h = b"From: Bob <bob@x.test>\r\nReply-To: billing@x.test\r\nTo: ME@Example.test, ann@y.test\r\nCc: Carol@x.test, me@example.test, BILLING@x.test\r\n\r\n";
-        let (to, cc) = reply_targets(h, "me@example.test").unwrap();
-        assert_eq!(to, vec!["billing@x.test".to_string()]);
-        assert_eq!(cc, vec!["carol@x.test".to_string()]);
+        assert_eq!(targets(h, &["me@example.test"], false), Some((strings(&["billing@x.test"]), vec![])));
+        let plain = b"From: Bob <bob@x.test>\r\nTo: me@example.test\r\nCc: carol@x.test\r\n\r\n";
+        assert_eq!(targets(plain, &["me@example.test"], false), Some((strings(&["bob@x.test"]), vec![])));
         let mine = b"From: Me <Me@Example.test>\r\nTo: sam@x.test\r\nCc: ann@y.test\r\n\r\n";
-        let (to, cc) = reply_targets(mine, "me@example.test").unwrap();
-        assert_eq!((to, cc), (vec!["sam@x.test".to_string()], vec!["ann@y.test".to_string()]));
-        assert!(reply_targets(b"From: me@example.test\r\n\r\n", "ME@example.test").is_none());
+        assert_eq!(targets(mine, &["me@example.test"], false), Some((strings(&["sam@x.test"]), vec![])));
+        assert!(targets(b"From: me@example.test\r\n\r\n", &["ME@example.test"], false).is_none());
+    }
+
+    #[test]
+    fn reply_all_adds_to_and_cc_without_my_addresses() {
+        let h = b"From: Bob <bob@x.test>\r\nReply-To: billing@x.test\r\nTo: ME@Example.test, ann@y.test, Alias@Example.test\r\nCc: Carol@x.test, me@example.test, BILLING@x.test, ANN@y.test\r\n\r\n";
+        let (to, cc) = targets(h, &["me@example.test", "alias@example.test"], true).unwrap();
+        assert_eq!(to, strings(&["billing@x.test"]));
+        assert_eq!(cc, strings(&["ann@y.test", "carol@x.test"]));
+        // The newest mail is the user's own: To is its recipients, Cc its Cc.
+        let mine = b"From: Me <Me@Example.test>\r\nTo: sam@x.test\r\nCc: ann@y.test, me@example.test\r\n\r\n";
+        assert_eq!(targets(mine, &["me@example.test"], true), Some((strings(&["sam@x.test"]), strings(&["ann@y.test"]))));
+    }
+
+    #[test]
+    fn account_addresses_cover_the_sign_in_names() {
+        let cfg: AccountConfig = serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "imap", "label": "A", "address": "Me@Example.test",
+            "imap": {"host": "h", "user": "login@example.test"},
+            "smtp": {"host": "h", "user": "me@example.test"}
+        }))
+        .unwrap();
+        assert_eq!(account_addresses(&cfg), strings(&["me@example.test", "login@example.test"]));
+        let bare: AccountConfig = serde_json::from_value(serde_json::json!({
+            "id": "a", "kind": "imap", "label": "A", "address": "me@example.test",
+            "imap": {"host": "h", "user": "plainlogin"}
+        }))
+        .unwrap();
+        assert_eq!(account_addresses(&bare), strings(&["me@example.test"]));
     }
 
     #[test]

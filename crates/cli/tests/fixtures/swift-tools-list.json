@@ -231,7 +231,7 @@
      },
      "reply_all": {
       "default": false,
-      "description": "Also cc everyone else on the original.",
+      "description": "Reply All: also send to everyone on the original's To and Cc (never the user's own addresses). Default false: only the sender (or Reply-To).",
       "type": "boolean"
      },
      "uid": {

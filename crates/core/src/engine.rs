@@ -259,6 +259,24 @@ impl Engine {
         self.connector(account_id).is_some_and(|c| c.threads_replies())
     }
 
+    /// Email Reply All: to the newest message's sender and everyone on its To and Cc.
+    pub async fn send_reply_all(&self, conversation_id: &str, body: &str) -> anyhow::Result<()> {
+        let conv = self
+            .store
+            .conversation_meta(conversation_id)?
+            .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
+        let c = self
+            .connector(&conv.account_id)
+            .ok_or_else(|| anyhow::anyhow!("no connector is running for this account"))?;
+        c.send_reply_all(&conv, body).await?;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn supports_reply_all(&self, account_id: &str) -> bool {
+        self.connector(account_id).is_some_and(|c| c.supports_reply_all())
+    }
+
     pub async fn send_reply(&self, conversation_id: &str, body: &str, reply_to: Option<&str>) -> anyhow::Result<()> {
         let conv = self
             .store

@@ -43,6 +43,28 @@ pub struct PendingSend {
     pub started: i64,
     pub state: PendingState,
     reply: Option<String>,
+    /// Email Reply All: send to everyone on the thread's newest message.
+    reply_all: bool,
+}
+
+/// How a pending send goes out.
+#[derive(Debug, PartialEq, Eq)]
+enum SendKind {
+    Files,
+    ReplyAll,
+    Reply,
+}
+
+impl PendingSend {
+    fn kind(&self) -> SendKind {
+        if !self.files.is_empty() {
+            SendKind::Files
+        } else if self.reply_all && self.reply.is_none() {
+            SendKind::ReplyAll
+        } else {
+            SendKind::Reply
+        }
+    }
 }
 
 const PENDING_ECHO_SLACK: i64 = 5_000;
@@ -113,6 +135,8 @@ pub struct Model {
     pub outbox_open: bool,
     pub error: Option<String>,
     pub reply_to: Option<Message>,
+    /// The email composer sends Reply All (everyone on the newest message), not Reply.
+    pub reply_all: bool,
     pub attachments: Vec<std::path::PathBuf>,
     pub pending: Vec<PendingSend>,
     pub companion: Option<(String, i64)>,
@@ -194,6 +218,7 @@ impl Model {
             error: None,
             assistant,
             reply_to: None,
+            reply_all: false,
             attachments: Vec::new(),
             pending: Vec::new(),
             companion: None,
@@ -415,6 +440,7 @@ impl Model {
         self.selected = Some(id.to_string());
         self.keep_in_inbox();
         self.reply_to = None;
+        self.reply_all = false;
         self.attachments.clear();
         self.thread = self.thread.take().filter(|(c, _)| c.id == id);
         self.forget_older();
@@ -785,17 +811,39 @@ impl Model {
         let id = c.id.clone();
         let files = std::mem::take(&mut self.attachments);
         self.reply_to = None;
-        self.enqueue(id, caption, files, None, cx);
+        self.enqueue(id, caption, files, None, false, cx);
     }
 
     pub fn send(&mut self, body: String, cx: &mut Context<Self>) {
         let Some(c) = self.selected_conversation() else { return };
         let id = c.id.clone();
+        let reply_all = std::mem::take(&mut self.reply_all) && self.can_reply_all();
         let reply = self.reply_to.take().filter(|m| m.conversation_id == id).map(|m| m.id);
-        self.enqueue(id, body, Vec::new(), reply, cx);
+        self.enqueue(id, body, Vec::new(), reply, reply_all, cx);
     }
 
-    fn enqueue(&mut self, conversation_id: String, body: String, files: Vec<std::path::PathBuf>, reply: Option<String>, cx: &mut Context<Self>) {
+    /// Whether the open thread is email whose account can Reply All.
+    pub fn can_reply_all(&self) -> bool {
+        self.selected_conversation()
+            .is_some_and(|c| c.kind == AccountKind::Email && self.engine.supports_reply_all(&c.account_id))
+    }
+
+    pub fn set_reply_all(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.reply_all != on {
+            self.reply_all = on;
+            cx.notify();
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        conversation_id: String,
+        body: String,
+        files: Vec<std::path::PathBuf>,
+        reply: Option<String>,
+        reply_all: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_seq += 1;
         let id = self.pending_seq;
         self.pending.push(PendingSend {
@@ -806,6 +854,7 @@ impl Model {
             started: birdsong_core::now_millis(),
             state: PendingState::Sending,
             reply,
+            reply_all,
         });
         self.dispatch_pending(id, cx);
         // The thread list only re-syncs on a notify; without it the bubble
@@ -840,11 +889,13 @@ impl Model {
         let rt = engine.runtime().clone();
         let task = cx.background_executor().spawn(async move {
             rt.spawn(async move {
-                if p.files.is_empty() {
-                    engine.send_reply(&p.conversation_id, &p.body, p.reply.as_deref()).await
-                } else {
-                    let caption = Some(p.body.as_str()).filter(|c| !c.is_empty());
-                    engine.send_files(&p.conversation_id, &p.files, caption).await
+                match p.kind() {
+                    SendKind::Reply => engine.send_reply(&p.conversation_id, &p.body, p.reply.as_deref()).await,
+                    SendKind::ReplyAll => engine.send_reply_all(&p.conversation_id, &p.body).await,
+                    SendKind::Files => {
+                        let caption = Some(p.body.as_str()).filter(|c| !c.is_empty());
+                        engine.send_files(&p.conversation_id, &p.files, caption).await
+                    }
                 }
             })
             .await
@@ -1327,7 +1378,19 @@ mod tests {
     }
 
     fn pending(id: u64, conversation: &str, started: i64, state: PendingState) -> PendingSend {
-        PendingSend { id, conversation_id: conversation.into(), body: "hi".into(), files: vec![], started, state, reply: None }
+        PendingSend { id, conversation_id: conversation.into(), body: "hi".into(), files: vec![], started, state, reply: None, reply_all: false }
+    }
+
+    #[test]
+    fn reply_all_is_its_own_send() {
+        let base = pending(1, "c", 0, PendingState::Sending);
+        assert_eq!(base.kind(), SendKind::Reply);
+        let all = PendingSend { reply_all: true, ..base.clone() };
+        assert_eq!(all.kind(), SendKind::ReplyAll);
+        let quoting = PendingSend { reply: Some("m".into()), ..all.clone() };
+        assert_eq!(quoting.kind(), SendKind::Reply, "a reply to one message stays a reply");
+        let files = PendingSend { files: vec!["/tmp/x".into()], ..all };
+        assert_eq!(files.kind(), SendKind::Files);
     }
 
     fn message(id: &str, sent_at: i64, outbound: bool) -> Message {

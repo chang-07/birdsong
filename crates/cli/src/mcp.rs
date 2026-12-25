@@ -153,7 +153,7 @@ fn default_tools() -> Vec<Value> {
                 "uid": prop("integer", "uid from list_mail.", json!({})),
                 "message_id": prop("string", "message_id from a search hit, instead of account + uid.", json!({})),
                 "body": prop("string", "Plain-text reply body, without the quoted original.", json!({})),
-                "reply_all": prop("boolean", "Also cc everyone else on the original.", json!({"default": false})),
+                "reply_all": prop("boolean", "Reply All: also send to everyone on the original's To and Cc (never the user's own addresses). Default false: only the sender (or Reply-To).", json!({"default": false})),
             }),
             &["body"],
         ),
