@@ -339,7 +339,14 @@ fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>
                 .flex()
                 .flex_col()
                 .gap(px(1.))
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(choice.title()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(choice.title()))
+                        .when(choice.is_beta(), |d| d.child(crate::accounts::beta_badge(t))),
+                )
                 .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(choice.subtitle())),
         )
         .child(
