@@ -121,6 +121,9 @@ pub fn rank(query: &str, candidates: &[ChatCandidate]) -> Vec<(ChatCandidate, i3
     v
 }
 
+/// The lowest score a strict match accepts.
+pub const STRICT_MIN: i32 = 75;
+
 pub fn resolve(query: &str, candidates: &[ChatCandidate], strict: bool) -> ChatMatch {
     let q = query.trim();
     let lower = q.to_lowercase();
@@ -140,7 +143,10 @@ pub fn resolve(query: &str, candidates: &[ChatCandidate], strict: bool) -> ChatM
         if exacts.len() > 1 {
             return ChatMatch::Ambiguous(exacts.into_iter().take(6).collect());
         }
-        let strong: Vec<ChatCandidate> = ranked.iter().filter(|r| r.1 >= 55).map(|r| r.0.clone()).collect();
+        // Strict matching picks where a draft goes: every query word must be a whole word of
+        // the title (75), or the title must start with the query (80, 85), or the number match (90).
+        // Word prefixes (55) and substrings (65) are too loose for that.
+        let strong: Vec<ChatCandidate> = ranked.iter().filter(|r| r.1 >= STRICT_MIN).map(|r| r.0.clone()).collect();
         if let [one] = strong.as_slice() {
             return ChatMatch::Found(one.clone(), vec![]);
         }
@@ -277,6 +283,13 @@ mod tests {
         assert_eq!(got, vec!["c1", "c2"]);
         let ChatMatch::Found(mom, _) = resolve("mom", &chats(), true) else { unreachable!() };
         assert_eq!(mom.id, "c5");
+        let ChatMatch::Found(pike, _) = resolve("pike", &chats(), true) else { unreachable!() };
+        assert_eq!(pike.id, "c1");
+        // Word prefixes and substrings pick nothing when a draft depends on the match.
+        assert!(matches!(resolve("jor pi", &chats(), true), ChatMatch::None(_)));
+        assert!(matches!(resolve("kafor", &chats(), true), ChatMatch::None(_)));
+        let ChatMatch::Found(loose, _) = resolve("jor pi", &chats(), false) else { unreachable!() };
+        assert_eq!(loose.id, "c1");
     }
 
     #[test]

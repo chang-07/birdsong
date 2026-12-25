@@ -2,6 +2,7 @@ pub mod config;
 pub mod connector;
 pub mod engine;
 pub mod model;
+pub mod names;
 pub mod outbox;
 pub mod paths;
 pub mod runtime;

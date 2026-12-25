@@ -63,6 +63,11 @@ impl ToolArgs {
         }
     }
 
+    /// The value as sent, before any trimming or conversion.
+    pub fn raw(&self, key: &str) -> Option<&Value> {
+        self.raw.get(key)
+    }
+
     fn value(&self, keys: &[&str]) -> Option<&Value> {
         keys.iter().filter_map(|k| self.raw.get(*k)).find(|v| !v.is_null())
     }

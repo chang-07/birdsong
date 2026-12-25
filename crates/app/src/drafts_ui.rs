@@ -2,12 +2,19 @@
 
 use birdsong_core::OutboxItem;
 
-/// Who wrote the draft, in words.
+/// Who wrote the draft, in words. `created_by` is the origin the MCP server records
+/// (`--origin`), or the writer inside the app.
 pub fn origin(created_by: &str) -> &'static str {
     match created_by {
         "auto-draft" => "Auto-draft",
-        "agent-mcp" => "Claude Code",
+        o if o.starts_with(crate::assistant::ASSISTANT_ORIGIN) => "Assistant",
         "agent" | "assistant" => "Assistant",
+        crate::assistant::COMPANION_ORIGIN => "Birdsong chat",
+        "check-in" => "Check-in",
+        "mcp-client" => "MCP client",
+        // Before origins were recorded, every MCP draft said "agent-mcp", whichever client wrote it.
+        "agent-mcp" => "Agent (MCP)",
+        "cli" => "Command line",
         _ => "Draft",
     }
 }
@@ -52,8 +59,12 @@ mod tests {
     #[test]
     fn origin_names_each_writer() {
         assert_eq!(origin("auto-draft"), "Auto-draft");
-        assert_eq!(origin("agent-mcp"), "Claude Code");
+        assert_eq!(origin("agent-mcp"), "Agent (MCP)");
         assert_eq!(origin("agent"), "Assistant");
+        assert_eq!(origin("assistant:1F2E-AB"), "Assistant");
+        assert_eq!(origin("companion"), "Birdsong chat");
+        assert_eq!(origin("mcp-client"), "MCP client");
+        assert_eq!(origin("cli"), "Command line");
         assert_eq!(origin("someone"), "Draft");
     }
 

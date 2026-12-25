@@ -20,9 +20,12 @@ pub const USAGE: &str = "usage: birdsong <command>
   reject <id>
   mcp [--allow-mark-read]  stdio MCP server (read + draft only; no approve).
                            --allow-mark-read adds mark_read for named chats
-                           (it sends read receipts; all: true is always refused)";
+                           (it sends read receipts; all: true is always refused)
+      [--read-only]        no draft tools
+      [--origin NAME]      who the drafts come from, shown in Drafts";
 
-const BOOLEAN_FLAGS: [&str; 4] = ["all", "unread", "pending", "allow-mark-read"];
+const BOOLEAN_FLAGS: [&str; 5] = ["all", "unread", "pending", "allow-mark-read", "read-only"];
+const MCP_FLAGS: [&str; 3] = ["allow-mark-read", "read-only", "origin"];
 
 pub fn parse(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
     let mut pos = vec![];
@@ -58,7 +61,7 @@ fn list(s: Option<&String>) -> Vec<String> {
 pub enum Outcome {
     Print(String),
     Usage(i32),
-    Mcp { allow_mark_read: bool },
+    Mcp { allow_mark_read: bool, read_only: bool, origin: Option<String> },
 }
 
 pub fn dispatch(cmd: &Commands, command: &str, rest: &[String]) -> Res<Outcome> {
@@ -67,10 +70,14 @@ pub fn dispatch(cmd: &Commands, command: &str, rest: &[String]) -> Res<Outcome> 
     let joined = |from: usize| pos.iter().skip(from).cloned().collect::<Vec<_>>().join(" ");
     let out = match command {
         "mcp" => {
-            if let Some(bad) = flags.keys().find(|k| k.as_str() != "allow-mark-read") {
-                return fail(format!("mcp takes only --allow-mark-read, not --{bad}"));
+            if let Some(bad) = flags.keys().find(|k| !MCP_FLAGS.contains(&k.as_str())) {
+                return fail(format!("mcp takes only --allow-mark-read, --read-only and --origin NAME, not --{bad}"));
             }
-            return Ok(Outcome::Mcp { allow_mark_read: flags.contains_key("allow-mark-read") });
+            let origin = flags.get("origin").cloned();
+            if let Some(o) = origin.as_deref().filter(|o| !crate::mcp::valid_origin(o)) {
+                return fail(format!("--origin must be 1 to 64 letters, digits, -, _ or :, not {o:?}"));
+            }
+            return Ok(Outcome::Mcp { allow_mark_read: flags.contains_key("allow-mark-read"), read_only: flags.contains_key("read-only"), origin });
         }
         "accounts" => cmd.accounts()?,
         "calendar" => cmd.events(int_flag(&flags, "days").unwrap_or(7))?,
@@ -153,8 +160,8 @@ pub fn run(argv: &[String]) -> i32 {
             println!("{USAGE}");
             code
         }
-        Ok(Outcome::Mcp { allow_mark_read }) => {
-            let server = Server { cmd, allow_mark_read };
+        Ok(Outcome::Mcp { allow_mark_read, read_only, origin }) => {
+            let server = Server::new(cmd, allow_mark_read).read_only(read_only).origin(origin.as_deref());
             server.run(std::io::stdin().lock(), std::io::stdout().lock());
             0
         }

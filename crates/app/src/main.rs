@@ -211,6 +211,12 @@ fn main() {
             KeyBinding::new("cmd-+", keymap::ZoomIn, None),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
+        // Claude runs (and the MCP servers they start) must not outlive the app.
+        cx.on_app_quit(|_| {
+            assistant::kill_children();
+            async {}
+        })
+        .detach();
         cx.on_action(|_: &logging::RevealLogs, _| logging::reveal());
         cx.on_action(|_: &update::CheckForUpdates, cx| update::check_now(cx));
         cx.on_action(|_: &update::ShowLicenses, _| update::open_licenses());

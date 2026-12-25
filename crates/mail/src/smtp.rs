@@ -214,10 +214,19 @@ pub fn new_message_id() -> String {
     format!("<{}@birdsong.local>", uuid::Uuid::new_v4().to_string().to_uppercase())
 }
 
+/// `From: Name <addr>`, or `From: addr` when there is no name to show.
+fn from_header(name: &str, address: &str) -> String {
+    if name.trim().is_empty() {
+        format!("From: {}", header_safe(address))
+    } else {
+        format!("From: {} <{}>", display_name(name), header_safe(address))
+    }
+}
+
 pub fn build_message(m: &OutgoingMessage<'_>, date: chrono::DateTime<chrono::Local>, message_id: &str) -> Vec<u8> {
     let list = |v: &[String]| v.iter().map(|s| header_safe(s)).collect::<Vec<_>>().join(", ");
     let mut headers = vec![
-        format!("From: {} <{}>", display_name(m.from_name), header_safe(m.from_address)),
+        from_header(m.from_name, m.from_address),
         format!("To: {}", list(m.to)),
         format!("Subject: {}", encode_header_if_needed(&header_safe(m.subject))),
         format!("Date: {}", date.format("%a, %-d %b %Y %H:%M:%S %z")),
@@ -288,6 +297,13 @@ mod tests {
         assert!(head.contains("Content-Transfer-Encoding: quoted-printable"));
         let parsed = crate::mime::parse(raw.as_bytes());
         assert_eq!(crate::mime::thread_key(&parsed), "<r1@x.test>");
+    }
+
+    #[test]
+    fn an_empty_from_name_leaves_just_the_address() {
+        assert_eq!(super::from_header("", "a@example.test"), "From: a@example.test");
+        assert_eq!(super::from_header("  ", "a@example.test"), "From: a@example.test");
+        assert_eq!(super::from_header("Ana Ruiz", "a@example.test"), "From: Ana Ruiz <a@example.test>");
     }
 
     #[test]
