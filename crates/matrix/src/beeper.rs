@@ -261,6 +261,11 @@ pub fn save_token(token: &str) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("could not save the Beeper token (keychain status {})", e.code()))
 }
 
+/// Deletes the saved Beeper token from the Keychain. Called when the Beeper account is removed.
+pub fn delete_token() {
+    let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT);
+}
+
 pub(crate) fn encode_id(id: &str) -> String {
     utf8_percent_encode(id, ID_UNSAFE).to_string()
 }

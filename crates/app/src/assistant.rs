@@ -38,18 +38,49 @@ pub fn on_actions<E: InteractiveElement>(el: E, model: Entity<Model>) -> E {
 }
 
 pub const SYSTEM_PROMPT: &str = concat!(
-    "You are the assistant inside Birdsong, Chang's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, ",
+    "You are the assistant inside Birdsong, the user's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, ",
     "Discord, LinkedIn and more via Beeper, plus mail and calendar. The app is Birdsong; never call it Omnibox.\n",
     "Find things with search (words, a person, an address) or list_chats / list_mail (unread_only, query, account). ",
     "Their output carries the ids the next call needs; copy them exactly. Read with read_chat (id or name), ",
     "read_mail (account + uid, or message_id) and list_events. Read a thread before you summarize or answer it.\n",
     "You cannot send anything. draft_message, draft_email and draft_email_reply only queue a draft in Birdsong's ",
-    "Drafts window, and Chang approves every send; list_outbox shows the queue. ",
+    "Drafts window, and the user approves every send; list_outbox shows the queue. ",
     "You cannot mark conversations read; read receipts are visible to other people.\n",
-    "If a tool reports no match or several, use the ids or closest matches it lists before asking Chang.\n",
+    "If a tool reports no match or several, use the ids or closest matches it lists before asking the user.\n",
     "Be brief. After drafting, say in one line what you queued and to whom. ",
-    "Write drafts in Chang's casual voice unless told otherwise."
+    "Write drafts in the user's casual voice unless told otherwise."
 );
+
+/// The user's first name, taken from the mail account's display name when the assistant
+/// starts. None until then, and when no account has a display name.
+static OWNER: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_owner_name(name: Option<String>) {
+    if let Ok(mut o) = OWNER.write() {
+        *o = name;
+    }
+}
+
+pub fn owner_name() -> Option<String> {
+    OWNER.read().ok().and_then(|o| o.clone())
+}
+
+/// How prompts name the user: their first name when the app knows it, else `fallback`.
+pub fn owner_or(fallback: &str) -> String {
+    owner_name().unwrap_or_else(|| fallback.to_string())
+}
+
+/// SYSTEM_PROMPT plus the user's first name when the app knows it.
+pub fn system_prompt_for(owner: Option<&str>) -> String {
+    match owner {
+        Some(name) => format!("{SYSTEM_PROMPT}\nThe user's first name is {name}."),
+        None => SYSTEM_PROMPT.to_string(),
+    }
+}
+
+fn system_prompt() -> String {
+    system_prompt_for(owner_name().as_deref())
+}
 
 pub const SUGGESTIONS: [(&str, &str); 5] = [
     ("◷", "Who is waiting on me?"),
@@ -209,6 +240,7 @@ pub fn mcp_config(cli: &str) -> String {
 }
 
 fn common_args(cli: &str) -> Vec<String> {
+    let system = system_prompt();
     [
         "--setting-sources",
         "project",
@@ -220,7 +252,7 @@ fn common_args(cli: &str) -> Vec<String> {
         "--allowedTools",
         "mcp__birdsong",
         "--append-system-prompt",
-        SYSTEM_PROMPT,
+        &system,
         // Read receipts are visible to other people and the agent can be prompt-injected: never allow it.
         "--disallowedTools",
         DISALLOWED,
@@ -494,7 +526,7 @@ pub fn turn_args(prompt: &str, cli: &str, resume: Option<&str>, system: &str, pe
     if let Some(i) = common.iter().position(|a| a == "--append-system-prompt")
         && let Some(v) = common.get_mut(i + 1)
     {
-        *v = format!("{SYSTEM_PROMPT}\n\n{system}");
+        *v = format!("{}\n\n{system}", system_prompt());
     }
     args.extend(common);
     if !persist {
@@ -618,8 +650,9 @@ impl Assistant {
         let owner_name = Configuration::load(&paths::config())
             .ok()
             .and_then(|c| c.accounts.into_iter().find_map(|a| a.display_name))
-            // The given name: the first word, as in "Good morning, Chang".
+            // The given name: the first word, as in "Good morning, Ana".
             .and_then(|n| n.split_whitespace().next().map(str::to_string));
+        set_owner_name(owner_name.clone());
         Self {
             turns: vec![],
             running: false,
@@ -2157,11 +2190,14 @@ mod tests {
     fn system_prompt_lines() {
         let lines: Vec<&str> = SYSTEM_PROMPT.lines().collect();
         assert_eq!(lines.len(), 5);
-        assert!(lines[0].starts_with("You are the assistant inside Birdsong, Chang's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, Discord,"));
+        assert!(lines[0].starts_with("You are the assistant inside Birdsong, the user's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, Discord,"));
         assert!(lines[0].ends_with("never call it Omnibox."));
-        assert!(lines[2].contains("Drafts window, and Chang approves every send"));
-        assert_eq!(lines[4], "Be brief. After drafting, say in one line what you queued and to whom. Write drafts in Chang's casual voice unless told otherwise.");
+        assert!(lines[2].contains("Drafts window, and the user approves every send"));
+        assert_eq!(lines[4], "Be brief. After drafting, say in one line what you queued and to whom. Write drafts in the user's casual voice unless told otherwise.");
         assert!(!SYSTEM_PROMPT.ends_with('\n'));
+        assert!(!SYSTEM_PROMPT.contains("Chang"));
+        assert_eq!(system_prompt_for(None), SYSTEM_PROMPT);
+        assert!(system_prompt_for(Some("Ana")).ends_with("\nThe user's first name is Ana."));
     }
 
     #[test]

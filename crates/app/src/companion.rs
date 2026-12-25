@@ -15,14 +15,25 @@ const CHECK_GAP_MS: Millis = 90 * 60 * 1000;
 const WAKE_HOURS: std::ops::Range<u32> = 8..23;
 const QUIET: &str = "NOTHING";
 
-const PERSONA: &str = concat!(
-    "You are Birdsong, texting Chang in the Birdsong chat inside their inbox app. Your replies show up as texts from Birdsong, ",
-    "so write like a sharp friend texting: short, casual, lowercase is fine, a few short lines at most, no markdown headings, ",
-    "no bullet walls, no preamble. Name people. Ignore the Birdsong chat itself when you list chats; it's this conversation.\n",
-    "You can read everything and queue drafts, but you can't send: Chang approves drafts in Drafts to approve. ",
-    "Never say you sent something. You can't mark anything read.\n",
-    "Skip newsletters, promos, verification codes and group chatter that isn't aimed at Chang. Never invent facts, plans or promises."
-);
+/// The companion's persona. `user` is the user's first name, or "the user".
+fn persona_for(user: &str) -> String {
+    format!(
+        "You are Birdsong, texting {user} in the Birdsong chat inside their inbox app. Your replies show up as texts from Birdsong, \
+         so write like a sharp friend texting: short, casual, lowercase is fine, a few short lines at most, no markdown headings, \
+         no bullet walls, no preamble. Name people. Ignore the Birdsong chat itself when you list chats; it's this conversation.\n\
+         You can read everything and queue drafts, but you can't send: {user} approves drafts in Drafts to approve. \
+         Never say you sent something. You can't mark anything read.\n\
+         Skip newsletters, promos, verification codes and group chatter that isn't aimed at {user}. Never invent facts, plans or promises."
+    )
+}
+
+fn persona() -> String {
+    persona_for(&user())
+}
+
+fn user() -> String {
+    crate::assistant::owner_or("the user")
+}
 
 pub struct Companion {
     account: Account,
@@ -77,9 +88,10 @@ fn clock(ms: Millis) -> String {
 }
 
 pub fn brief_prompt(now: Millis) -> String {
+    let user = user();
     format!(
-        "It's {}. Morning check-in. Look at today's calendar (list_events), unread chats and mail that need Chang \
-         (list_chats and list_mail with unread_only) and drafts waiting (list_outbox). Text Chang a short rundown: \
+        "It's {}. Morning check-in. Look at today's calendar (list_events), unread chats and mail that need {user} \
+         (list_chats and list_mail with unread_only) and drafts waiting (list_outbox). Text {user} a short rundown: \
          what's on today, who's waiting on them (most important first, at most four), and one to three concrete things \
          to do next, like \"reply to Sam about friday, want me to draft it?\". If there's genuinely nothing, say so in one line.",
         clock(now)
@@ -87,12 +99,13 @@ pub fn brief_prompt(now: Millis) -> String {
 }
 
 pub fn check_prompt(now: Millis, since: Millis) -> String {
+    let user = user();
     format!(
         "It's {}. New messages have come in since {}. Look at what's new (list_chats and list_mail with unread_only) \
-         and the next few hours of calendar (list_events). Text Chang only if something deserves an interruption: \
+         and the next few hours of calendar (list_events). Text {user} only if something deserves an interruption: \
          a direct question or request that's waiting on them, something time-sensitive, or a meeting in the next two hours \
          worth prepping for. Suggest what to do about it, and offer to draft replies. Don't repeat anything you've already \
-         told Chang in this chat unless it has become urgent. If nothing qualifies, answer with exactly {QUIET}.",
+         told {user} in this chat unless it has become urgent. If nothing qualifies, answer with exactly {QUIET}.",
         clock(now),
         clock(since)
     )
@@ -112,14 +125,16 @@ pub fn is_quiet(reply: &str) -> bool {
 async fn turn(ctx: &Context, busy: &tokio::sync::Mutex<()>, prompt: String, keep_session: bool) -> Result<String, String> {
     let _guard = busy.lock().await;
     let resume = ctx.cursor("session").filter(|s| !s.is_empty() && keep_session);
+    let persona = persona();
+    let persona2 = persona.clone();
     let first = {
         let (p, r) = (prompt.clone(), resume.clone());
-        tokio::task::spawn_blocking(move || crate::assistant::run_turn(&p, r.as_deref(), PERSONA, keep_session))
+        tokio::task::spawn_blocking(move || crate::assistant::run_turn(&p, r.as_deref(), &persona, keep_session))
             .await
             .map_err(|e| e.to_string())?
     };
     let result = match first {
-        Err(_) if resume.is_some() => tokio::task::spawn_blocking(move || crate::assistant::run_turn(&prompt, None, PERSONA, keep_session))
+        Err(_) if resume.is_some() => tokio::task::spawn_blocking(move || crate::assistant::run_turn(&prompt, None, &persona2, keep_session))
             .await
             .map_err(|e| e.to_string())?,
         other => other,
@@ -256,6 +271,13 @@ mod tests {
     }
 
     #[test]
+    fn persona_names_the_user() {
+        assert!(persona_for("the user").starts_with("You are Birdsong, texting the user in the Birdsong chat"));
+        let p = persona_for("Ana");
+        assert!(p.contains("Ana approves drafts") && p.contains("aimed at Ana") && !p.contains("Chang"));
+    }
+
+    #[test]
     fn messages_are_threaded_into_one_chat() {
         let a = message("hi", true, true);
         let b = message("yo", false, false);
@@ -276,9 +298,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_turns_keep_context() {
-        let (a, sid) = crate::assistant::run_turn("Remember the word kumquat. Reply with just: ok", None, PERSONA, true).unwrap();
+        let (a, sid) = crate::assistant::run_turn("Remember the word kumquat. Reply with just: ok", None, &persona(), true).unwrap();
         eprintln!("1: {a} ({sid:?})");
-        let (b, _) = crate::assistant::run_turn("What word did I ask you to remember? One word.", sid.as_deref(), PERSONA, true).unwrap();
+        let (b, _) = crate::assistant::run_turn("What word did I ask you to remember? One word.", sid.as_deref(), &persona(), true).unwrap();
         eprintln!("2: {b}");
         assert!(b.to_lowercase().contains("kumquat"), "{b}");
     }

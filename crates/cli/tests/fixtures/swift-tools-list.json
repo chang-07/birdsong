@@ -1,7 +1,7 @@
 {
  "tools": [
   {
-   "description": "Find messages by words, a sender name or an email address across mail and chats Birdsong has synced plus iMessage. Use it first when Chang mentions a person or topic. Newest first; each hit ends with the exact read_chat/read_mail call that opens it.",
+   "description": "Find messages by words, a sender name or an email address across mail and chats Birdsong has synced plus iMessage. Use it first when the user mentions a person or topic. Newest first; each hit ends with the exact read_chat/read_mail call that opens it.",
    "inputSchema": {
     "properties": {
      "limit": {
@@ -153,11 +153,11 @@
    "name": "read_mail"
   },
   {
-   "description": "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from.",
+   "description": "Queue a chat reply for the user's approval. It is never sent until the user approves it in Birdsong's Drafts. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from.",
    "inputSchema": {
     "properties": {
      "body": {
-      "description": "Message text, in Chang's voice.",
+      "description": "Message text, in the user's voice.",
       "type": "string"
      },
      "chat": {
@@ -174,7 +174,7 @@
    "name": "draft_message"
   },
   {
-   "description": "Queue a new email for Chang's approval; nothing is sent until he approves it in Birdsong. To answer an existing email use draft_email_reply instead so it threads.",
+   "description": "Queue a new email for the user's approval; nothing is sent until the user approves it in Birdsong's Drafts. To answer an existing email use draft_email_reply instead so it threads.",
    "inputSchema": {
     "properties": {
      "account": {
@@ -214,7 +214,7 @@
    "name": "draft_email"
   },
   {
-   "description": "Queue a threaded reply to an email for Chang's approval; nothing is sent until he approves. Recipients and Re: subject are filled in from the original.",
+   "description": "Queue a threaded reply to an email for the user's approval; nothing is sent until the user approves it in Birdsong's Drafts. Recipients and Re: subject are filled in from the original.",
    "inputSchema": {
     "properties": {
      "account": {
@@ -247,38 +247,6 @@
    "name": "draft_email_reply"
   },
   {
-   "description": "Mark conversations read in Birdsong. This can send read receipts that other people see on networks like Beeper and iMessage. Never sends a message. Pass chats (ids or exact names), or all: true.",
-   "inputSchema": {
-    "properties": {
-     "all": {
-      "default": false,
-      "description": "Mark every unread conversation.",
-      "type": "boolean"
-     },
-     "chats": {
-      "description": "Chat ids or names from list_chats.",
-      "items": {
-       "type": "string"
-      },
-      "type": "array"
-     },
-     "source": {
-      "default": "all",
-      "description": "With all, limit to chats or mail.",
-      "enum": [
-       "all",
-       "chats",
-       "mail"
-      ],
-      "type": "string"
-     }
-    },
-    "required": [],
-    "type": "object"
-   },
-   "name": "mark_read"
-  },
-  {
    "description": "Calendar events from today through the next N days, from every connected calendar. Read-only.",
    "inputSchema": {
     "properties": {
@@ -296,7 +264,7 @@
    "name": "list_events"
   },
   {
-   "description": "Drafts you or Chang queued, newest first, with status (pending/sent/rejected/failed) and body.",
+   "description": "Drafts you or the user queued, newest first, with status (pending/sent/rejected/failed) and body.",
    "inputSchema": {
     "properties": {
      "limit": {

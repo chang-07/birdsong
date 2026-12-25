@@ -19,7 +19,10 @@ pub const LEGACY_BUNDLE_ID: &str = "com.omnibox.app";
 pub fn before_lock() {
     match paths::ensure_migrated() {
         DirMigration::Moved => tracing::info!("moved the data folder to {}", paths::support_dir().display()),
-        DirMigration::BothExist => tracing::warn!("both the Omnibox and Birdsong data folders exist; using Birdsong's"),
+        DirMigration::BothExist => {
+            tracing::warn!("both the Omnibox and Birdsong data folders exist; using Birdsong's");
+            record_skipped_old_data(&paths::support_dir(), &paths::legacy_support_dir());
+        }
         DirMigration::Failed(why) => tracing::warn!("{why}; continuing with the old folder"),
         DirMigration::Nothing => {}
     }
@@ -51,6 +54,51 @@ pub fn after_lock(instance_lock_held: bool) {
     crate::prefs::forget_retired();
 }
 
+/// Written in the Birdsong folder when an old Omnibox folder was found next to it and
+/// left unused. Holds the old folder's path.
+const SKIPPED_NOTICE: &str = "old-data-skipped";
+/// Written once the user has seen that notice, so it is never raised again.
+const SKIPPED_SEEN: &str = "old-data-skipped-seen";
+
+/// Records that the old Omnibox folder was skipped, unless the user already saw the notice.
+pub fn record_skipped_old_data(support: &Path, old: &Path) {
+    if support.join(SKIPPED_SEEN).exists() || support.join(SKIPPED_NOTICE).exists() {
+        return;
+    }
+    if let Err(e) = birdsong_core::storage::write_private(&support.join(SKIPPED_NOTICE), old.to_string_lossy().as_bytes()) {
+        tracing::warn!("could not record the skipped Omnibox folder: {e}");
+    }
+}
+
+/// For a one-time notice: the old Omnibox folder Birdsong found and did not use, because a
+/// Birdsong folder already existed. None when there is nothing to tell or it was dismissed.
+#[allow(dead_code)] // For the one-time notice; the UI that shows it is wired up separately.
+pub fn skipped_old_data() -> Option<PathBuf> {
+    skipped_old_data_in(&paths::support_dir())
+}
+
+pub fn skipped_old_data_in(support: &Path) -> Option<PathBuf> {
+    if support.join(SKIPPED_SEEN).exists() {
+        return None;
+    }
+    let old = fs::read_to_string(support.join(SKIPPED_NOTICE)).ok()?;
+    let old = old.trim();
+    (!old.is_empty()).then(|| PathBuf::from(old))
+}
+
+/// Call when the user has seen the notice; `skipped_old_data` returns None from then on.
+#[allow(dead_code)] // For the one-time notice; the UI that shows it is wired up separately.
+pub fn dismiss_skipped_old_data() {
+    dismiss_skipped_old_data_in(&paths::support_dir());
+}
+
+pub fn dismiss_skipped_old_data_in(support: &Path) {
+    if let Err(e) = birdsong_core::storage::write_private(&support.join(SKIPPED_SEEN), b"1") {
+        tracing::warn!("could not record that the Omnibox notice was seen: {e}");
+    }
+    let _ = fs::remove_file(support.join(SKIPPED_NOTICE));
+}
+
 /// Claude Code stores a session under `<claude>/projects/<working dir with every
 /// non-alphanumeric character turned into "-">`, and `--resume` only looks in the
 /// folder for the current working dir. The assistant's working dir sits inside the
@@ -74,6 +122,21 @@ pub fn project_key(workdir: &Path) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
+
+    #[test]
+    fn a_skipped_old_folder_is_noticed_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let support = tmp.path().join("Birdsong");
+        fs::create_dir_all(&support).unwrap();
+        let old = tmp.path().join("Omnibox");
+        assert_eq!(skipped_old_data_in(&support), None);
+        record_skipped_old_data(&support, &old);
+        assert_eq!(skipped_old_data_in(&support), Some(old.clone()));
+        dismiss_skipped_old_data_in(&support);
+        assert_eq!(skipped_old_data_in(&support), None);
+        record_skipped_old_data(&support, &old);
+        assert_eq!(skipped_old_data_in(&support), None, "never raised again once seen");
+    }
 
     #[test]
     fn project_key_matches_what_claude_code_wrote() {

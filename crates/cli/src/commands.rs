@@ -466,7 +466,7 @@ impl Commands {
                 created_by: created_by.into(),
                 envelope: None,
             })?;
-            return Ok(format!("Queued draft {} [pending] to iMessage · {}. Not sent: Chang approves it in Birdsong's Drafts.", item.id, c.title));
+            return Ok(format!("Queued draft {} [pending] to iMessage · {}. Not sent: the user approves it in Birdsong's Drafts.", item.id, c.title));
         }
         if is_builtin_chat(&chat_id) {
             let (cand, conv) = self.builtin_chat(&chat_id)?;
@@ -483,7 +483,7 @@ impl Commands {
                 created_by: created_by.into(),
                 envelope: None,
             })?;
-            return Ok(format!("Queued draft {} [pending] to {} · {}. Not sent: Chang approves it in Birdsong's Drafts.", item.id, cand.network, cand.title));
+            return Ok(format!("Queued draft {} [pending] to {} · {}. Not sent: the user approves it in Birdsong's Drafts.", item.id, cand.network, cand.title));
         }
         let c = self.client()?.chat(&chat_id)?;
         let net = c.network.clone().unwrap_or_else(|| "?".into());
@@ -498,7 +498,7 @@ impl Commands {
             created_by: created_by.into(),
             envelope: None,
         })?;
-        Ok(format!("Queued draft {} [pending] to {net} · {title}. Not sent: Chang approves it in Birdsong's Drafts.", item.id))
+        Ok(format!("Queued draft {} [pending] to {net} · {title}. Not sent: the user approves it in Birdsong's Drafts.", item.id))
     }
 
     pub fn draft_email(&self, account: Option<&str>, to: &[String], cc: &[String], subject: &str, body: &str, created_by: &str) -> Res<String> {
@@ -589,7 +589,7 @@ impl Commands {
             envelope: Some(env),
         })?;
         Ok(format!(
-            "Queued draft {} [pending] email from {} to {to}{cc}, subject \"{subject}\". Not sent: Chang approves it in Birdsong's Drafts.",
+            "Queued draft {} [pending] email from {} to {to}{cc}, subject \"{subject}\". Not sent: the user approves it in Birdsong's Drafts.",
             item.id, acct.address
         ))
     }
@@ -696,7 +696,7 @@ impl Commands {
     }
 
     pub fn approve(&self, _id: &str) -> Res<String> {
-        fail("approve is not available from the CLI: Chang approves drafts in Birdsong's Drafts, so nothing is ever sent from here")
+        fail("approve is not available from the CLI: drafts are approved only in Birdsong's Drafts, so nothing is ever sent from here")
     }
 
     pub fn reject(&self, id: &str) -> Res<String> {

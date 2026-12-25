@@ -6,7 +6,7 @@ use crate::args::ToolArgs;
 use crate::commands::Commands;
 use crate::error::{CliError, Res, fail};
 
-pub const INSTRUCTIONS: &str = "Birdsong: read Chang's chats, mail and calendar. Start with search or list_chats/list_mail; their output carries the ids the next call needs. draft_message, draft_email and draft_email_reply only queue drafts; Chang approves every send.";
+pub const INSTRUCTIONS: &str = "Birdsong: read the user's chats, mail and calendar. Start with search or list_chats/list_mail; their output carries the ids the next call needs. draft_message, draft_email and draft_email_reply only queue drafts; the user approves every send in Birdsong's Drafts. mark_read is off unless the server was started with --allow-mark-read.";
 
 const MAX_LINE: usize = 32 << 20;
 
@@ -48,11 +48,33 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
-pub fn tools() -> Vec<Value> {
+/// The tools an MCP client sees. `mark_read` sends read receipts other people see, so a
+/// prompt-injected email must not reach it: it is listed only with `--allow-mark-read`.
+pub fn tools(allow_mark_read: bool) -> Vec<Value> {
+    let mut list = default_tools();
+    if allow_mark_read {
+        list.push(mark_read_tool());
+    }
+    list
+}
+
+fn mark_read_tool() -> Value {
+    tool(
+        "mark_read",
+        "Mark conversations read in Birdsong. This can send read receipts that other people see on networks like Beeper and iMessage. Never sends a message. Pass chats (ids or exact names). all: true is refused over MCP.",
+        json!({
+            "chats": prop("array", "Chat ids or names from list_chats.", json!({"items": {"type": "string"}})),
+            "source": prop("string", "Limit matches to chats or mail.", json!({"enum": ["all", "chats", "mail"], "default": "all"})),
+        }),
+        &[],
+    )
+}
+
+fn default_tools() -> Vec<Value> {
     vec![
         tool(
             "search",
-            "Find messages by words, a sender name or an email address across mail and chats Birdsong has synced plus iMessage. Use it first when Chang mentions a person or topic. Newest first; each hit ends with the exact read_chat/read_mail call that opens it.",
+            "Find messages by words, a sender name or an email address across mail and chats Birdsong has synced plus iMessage. Use it first when the user mentions a person or topic. Newest first; each hit ends with the exact read_chat/read_mail call that opens it.",
             json!({
                 "query": prop("string", "Words to find (all must match), a sender name, or an address.", json!({})),
                 "source": prop("string", "Limit to chats or mail, or to one built-in chat platform.", json!({"enum": ["all", "chats", "mail", "telegram", "slack", "teams", "googlechat"], "default": "all"})),
@@ -100,13 +122,13 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "draft_message",
-            "Queue a chat reply for Chang's approval. It is never sent until Chang approves it in Birdsong. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from.",
-            json!({"chat": chat_ref(), "body": prop("string", "Message text, in Chang's voice.", json!({}))}),
+            "Queue a chat reply for the user's approval. It is never sent until the user approves it in Birdsong's Drafts. chat must match exactly one chat (id, or a name that matches only one); otherwise you get the candidates to pick from.",
+            json!({"chat": chat_ref(), "body": prop("string", "Message text, in the user's voice.", json!({}))}),
             &["chat", "body"],
         ),
         tool(
             "draft_email",
-            "Queue a new email for Chang's approval; nothing is sent until he approves it in Birdsong. To answer an existing email use draft_email_reply instead so it threads.",
+            "Queue a new email for the user's approval; nothing is sent until the user approves it in Birdsong's Drafts. To answer an existing email use draft_email_reply instead so it threads.",
             json!({
                 "account": prop("string", "Account to send from (account=… value from list_accounts). Required if more than one account can send.", json!({})),
                 "to": emails(),
@@ -118,7 +140,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "draft_email_reply",
-            "Queue a threaded reply to an email for Chang's approval; nothing is sent until he approves. Recipients and Re: subject are filled in from the original.",
+            "Queue a threaded reply to an email for the user's approval; nothing is sent until the user approves it in Birdsong's Drafts. Recipients and Re: subject are filled in from the original.",
             json!({
                 "account": account_ref(),
                 "uid": prop("integer", "uid from list_mail.", json!({})),
@@ -129,16 +151,6 @@ pub fn tools() -> Vec<Value> {
             &["body"],
         ),
         tool(
-            "mark_read",
-            "Mark conversations read in Birdsong. This can send read receipts that other people see on networks like Beeper and iMessage. Never sends a message. Pass chats (ids or exact names), or all: true.",
-            json!({
-                "chats": prop("array", "Chat ids or names from list_chats.", json!({"items": {"type": "string"}})),
-                "all": prop("boolean", "Mark every unread conversation.", json!({"default": false})),
-                "source": prop("string", "With all, limit to chats or mail.", json!({"enum": ["all", "chats", "mail"], "default": "all"})),
-            }),
-            &[],
-        ),
-        tool(
             "list_events",
             "Calendar events from today through the next N days, from every connected calendar. Read-only.",
             json!({"days": prop("integer", "Days ahead (default 7, max 60).", json!({"default": 7, "minimum": 1, "maximum": 60}))}),
@@ -146,7 +158,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "list_outbox",
-            "Drafts you or Chang queued, newest first, with status (pending/sent/rejected/failed) and body.",
+            "Drafts you or the user queued, newest first, with status (pending/sent/rejected/failed) and body.",
             json!({
                 "pending_only": prop("boolean", "Only drafts still waiting for approval.", json!({"default": false})),
                 "limit": limit(20, 100),
@@ -157,19 +169,24 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-pub fn tool_names() -> Vec<String> {
-    tools().iter().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect()
+pub fn tool_names(allow_mark_read: bool) -> Vec<String> {
+    tools(allow_mark_read).iter().filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string)).collect()
 }
 
 pub struct Server {
     pub cmd: Commands,
+    /// Set by `birdsong mcp --allow-mark-read`. Off by default.
+    pub allow_mark_read: bool,
 }
 
 impl Default for Server {
     fn default() -> Self {
-        Self { cmd: Commands::new() }
+        Self { cmd: Commands::new(), allow_mark_read: false }
     }
 }
+
+pub const MARK_READ_OFF: &str = "mark_read is off: it sends read receipts other people see. Start the server with `birdsong mcp --allow-mark-read` to turn it on.";
+pub const MARK_READ_ALL_REFUSED: &str = "all: true is not allowed over MCP; pass chats (ids or names from list_chats)";
 
 fn need(a: &ToolArgs, keys: &[&str], hint: &str) -> Res<String> {
     a.string(keys).ok_or_else(|| CliError(format!("missing {}: {hint}", keys.first().copied().unwrap_or(""))))
@@ -219,10 +236,12 @@ impl Server {
                 a.bool(&["reply_all", "all"]),
                 "agent-mcp",
             ),
-            "mark_read" => cmd.mark_read(&a.list(&["chats", "chat_ids", "chat", "chat_id"], false), a.bool(&["all"]), a.string(&["source"]).as_deref()),
+            "mark_read" if !self.allow_mark_read => fail(MARK_READ_OFF),
+            "mark_read" if a.bool(&["all"]) => fail(MARK_READ_ALL_REFUSED),
+            "mark_read" => cmd.mark_read(&a.list(&["chats", "chat_ids", "chat", "chat_id"], false), false, a.string(&["source"]).as_deref()),
             "list_events" => cmd.events(a.int_in("days", 7, 1, 60)),
             "list_outbox" => cmd.outbox(a.bool(&["pending_only", "pending"]), a.int_in("limit", 20, 1, 100)),
-            _ => fail(format!("unknown tool {name}; available: {}", tool_names().join(", "))),
+            _ => fail(format!("unknown tool {name}; available: {}", tool_names(self.allow_mark_read).join(", "))),
         }
     }
 
@@ -246,7 +265,7 @@ impl Server {
                 "instructions": INSTRUCTIONS,
             }),
             "ping" => json!({}),
-            "tools/list" => json!({"tools": tools()}),
+            "tools/list" => json!({"tools": tools(self.allow_mark_read)}),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = ToolArgs::from_value(params.get("arguments"));

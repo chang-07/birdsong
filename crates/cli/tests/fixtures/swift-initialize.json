@@ -2,7 +2,7 @@
  "capabilities": {
   "tools": {}
  },
- "instructions": "Birdsong: read Chang's chats, mail and calendar. Start with search or list_chats/list_mail; their output carries the ids the next call needs. draft_message, draft_email and draft_email_reply only queue drafts; Chang approves every send.",
+ "instructions": "Birdsong: read the user's chats, mail and calendar. Start with search or list_chats/list_mail; their output carries the ids the next call needs. draft_message, draft_email and draft_email_reply only queue drafts; the user approves every send in Birdsong's Drafts. mark_read is off unless the server was started with --allow-mark-read.",
  "protocolVersion": "2025-06-18",
  "serverInfo": {
   "name": "birdsong",

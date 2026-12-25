@@ -108,6 +108,11 @@ impl Choice {
         }
     }
 
+    /// Chat platforms built in Birdsong that have only been tested against sample data.
+    pub fn is_beta(self) -> bool {
+        matches!(self, Self::Telegram | Self::Slack | Self::Teams | Self::GoogleChat)
+    }
+
     pub fn glyph(self) -> &'static str {
         match self {
             Self::Gmail | Self::Outlook | Self::Fastmail | Self::OtherEmail => "@",
@@ -218,6 +223,21 @@ pub enum Flow {
     Chat,
 }
 
+/// Shown next to the "Beta" label of Telegram, Slack, Microsoft Teams and Google Chat.
+pub const BETA_NOTE: &str = "Tested with sample data only. Report problems.";
+
+/// Account kinds that get the "Beta" label in the account list.
+pub fn is_beta_kind(kind: ConfigKind) -> bool {
+    matches!(kind, ConfigKind::Telegram | ConfigKind::Slack | ConfigKind::Teams | ConfigKind::Googlechat)
+}
+
+/// Whether a provider opens on its app-password form. Gmail does: an app password takes
+/// three short steps, while Google sign-in needs your own Google Cloud client. Outlook
+/// opens on Microsoft sign-in, which personal Outlook.com accounts may need.
+pub fn app_password_first(choice: Choice) -> bool {
+    choice == Choice::Gmail
+}
+
 pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
     match choice {
         Choice::Gmail if !use_app_password => Flow::Google,
@@ -281,20 +301,30 @@ pub fn beeper_message(networks: &[String]) -> String {
     if list.is_empty() { "Connected. Syncing your chats.".into() } else { format!("Connected. Syncing {}.", list.join(", ")) }
 }
 
+/// A plain sentence for a failed sign-in, with the server's own text after it on a
+/// "Details:" line.
 pub fn explain(choice: Choice, error: &str) -> String {
     let lowered = error.to_lowercase();
-    if ["authenticationfailed", "invalid credentials", "authentication failed", "forbidden"].iter().any(|k| lowered.contains(k)) {
-        return match choice {
-            Choice::Gmail => "Gmail rejected that password. Ordinary account passwords do not work — use the 16-character app password from the link above.".into(),
-            Choice::Icloud => "iCloud rejected that password. It needs an app-specific password, not your Apple ID password.".into(),
-            Choice::Matrix => "The homeserver rejected that user ID or password.".into(),
-            _ => format!("The server rejected those credentials: {error}"),
-        };
-    }
-    if ["timed out", "not find", "hostname"].iter().any(|k| lowered.contains(k)) {
-        return "Could not reach the server. Check the address, or open Server settings to correct it.".into();
-    }
-    error.into()
+    let has = |keys: &[&str]| keys.iter().any(|k| lowered.contains(k));
+    let plain = if has(&["authenticationfailed", "invalid credentials", "authentication failed", "forbidden", "login failed", "auth failed"]) {
+        match choice {
+            Choice::Gmail => "Gmail rejected that password. Your normal Google password does not work here. Use the 16-character app password from the steps above.",
+            Choice::Icloud => "iCloud rejected that password. It needs an app-specific password, not your Apple ID password.",
+            Choice::Outlook => "Outlook rejected that password. Outlook.com accounts often need Sign in with Microsoft instead.",
+            Choice::Matrix => "The homeserver rejected that user ID or password.",
+            _ => "The server rejected that email address or password.",
+        }
+    } else if has(&["connection refused", "refused"]) {
+        "The server refused the connection. Check the server name and port in Server settings."
+    } else if has(&["tls", "ssl", "certificate", "handshake"]) {
+        "Could not make a secure connection to the server. Check the server name and port in Server settings."
+    } else if has(&["timed out", "not find", "hostname", "dns", "lookup", "unreachable"]) {
+        "Could not reach the server. Check the address, or open Server settings to correct it."
+    } else {
+        "Could not connect to this account."
+    };
+    let details = error.trim();
+    if details.is_empty() { plain.into() } else { format!("{plain}\nDetails: {details}") }
 }
 
 pub fn local_config(id: &str, kind: ConfigKind, label: &str, address: &str) -> AccountConfig {
@@ -445,6 +475,13 @@ pub struct Setup {
 
 const MATRIX_DEFAULT: &str = "https://matrix.org";
 
+/// The Gmail app-password path, the default for Gmail.
+const GMAIL_STEPS: [&str; 3] = [
+    "Turn on 2-Step Verification for your Google account.",
+    "Create an app password at myaccount.google.com/apppasswords.",
+    "Paste it below with your Gmail address.",
+];
+
 impl Setup {
     pub fn new(rt: Handle, initial: Option<Choice>, account_count: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let apps = AppCredentials::load(&AppCredentials::default_path());
@@ -524,7 +561,7 @@ impl Setup {
         self.status = None;
         self.connecting = false;
         self.show_server_fields = false;
-        self.use_app_password = false;
+        self.use_app_password = app_password_first(choice);
         self.set(&self.f.address, "", window, cx);
         self.set(&self.f.password, "", window, cx);
         self.f.address.update(cx, |s, cx| s.set_placeholder(choice.placeholder(), window, cx));
@@ -560,7 +597,7 @@ impl Setup {
             }));
             self.chat_panel = Some(panel);
         }
-        let focus = match flow(choice, false) {
+        let focus = match flow(choice, self.use_app_password) {
             Flow::Password => Some(self.f.address.clone()),
             Flow::Microsoft if !self.editing_microsoft => Some(self.f.ms_address.clone()),
             Flow::Beeper => Some(self.f.beeper_token.clone()),
@@ -953,7 +990,7 @@ impl Setup {
                     .flex_col()
                     .gap(px(2.))
                     .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().text_size(px(12.)).text_color(t.text3).child("Credentials stay on this Mac, never in config.json.")),
+                    .child(div().text_size(px(12.)).text_color(t.text3).child("Passwords stay on this Mac.")),
             )
     }
 
@@ -1001,7 +1038,14 @@ impl Setup {
                         .flex()
                         .flex_col()
                         .gap(px(1.))
-                        .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(c.title()))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(c.title()))
+                                .when(c.is_beta(), |d| d.child(crate::accounts::beta_badge(t))),
+                        )
                         .child(div().text_size(px(12.5)).text_color(t.text3).child(c.subtitle())),
                 )
                 .child(div().text_size(px(12.)).text_color(t.text3).child("›"))
@@ -1026,6 +1070,11 @@ impl Setup {
             .flex()
             .flex_col()
             .gap(px(14.))
+            .when(choice.is_beta(), |d| {
+                d.child(div().flex().items_center().gap(px(6.)).child(crate::accounts::beta_badge(t)).child(
+                    div().text_size(px(12.)).text_color(t.text3).child(BETA_NOTE),
+                ))
+            })
             .child(body)
             .children(self.status.as_ref().map(|s| status_banner(t, s)))
             .into_any_element()
@@ -1041,6 +1090,9 @@ impl Setup {
             .flex()
             .flex_col()
             .gap(px(14.))
+            .when(choice == Choice::Gmail, |d| {
+                d.child(div().flex().flex_col().gap(px(6.)).children(GMAIL_STEPS.iter().enumerate().map(|(i, s)| step_row(t, i + 1, *s))))
+            })
             .child(field(t, if matrix { "User ID" } else { "Email address" }, &self.f.address, false))
             .child(
                 div()
@@ -1077,7 +1129,11 @@ impl Setup {
             })
             .when(!matrix && self.show_server_fields, |d| d.child(self.render_server_fields(t)))
             .when(choice == Choice::Gmail || choice == Choice::Outlook, |d| {
-                let label = if choice == Choice::Gmail { "Sign in with Google instead" } else { "Sign in with Microsoft instead" };
+                let label = if choice == Choice::Gmail {
+                    "Advanced: sign in with Google (needs your own Google Cloud client)"
+                } else {
+                    "Sign in with Microsoft instead"
+                };
                 d.child(button(t, "oauth-instead", label, Kind::Link, false, cx.listener(|this, _, _, cx| {
                     this.use_app_password = false;
                     this.status = None;
@@ -1103,7 +1159,8 @@ impl Setup {
     }
 
     fn app_password_link(&self, t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        button(t, "use-app-pw", "Use an app password instead", Kind::Link, false, cx.listener(|this, _, w, cx| {
+        let label = if self.choice == Some(Choice::Gmail) { "Use an app password (simpler)" } else { "Use an app password instead" };
+        button(t, "use-app-pw", label, Kind::Link, false, cx.listener(|this, _, w, cx| {
             this.use_app_password = true;
             this.status = None;
             this.f.address.update(cx, |s, cx| s.focus(w, cx));
@@ -1427,7 +1484,7 @@ impl Setup {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{AccountConfig, Choice, ConfigKind, Flow, MATRIX_DEFAULT, beeper_config, beeper_message, can_connect, clean_password, explain, flow, homeserver_edited, host_of, imessage_config, mail_label, matrix_config, matrix_user_id, overrides, parse_port};
+    use super::{AccountConfig, Choice, ConfigKind, Flow, MATRIX_DEFAULT, app_password_first, beeper_config, is_beta_kind, beeper_message, can_connect, clean_password, explain, flow, homeserver_edited, host_of, imessage_config, mail_label, matrix_config, matrix_user_id, overrides, parse_port};
 
     #[test]
     fn flows_follow_choice_and_toggle() {
@@ -1439,6 +1496,20 @@ mod tests {
         assert_eq!(flow(Choice::Imessage, false), Flow::Imessage);
         assert_eq!(flow(Choice::Matrix, false), Flow::Password);
         assert_eq!(flow(Choice::Icloud, false), Flow::Password);
+    }
+
+    #[test]
+    fn gmail_opens_on_the_app_password_and_outlook_on_sign_in() {
+        assert_eq!(flow(Choice::Gmail, app_password_first(Choice::Gmail)), Flow::Password);
+        assert_eq!(flow(Choice::Outlook, app_password_first(Choice::Outlook)), Flow::Microsoft);
+    }
+
+    #[test]
+    fn built_in_chat_platforms_are_beta() {
+        let beta: Vec<Choice> = Choice::ALL.into_iter().filter(|c| c.is_beta()).collect();
+        assert_eq!(beta, [Choice::Telegram, Choice::Slack, Choice::Teams, Choice::GoogleChat]);
+        assert!(is_beta_kind(ConfigKind::Teams) && is_beta_kind(ConfigKind::Googlechat));
+        assert!(!is_beta_kind(ConfigKind::Imap) && !is_beta_kind(ConfigKind::Beeper));
     }
 
     #[test]
@@ -1495,8 +1566,12 @@ mod tests {
         assert!(explain(Choice::Icloud, "authentication failed").contains("app-specific"));
         assert!(explain(Choice::Matrix, "M_FORBIDDEN: Forbidden").contains("rejected that user ID"));
         assert!(explain(Choice::Fastmail, "Invalid credentials").starts_with("The server rejected"));
+        assert!(explain(Choice::Outlook, "NO LOGIN failed.").contains("Sign in with Microsoft"));
         assert!(explain(Choice::OtherEmail, "connection timed out").starts_with("Could not reach"));
-        assert_eq!(explain(Choice::OtherEmail, "something else"), "something else");
+        assert!(explain(Choice::OtherEmail, "Connection refused (os error 61)").starts_with("The server refused the connection."));
+        assert!(explain(Choice::OtherEmail, "invalid peer certificate: UnknownIssuer").starts_with("Could not make a secure connection"));
+        assert_eq!(explain(Choice::OtherEmail, "something else"), "Could not connect to this account.\nDetails: something else");
+        assert_eq!(explain(Choice::OtherEmail, " "), "Could not connect to this account.");
     }
 
     #[test]

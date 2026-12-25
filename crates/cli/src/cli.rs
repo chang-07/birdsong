@@ -18,9 +18,11 @@ pub const USAGE: &str = "usage: birdsong <command>
   calendar [--days N]
   outbox [--pending]
   reject <id>
-  mcp                      stdio MCP server (read + draft only; no approve)";
+  mcp [--allow-mark-read]  stdio MCP server (read + draft only; no approve).
+                           --allow-mark-read adds mark_read for named chats
+                           (it sends read receipts; all: true is always refused)";
 
-const BOOLEAN_FLAGS: [&str; 3] = ["all", "unread", "pending"];
+const BOOLEAN_FLAGS: [&str; 4] = ["all", "unread", "pending", "allow-mark-read"];
 
 pub fn parse(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
     let mut pos = vec![];
@@ -56,7 +58,7 @@ fn list(s: Option<&String>) -> Vec<String> {
 pub enum Outcome {
     Print(String),
     Usage(i32),
-    Mcp,
+    Mcp { allow_mark_read: bool },
 }
 
 pub fn dispatch(cmd: &Commands, command: &str, rest: &[String]) -> Res<Outcome> {
@@ -64,7 +66,12 @@ pub fn dispatch(cmd: &Commands, command: &str, rest: &[String]) -> Res<Outcome> 
     let lim = |d: i64| int_flag(&flags, "limit").unwrap_or(d).max(1);
     let joined = |from: usize| pos.iter().skip(from).cloned().collect::<Vec<_>>().join(" ");
     let out = match command {
-        "mcp" => return Ok(Outcome::Mcp),
+        "mcp" => {
+            if let Some(bad) = flags.keys().find(|k| k.as_str() != "allow-mark-read") {
+                return fail(format!("mcp takes only --allow-mark-read, not --{bad}"));
+            }
+            return Ok(Outcome::Mcp { allow_mark_read: flags.contains_key("allow-mark-read") });
+        }
         "accounts" => cmd.accounts()?,
         "calendar" => cmd.events(int_flag(&flags, "days").unwrap_or(7))?,
         "chats" => cmd.chats(
@@ -146,8 +153,8 @@ pub fn run(argv: &[String]) -> i32 {
             println!("{USAGE}");
             code
         }
-        Ok(Outcome::Mcp) => {
-            let server = Server { cmd };
+        Ok(Outcome::Mcp { allow_mark_read }) => {
+            let server = Server { cmd, allow_mark_read };
             server.run(std::io::stdin().lock(), std::io::stdout().lock());
             0
         }

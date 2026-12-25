@@ -181,9 +181,9 @@ fn drafts_queue_with_the_ids_approve_needs() {
     let before = writes();
     let lena_conv = conv("tg", "1001");
     let a = ok(&env, "draft_message", json!({"chat": format!("telegram:{lena_conv}"), "body": "you're welcome"}));
-    assert_eq!(redact(&a), "Queued draft <ID> [pending] to Telegram · Lena Park. Not sent: Chang approves it in Birdsong's Drafts.");
+    assert_eq!(redact(&a), "Queued draft <ID> [pending] to Telegram · Lena Park. Not sent: the user approves it in Birdsong's Drafts.");
     let (code, out, _) = env.cli(&["draft", "#launch", "confirmed"]);
-    assert_eq!((code, redact(&out).as_str()), (0, "Queued draft <ID> [pending] to Slack · #launch. Not sent: Chang approves it in Birdsong's Drafts.\n"));
+    assert_eq!((code, redact(&out).as_str()), (0, "Queued draft <ID> [pending] to Slack · #launch. Not sent: the user approves it in Birdsong's Drafts.\n"));
     assert!(err(&env, "draft_message", json!({"chat": "telegram:deadbeef", "body": "x"})).starts_with("no Telegram chat"));
 
     let store = env.store();
@@ -214,7 +214,9 @@ fn accounts_and_mark_read() {
     assert!(ok(&env, "list_chats", json!({"network": "slack"})).starts_with("● 2 unread · [Slack · Acme] #launch"));
 
     let lena = format!("telegram:{}", conv("tg", "1001"));
-    assert_eq!(ok(&env, "mark_read", json!({"chats": [lena]})), "Marked 1 conversation as read in Birdsong: Lena Park (1).");
+    let (text, failed) = env.call_with(&["mcp", "--allow-mark-read"], "mark_read", json!({"chats": [lena]}));
+    assert!(!failed, "{text}");
+    assert_eq!(text, "Marked 1 conversation as read in Birdsong: Lena Park (1).");
 }
 
 #[test]
