@@ -625,19 +625,43 @@ end run";
         argv
     }
 
+    /// How long a script may wait for Mail. An unanswered Automation consent
+    /// dialog blocks osascript; without a limit a send would stay "sending" forever.
+    pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Turns osascript's error output into a message a person can act on.
+    /// -1743 means macOS has not allowed Birdsong to control Mail.
+    pub(super) fn explain_failure(stderr: &str) -> String {
+        if stderr.contains("-1743") {
+            "Allow Birdsong to control Mail in System Settings › Privacy & Security › Automation, then retry.".to_string()
+        } else {
+            format!("Mail refused: {}", stderr.trim())
+        }
+    }
+
+    pub(super) fn timeout_message() -> String {
+        format!(
+            "Mail did not answer in {} seconds. If macOS asks to let Birdsong control Mail, allow it in System Settings › Privacy & Security › Automation. Check Mail's Sent folder before you retry: the email may have gone out.",
+            TIMEOUT.as_secs()
+        )
+    }
+
     async fn osascript(script: &str, args: &[&str]) -> anyhow::Result<()> {
         if cfg!(test) {
             bail!("Mail scripting is disabled in tests");
         }
-        let out = tokio::process::Command::new("/usr/bin/osascript")
+        let run = tokio::process::Command::new("/usr/bin/osascript")
             .args(osascript_argv(script, args))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .output()
-            .await?;
+            // On timeout the future is dropped; this stops osascript with it.
+            .kill_on_drop(true)
+            .output();
+        let Ok(out) = tokio::time::timeout(TIMEOUT, run).await else { bail!("{}", timeout_message()) };
+        let out = out?;
         if !out.status.success() {
-            bail!("Mail refused: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("{}", explain_failure(&String::from_utf8_lossy(&out.stderr)));
         }
         Ok(())
     }
@@ -660,6 +684,14 @@ end run";
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_denied_gets_a_plain_message() {
+        let denied = "execution error: Not authorized to send Apple events to Mail. (-1743)";
+        assert!(script::explain_failure(denied).starts_with("Allow Birdsong to control Mail in System Settings › Privacy & Security › Automation"));
+        assert_eq!(script::explain_failure(" boom\n"), "Mail refused: boom");
+        assert!(script::timeout_message().starts_with("Mail did not answer in 30 seconds"));
+    }
 
     #[test]
     fn osascript_argv_puts_double_dash_before_user_text() {

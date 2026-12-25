@@ -186,6 +186,32 @@ impl Store {
         })
     }
 
+    /// Puts a failed draft back in the pending list, on the person's click only.
+    /// It still needs Send, so nothing goes out on its own. The draft counts as
+    /// edited, so a new inbound message does not clear it as a stale auto-draft.
+    pub fn retry_failed_draft(&self, id: &str, actor: &str) -> Result<bool> {
+        let changed = self.write(|c| {
+            Ok(c.execute(
+                "UPDATE outbox SET status = 'pending', error = NULL, approved_at = NULL, edited_at = ?1
+                 WHERE id = ?2 AND status = 'failed'",
+                params![now_millis(), id],
+            )? == 1)
+        })?;
+        if changed {
+            self.audit(actor, "retry", Some(id));
+        }
+        Ok(changed)
+    }
+
+    /// Drops a failed draft from the list. It is kept as rejected, as Discard does for a pending one.
+    pub fn discard_failed_draft(&self, id: &str, actor: &str) -> Result<bool> {
+        let changed = self.write(|c| Ok(c.execute("UPDATE outbox SET status = 'rejected' WHERE id = ?1 AND status = 'failed'", [id])? == 1))?;
+        if changed {
+            self.audit(actor, "discard-failed", Some(id));
+        }
+        Ok(changed)
+    }
+
     pub fn fail_interrupted_sends(&self) -> Result<usize> {
         self.write(|c| {
             Ok(c.execute(

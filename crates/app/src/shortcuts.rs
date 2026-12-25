@@ -32,8 +32,9 @@ const FIXED: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// The open sheet. The workspace observes it to take focus back when the sheet closes.
 #[derive(Default)]
-struct Slot(Option<Entity<ShortcutsSheet>>);
+pub(crate) struct Slot(Option<Entity<ShortcutsSheet>>);
 
 impl Global for Slot {}
 
@@ -62,6 +63,10 @@ pub fn toggle(cx: &mut App) {
 }
 
 pub fn open(cx: &mut App) {
+    // Settings draws over this sheet and takes focus, so close it first.
+    if crate::settings::is_open(cx) {
+        crate::settings::close(cx);
+    }
     let sheet = cx.new(|cx| ShortcutsSheet { focus: cx.focus_handle(), recording: None, rejected: None, scroll: ScrollHandle::new(), _intercept: None });
     let focus = sheet.read(cx).focus.clone();
     cx.set_global(Slot(Some(sheet)));

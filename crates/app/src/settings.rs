@@ -38,8 +38,9 @@ impl Section {
     }
 }
 
+/// The open sheet. The workspace observes it to take focus back when the sheet closes.
 #[derive(Default)]
-struct Slot(Option<Entity<SettingsSheet>>);
+pub(crate) struct Slot(Option<Entity<SettingsSheet>>);
 
 impl Global for Slot {}
 
@@ -55,7 +56,15 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", CloseSettings, Some("SettingsSheet"))]);
 }
 
+pub fn is_open(cx: &App) -> bool {
+    cx.try_global::<Slot>().is_some_and(|s| s.0.is_some())
+}
+
 pub fn open(model: Entity<Model>, section: Section, cx: &mut App) {
+    // The keyboard shortcuts sheet draws under Settings; only one sheet shows at a time.
+    if crate::shortcuts::is_open(cx) {
+        crate::shortcuts::close(cx);
+    }
     let sheet = cx.new(|cx| SettingsSheet { focus: cx.focus_handle(), model, section, disk_access: None, scroll: ScrollHandle::new() });
     let focus = sheet.read(cx).focus.clone();
     let weak = sheet.downgrade();
@@ -516,8 +525,10 @@ impl SettingsSheet {
 }
 
 impl Render for SettingsSheet {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
+        let viewport = window.viewport_size();
+        let (vw, vh) = (crate::zoom::unscale(viewport.width.to_f64() as f32), crate::zoom::unscale(viewport.height.to_f64() as f32));
         let section = self.section;
         let body = match section {
             Section::General => self.render_general(&t, cx),
@@ -593,9 +604,8 @@ impl Render for SettingsSheet {
             .key_context("SettingsSheet")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &CloseSettings, _, cx| close(cx)))
-            .w(px(780.))
-            .h(px(560.))
-            .max_h(relative(0.92))
+            .w(px(780f32.min(vw - 32.).max(0.)))
+            .h(px(560f32.min(vh - 32.).max(0.)))
             .rounded(px(14.))
             .overflow_hidden()
             .bg(t.page)

@@ -242,22 +242,29 @@ impl Onboarding {
         } else {
             (
                 "Install Claude Code for the assistant",
-                "Run `curl -fsSL https://claude.ai/install.sh | bash` in Terminal, then `claude` once to sign in. The assistant sends the text of messages it reads to Anthropic. Everything else works without it.",
+                "Run this command in Terminal, then run claude once to sign in. The assistant sends the text of messages it reads to Anthropic. Everything else works without it.",
             )
         };
         let granted = self.calendar_granted;
+        // Once access is denied, macOS does not ask again: only System Settings can turn it on.
+        let denied = !granted && birdsong_local::calendar::access() == birdsong_local::CalendarAccess::Denied;
+        let calendar_action = if granted {
+            None
+        } else if denied {
+            Some(button(t, "ob-cal", "Open System Settings", Kind::Ghost, false, |_, _, cx| cx.open_url(crate::calendar::SETTINGS_URL)).into_any_element())
+        } else {
+            Some(button(t, "ob-cal", "Allow", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.request_calendar(cx))).into_any_element())
+        };
+        let calendar_detail = if denied {
+            "Optional. Shows your week next to your messages, read-only. Access is off: turn on Birdsong in System Settings › Privacy & Security › Calendars."
+        } else {
+            "Optional. Shows your week next to your messages, read-only."
+        };
         Self::panel(t, 560.)
             .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Almost there"))
             .child(check_row(t, self.claude_ready, claude.0, claude.1, None))
-            .child(check_row(
-                t,
-                granted,
-                "Calendar",
-                "Optional. Shows your week next to your messages, read-only.",
-                (!granted).then(|| {
-                    button(t, "ob-cal", "Allow", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.request_calendar(cx))).into_any_element()
-                }),
-            ))
+            .when(!self.claude_ready, |d| d.child(command_row(t, INSTALL_CLAUDE)))
+            .child(check_row(t, granted, "Calendar", calendar_detail, calendar_action))
             .child(check_row(
                 t,
                 true,
@@ -343,6 +350,33 @@ fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>
                 .text_color(if connected { t.live } else { t.text3 })
                 .child(if connected { "✓" } else { "+" }),
         )
+}
+
+/// The Claude Code install command, shown as code with a Copy button.
+const INSTALL_CLAUDE: &str = "curl -fsSL https://claude.ai/install.sh | bash";
+
+fn command_row(t: &Theme, command: &'static str) -> impl IntoElement {
+    div()
+        .ml(px(30.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .bg(t.field)
+                .border_1()
+                .border_color(t.border)
+                .font_family("Menlo")
+                .text_size(px(12.))
+                .text_color(t.text)
+                .child(command),
+        )
+        .child(button(t, "ob-copy-cmd", "Copy", Kind::Ghost, false, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()))))
 }
 
 fn check_row(t: &Theme, ok: bool, title: &'static str, detail: &'static str, trailing: Option<AnyElement>) -> impl IntoElement {

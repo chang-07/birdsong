@@ -276,6 +276,28 @@ fn a_draft_can_only_be_claimed_once() {
 }
 
 #[test]
+fn a_failed_draft_goes_back_to_pending_only_on_retry() {
+    let s = store();
+    let item = s.enqueue_draft(&Draft { account_id: "a".into(), body: "hi".into(), ..Default::default() }).unwrap();
+    // Only a failed draft can be retried or discarded this way.
+    assert!(!s.retry_failed_draft(&item.id, "user").unwrap());
+    assert!(!s.discard_failed_draft(&item.id, "user").unwrap());
+    assert!(s.claim_pending(&item.id).unwrap());
+    s.set_outbox_status(&item.id, OutboxStatus::Failed, Some("boom")).unwrap();
+    let failed = s.outbox_item(&item.id).unwrap().unwrap();
+    assert_eq!((failed.status, failed.error.as_deref()), (OutboxStatus::Failed, Some("boom")));
+    assert!(s.retry_failed_draft(&item.id, "user").unwrap());
+    let back = s.outbox_item(&item.id).unwrap().unwrap();
+    assert_eq!((back.status, back.error, back.approved_at, back.body.as_str()), (OutboxStatus::Pending, None, None, "hi"));
+    assert!(!s.retry_failed_draft(&item.id, "user").unwrap());
+    // Retry does not send: the draft must be claimed again.
+    assert!(s.claim_pending(&item.id).unwrap());
+    s.set_outbox_status(&item.id, OutboxStatus::Failed, Some("boom")).unwrap();
+    assert!(s.discard_failed_draft(&item.id, "user").unwrap());
+    assert_eq!(s.outbox_item(&item.id).unwrap().unwrap().status, OutboxStatus::Rejected);
+}
+
+#[test]
 fn edited_auto_drafts_survive_new_inbound_but_not_a_reply() {
     let s = store();
     let now = now_millis();

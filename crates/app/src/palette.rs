@@ -275,8 +275,9 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
+        let vw = crate::zoom::unscale(window.viewport_size().width.to_f64() as f32);
         let rows: Vec<(String, String, bool)> = self
             .entries
             .iter()
@@ -292,7 +293,7 @@ impl Render for Palette {
             .on_action(cx.listener(|this, _: &Down, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &Confirm, _, cx| this.confirm(cx)))
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(PaletteEvent::Dismiss)))
-            .w(px(640.))
+            .w(px(640f32.min(vw - 32.).max(0.)))
             .rounded(px(12.))
             .bg(t.raised)
             .border_1()

@@ -97,6 +97,8 @@ pub struct Workspace {
     focus: FocusHandle,
     list_focus: FocusHandle,
     palette: Option<Entity<Palette>>,
+    /// The open palette's events; dropped with the palette.
+    palette_sub: Option<Subscription>,
     calendar: Entity<CalendarView>,
     pub(crate) accounts: Entity<AccountsUi>,
     toast: Option<(String, u64)>,
@@ -220,7 +222,7 @@ impl Workspace {
                 this.auto_select = false;
             }
             if !outbox_open && this.outbox_edit.take().is_some() {
-                this.model.update(cx, |m, _| m.outbox_editing = None);
+                this.model.update(cx, |m, _| m.set_outbox_editing(None));
             }
             this.sync_thread(window, cx);
             if this.focus.is_focused(window) && this.palette.is_none() && this.model.read(cx).mode == Mode::Inbox {
@@ -232,6 +234,9 @@ impl Workspace {
         caret_policy(window, cx);
         subs.push(cx.observe_window_activation(window, |_, window, cx| caret_policy(window, cx)));
         subs.push(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
+        // A closed sheet drops its focus handle; give focus back to the list so j/k and arrows work.
+        subs.push(cx.observe_global_in::<crate::settings::Slot>(window, |this, window, cx| this.sheet_changed(window, cx)));
+        subs.push(cx.observe_global_in::<crate::shortcuts::Slot>(window, |this, window, cx| this.sheet_changed(window, cx)));
         let calendar = cx.new(|cx| CalendarView::new(model.clone(), cx));
         subs.push(cx.observe(&calendar, |_, _, cx| cx.notify()));
         subs.push(cx.subscribe(&calendar, |this, _, ev: &CalendarViewEvent, cx| match ev {
@@ -284,6 +289,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             list_focus,
             palette: None,
+            palette_sub: None,
             calendar,
             accounts,
             toast: None,
@@ -298,6 +304,12 @@ impl Workspace {
     fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = if self.palette.is_none() && self.model.read(cx).mode == Mode::Inbox { &self.list_focus } else { &self.focus };
         window.focus(target, cx);
+    }
+
+    fn sheet_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !crate::settings::is_open(cx) && !crate::shortcuts::is_open(cx) && self.palette.is_none() {
+            self.restore_focus(window, cx);
+        }
     }
 
     fn swap_draft(&mut self, next: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -656,9 +668,16 @@ impl Workspace {
                 return;
             }
         }
+        // Settings and the shortcuts sheet draw over the palette and keep focus; close them first.
+        if crate::settings::is_open(cx) {
+            crate::settings::close(cx);
+        }
+        if crate::shortcuts::is_open(cx) {
+            crate::shortcuts::close(cx);
+        }
         let model = self.model.clone();
         let palette = cx.new(|cx| Palette::new(model, scope, window, cx));
-        self._subs.push(cx.subscribe_in(&palette, window, |this, _, ev: &PaletteEvent, window, cx| match ev {
+        self.palette_sub = Some(cx.subscribe_in(&palette, window, |this, _, ev: &PaletteEvent, window, cx| match ev {
             PaletteEvent::Dismiss => this.close_palette(window, cx),
             PaletteEvent::Run(cmd) => {
                 this.close_palette(window, cx);
@@ -676,6 +695,7 @@ impl Workspace {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
+        self.palette_sub = None;
         self.restore_focus(window, cx);
         cx.notify();
     }
@@ -809,6 +829,19 @@ impl Workspace {
     }
 }
 
+/// A free file name for a pasted image. Two images pasted in the same second
+/// get "Pasted image … 2", "… 3" and so on, so one does not overwrite the other.
+fn paste_path(dir: &std::path::Path, stamp: &str, ext: &str, taken: impl Fn(&std::path::Path) -> bool) -> std::path::PathBuf {
+    let first = dir.join(format!("Pasted image {stamp}.{ext}"));
+    if !taken(&first) {
+        return first;
+    }
+    (2u32..)
+        .map(|n| dir.join(format!("Pasted image {stamp} {n}.{ext}")))
+        .find(|p| !taken(p))
+        .unwrap_or(first)
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "bench")]
@@ -865,7 +898,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::keymap::PrevSection, w, cx| this.cycle_section(-1, w, cx)))
             .map(|d| crate::assistant::on_actions(d, self.model.clone()))
             .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
-            .on_action(cx.listener(|this, _: &crate::settings::OpenSettings, _, cx| crate::settings::open(this.model.clone(), crate::settings::Section::General, cx)))
+            .on_action(cx.listener(|this, _: &crate::settings::OpenSettings, w, cx| {
+                if this.palette.is_some() {
+                    this.close_palette(w, cx);
+                }
+                crate::settings::open(this.model.clone(), crate::settings::Section::General, cx);
+            }))
             .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::WELCOME, w, cx))))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             // The content sits on one inset panel; the window around it is the sidebar color.
@@ -1786,8 +1824,12 @@ impl Workspace {
                 ClipboardEntry::Image(img) => {
                     let ext = img.format.mime_type().rsplit('/').next().unwrap_or("png").replace("svg+xml", "svg");
                     let dir = std::env::temp_dir().join("birdsong-paste");
-                    let path = dir.join(format!("Pasted image {}.{ext}", chrono::Local::now().format("%Y-%m-%d at %H.%M.%S")));
-                    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, &img.bytes).is_ok() {
+                    let stamp = chrono::Local::now().format("%Y-%m-%d at %H.%M.%S").to_string();
+                    if std::fs::create_dir_all(&dir).is_err() {
+                        continue;
+                    }
+                    let path = paste_path(&dir, &stamp, &ext, |p| p.exists());
+                    if std::fs::write(&path, &img.bytes).is_ok() {
                         paths.push(path);
                     }
                 }
@@ -1915,7 +1957,7 @@ impl Workspace {
             return;
         }
         let editing = id.clone();
-        self.model.update(cx, |m, _| m.outbox_editing = Some(editing));
+        self.model.update(cx, |m, _| m.set_outbox_editing(Some(editing)));
         let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         state.update(cx, |s, cx| {
             s.set_value(body, window, cx);
@@ -1960,7 +2002,7 @@ impl Workspace {
         }
         let unchanged = self.model.read(cx).pending_outbox().any(|i| i.id == id && i.body == body);
         self.model.update(cx, |m, cx| {
-            m.outbox_editing = None;
+            m.set_outbox_editing(None);
             if !unchanged {
                 m.edit_draft(&id, &body, cx);
             }
@@ -1969,14 +2011,100 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Sends that failed. Their text stays here until the person retries or discards
+    /// them; nothing is sent again on its own.
+    fn failed_drafts(&self, t: &Theme, failed: Vec<birdsong_core::OutboxItem>, now: i64, cx: &mut Context<Self>) -> AnyElement {
+        let cards = failed.into_iter().map(|item| {
+            let (retry_id, discard_id) = (item.id.clone(), item.id.clone());
+            let to = crate::drafts_ui::recipient(&item);
+            let network = item.network.clone().unwrap_or_else(|| if item.envelope.is_some() { "Email".into() } else { "Message".into() });
+            let meta = format!("{network} · {}", crate::drafts_ui::age(item.created_at, now));
+            let error = item.error.clone().unwrap_or_else(|| "The send failed.".into());
+            div()
+                .p(px(16.))
+                .rounded(px(14.))
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.destructive.opacity(0.4))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(to))
+                        .child(div().truncate().text_size(px(12.)).text_color(t.text3).child(meta)),
+                )
+                .child(
+                    div()
+                        .rounded(px(12.))
+                        .bg(t.field)
+                        .px(px(14.))
+                        .py(px(10.))
+                        .text_size(px(13.5))
+                        .line_height(relative(1.5))
+                        .text_color(t.text)
+                        .child(item.body.clone()),
+                )
+                .child(div().text_size(px(12.5)).line_height(relative(1.45)).text_color(t.destructive).child(error))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(relative(1.45))
+                        .text_color(t.text3)
+                        .child("Check the chat before you retry: the message may have gone out. Retry puts the draft back above; it sends only when you press Send."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("fdis-{}", item.id)))
+                                .px(px(10.))
+                                .h(px(30.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .text_size(px(12.5))
+                                .text_color(t.text3)
+                                .hover(|s| s.bg(t.destructive.opacity(0.1)).text_color(t.destructive))
+                                .cursor_pointer()
+                                .child("Discard")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let id = discard_id.clone();
+                                    this.model.update(cx, |m, cx| m.discard_failed(&id, cx))
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .child(pill_button(t, SharedString::from(format!("fretry-{}", item.id)), "Retry", false, cx.listener(move |this, _, _, cx| {
+                            let id = retry_id.clone();
+                            this.model.update(cx, |m, cx| m.retry_failed(&id, cx))
+                        }))),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(div().pt(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child("Not sent"))
+            .children(cards)
+            .into_any_element()
+    }
+
     fn render_outbox(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let (vw, vh) = (crate::zoom::unscale(viewport.width.to_f64() as f32), crate::zoom::unscale(viewport.height.to_f64() as f32));
         let top = (vh * 0.07).clamp(16., 64.);
         let editing = self.outbox_edit.clone();
+        let now = birdsong_core::now_millis();
+        let failed: Vec<_> = self.model.read(cx).failed_outbox().cloned().collect();
+        let failed_section = (!failed.is_empty()).then(|| self.failed_drafts(t, failed, now, cx));
         let m = self.model.read(cx);
         let items: Vec<_> = m.pending_outbox().cloned().collect();
-        let now = birdsong_core::now_millis();
         let count = items.len();
         let close = cx.listener(|this, _, _, cx| {
             this.model.update(cx, |m, cx| {
@@ -2200,7 +2328,7 @@ impl Workspace {
                             d.child(div().flex_1())
                                 .child(pill_button(t, SharedString::from(format!("cancel-{}", item.id)), "Cancel", false, cx.listener(|this, _, _, cx| {
                                     this.outbox_edit = None;
-                                    this.model.update(cx, |m, _| m.outbox_editing = None);
+                                    this.model.update(cx, |m, _| m.set_outbox_editing(None));
                                     cx.notify();
                                 })))
                                 .child(pill_button(t, SharedString::from(format!("save-{}", item.id)), "Save", true, cx.listener(|this, _, _, cx| this.save_edit(cx))))
@@ -2281,8 +2409,9 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .when(count == 0, |d| d.child(empty))
-                            .children(cards),
+                            .when(count == 0 && failed_section.is_none(), |d| d.child(empty))
+                            .children(cards)
+                            .children(failed_section),
                     ),
             )
     }
@@ -2936,4 +3065,22 @@ fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: b
                         .children(crate::media::attachments(t, &msg.id, &msg.attachments, false)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use ::core::prelude::v1::test;
+
+    use super::paste_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn images_pasted_in_the_same_second_get_distinct_names() {
+        let dir = Path::new("/tmp/x");
+        let free = paste_path(dir, "2026-01-01 at 10.00.00", "png", |_| false);
+        assert_eq!(free, dir.join("Pasted image 2026-01-01 at 10.00.00.png"));
+        let taken: Vec<PathBuf> = vec![free.clone(), dir.join("Pasted image 2026-01-01 at 10.00.00 2.png")];
+        let next = paste_path(dir, "2026-01-01 at 10.00.00", "png", |p| taken.iter().any(|t| t == p));
+        assert_eq!(next, dir.join("Pasted image 2026-01-01 at 10.00.00 3.png"));
+    }
 }
