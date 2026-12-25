@@ -26,6 +26,9 @@ const DEBOUNCE: Duration = Duration::from_millis(250);
 const SAFETY_POLL: Duration = Duration::from_secs(30);
 const RECEIPT_WINDOW_MS: i64 = 3 * 24 * 3600 * 1000;
 const ATTACH_WAIT: Duration = Duration::from_secs(20);
+/// Newest message rows checked for edits and unsends on each change. Messages
+/// can be edited for 15 minutes and unsent for 2, so recent rows are enough.
+const CHANGE_WINDOW: i64 = 5_000;
 
 #[derive(Default)]
 struct SyncState {
@@ -38,6 +41,8 @@ struct SyncState {
     unread: HashMap<String, i64>,
     avatar_book: Option<Arc<ContactBook>>,
     avatar_done: HashSet<String>,
+    /// Edits and unsends already applied: message guid to its change time.
+    changes: HashMap<String, i64>,
 }
 
 fn chat_key(guid: &str) -> String {
@@ -57,6 +62,8 @@ struct Held {
     conn: Connection,
     file: (u64, u64),
     version: Option<i64>,
+    /// `Reader::changes_query` for this database, once known.
+    changes_sql: Option<Option<String>>,
 }
 
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
@@ -166,7 +173,7 @@ impl Inner {
             Some(h) => h,
             None => {
                 let conn = self.reader.open()?;
-                slot.insert(Held { conn, file: file.unwrap_or_default(), version: None })
+                slot.insert(Held { conn, file: file.unwrap_or_default(), version: None, changes_sql: None })
             }
         };
         let result = self.sync_with(ctx, held, per_chat);
@@ -209,6 +216,12 @@ impl Inner {
             }
         }
         self.apply_receipts(ctx, db);
+        if held.changes_sql.is_none() {
+            held.changes_sql = Some(Reader::changes_query(&held.conn)?);
+        }
+        if let Some(Some(sql)) = &held.changes_sql {
+            self.apply_changes(ctx, &held.conn, sql, print.0);
+        }
         match failure {
             Some(e) => Err(e),
             None => {
@@ -347,6 +360,25 @@ impl Inner {
         }
         if changed {
             ctx.poke();
+        }
+    }
+
+    /// Applies edits and unsends among the newest rows: an edited message takes
+    /// its new text, an unsent one is removed. Each change applies once.
+    fn apply_changes(&self, ctx: &Context, db: &Connection, sql: &str, top: i64) {
+        let names = self.reader.contacts();
+        let Ok(changes) = Reader::changes_in(db, sql, &names, top.saturating_sub(CHANGE_WINDOW)) else { return };
+        let fresh: Vec<super::Change> = {
+            let mut st = self.state.lock();
+            let live: HashSet<&str> = changes.iter().map(|c| c.guid.as_str()).collect();
+            st.changes.retain(|g, _| live.contains(g.as_str()));
+            changes.iter().filter(|c| st.changes.insert(c.guid.clone(), c.stamp) != Some(c.stamp)).cloned().collect()
+        };
+        for change in fresh {
+            match &change.body {
+                Some(body) => ctx.amend(&change.guid, body),
+                None => ctx.redact(&change.guid),
+            }
         }
     }
 

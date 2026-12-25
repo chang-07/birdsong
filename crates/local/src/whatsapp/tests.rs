@@ -5,6 +5,8 @@ use birdsong_core::{Account, AccountKind, Context, Store};
 use rusqlite::{Connection, params};
 use tokio::sync::mpsc::unbounded_channel;
 
+use ::core::prelude::v1::test;
+
 use super::send::{HandOff, percent, plan};
 use super::*;
 
@@ -198,4 +200,28 @@ async fn a_long_gap_is_read_in_full() {
     let (_, tail) = store.conversation_tail(&conv.id, 2_000).unwrap().unwrap();
     let unread: Vec<&str> = tail.iter().filter(|m| m.external_id.starts_with('G') && !m.read).map(|m| m.external_id.as_str()).collect();
     assert_eq!(unread.len(), 3, "only the newest gap messages count as unread");
+}
+
+#[tokio::test]
+async fn an_lid_chat_named_with_a_phone_number_sends_to_that_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = fixture(dir.path());
+    writer
+        .execute_batch(
+            "INSERT INTO ZWACHATSESSION VALUES (5, '444@lid', '+44 20 7946 0958', 0, 0, 800000400, 0),
+                                               (6, '555@lid', 'Robin', 0, 0, 800000500, 0);
+             INSERT INTO ZWAMESSAGE VALUES (20, 5, 'E1', 0, 0, 'hello', 800000400, '444@lid', NULL, NULL, NULL),
+                                           (21, 6, 'F1', 0, 0, 'hey', 800000500, '555@lid', NULL, NULL, NULL);",
+        )
+        .unwrap();
+    let (_store, ctx) = harness();
+    let c = WhatsAppConnector::for_tests(account(), dir.path().to_path_buf());
+    c.sync_once(&ctx).await.unwrap();
+    assert_eq!(c.phone_for_tests("444@lid").as_deref(), Some("442079460958"));
+    assert_eq!(c.phone_for_tests("555@lid"), None, "a real name is not a number");
+    assert_eq!(c.phone_for_tests("111@lid").as_deref(), Some("15550100"), "the address book still comes first");
+
+    assert_eq!(partner_phone("+1 (555) 010-2030").as_deref(), Some("15550102030"));
+    assert_eq!(partner_phone("+Robin"), None);
+    assert_eq!(partner_phone("555 0100"), None, "only a + number counts");
 }

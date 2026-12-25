@@ -480,10 +480,44 @@ pub fn normalize_handle(handle: &str) -> String {
     digits.iter().skip(digits.len().saturating_sub(10)).collect()
 }
 
+/// The last 9 digits of a normalized phone key. A 9-digit national number written
+/// with a trunk `0` or a country code differs in its 10-digit key but not here.
+fn phone_suffix(key: &str) -> Option<&str> {
+    if key.len() < 9 || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.get(key.len() - 9..)
+}
+
 pub fn name_for(handle: &str, names: &HashMap<String, String>) -> String {
-    names.get(&normalize_handle(handle)).cloned().unwrap_or_else(|| handle.to_string())
+    let key = normalize_handle(handle);
+    names
+        .get(&key)
+        .or_else(|| {
+            let suffix = phone_suffix(&key)?;
+            names.iter().find(|(k, _)| phone_suffix(k) == Some(suffix)).map(|(_, v)| v)
+        })
+        .cloned()
+        .unwrap_or_else(|| handle.to_string())
 }
 
 pub fn is_imessage_chat(id: &str) -> bool {
     id.contains(";-;") || id.contains(";+;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    #[test]
+    fn nine_digit_national_numbers_find_their_contact() {
+        let mut names = HashMap::new();
+        names.insert(normalize_handle("06 12 34 56 78"), "Test Paris".to_string());
+        names.insert(normalize_handle("+1 (555) 010-2030"), "Test US".to_string());
+        assert_eq!(name_for("+33 6 12 34 56 78", &names), "Test Paris");
+        assert_eq!(name_for("+1 555 010 2030", &names), "Test US");
+        assert_eq!(name_for("12345", &names), "12345");
+        assert_eq!(name_for("+44 7700 900123", &names), "+44 7700 900123");
+    }
 }

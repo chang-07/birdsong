@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use crate::*;
+use ::core::prelude::v1::test;
 
 fn store() -> Store {
     let s = Store::in_memory().unwrap();
@@ -682,4 +683,127 @@ fn upkeep_compacts_a_mostly_empty_file_and_search_still_works() {
     assert!(free(&s) < 50, "{}", free(&s));
     assert!(s.maintain().unwrap());
     assert_eq!(s.search("quarterly", 10).unwrap().len(), 1);
+}
+
+fn second_account(s: &Store) {
+    s.upsert_account(&Account { id: "b".into(), kind: AccountKind::Email, label: "B".into(), self_handle: "b@x.test".into(), color_hex: "#000000".into() })
+        .unwrap();
+}
+
+#[test]
+fn purging_an_account_deletes_in_chunks_and_spares_other_accounts() {
+    let s = store();
+    second_account(&s);
+    let batch: Vec<IncomingMessage> = (0..5).map(|i| msg(&format!("m{i}"), &format!("t{i}"), 1_000 + i, "x")).collect();
+    s.ingest_batch("a", AccountKind::Email, &batch).unwrap();
+    s.ingest("b", AccountKind::Email, &msg("keep", "tb", 1_000, "kept")).unwrap();
+
+    // 5 messages in chunks of 2 take 3 transactions; 5 conversations take 3 more.
+    assert_eq!(s.delete_rows_chunked("a", 2).unwrap(), 6);
+    let count = |sql: &str| -> i64 { s.read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE account_id = 'a'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM conversations WHERE account_id = 'a'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE account_id = 'b'"), 1);
+    assert_eq!(s.search("kept", 10).unwrap().len(), 1);
+
+    s.ingest("a", AccountKind::Email, &msg("m9", "t9", 1_000, "x")).unwrap();
+    s.delete_account("a").unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM messages WHERE account_id = 'a'"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM accounts WHERE id = 'a'"), 0);
+}
+
+#[test]
+fn cli_and_mcp_connections_wait_ten_seconds_for_a_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sqlite");
+    let busy = |s: &Store| -> i64 { s.read(|c| Ok(c.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?)).unwrap() };
+    assert_eq!(busy(&Store::open_single(&path).unwrap()), 10_000);
+    assert_eq!(busy(&Store::open(&path).unwrap()), 2_000);
+}
+
+#[test]
+fn read_state_from_another_device_marks_every_older_message_in_one_go() {
+    let s = store();
+    let batch: Vec<IncomingMessage> = (0..450).map(|i| msg(&format!("m{i}"), "t1", 1_000 + i, "x")).collect();
+    s.ingest_batch("a", AccountKind::Email, &batch).unwrap();
+    let conv = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    assert_eq!(conv.unread_count, 450);
+
+    assert_eq!(s.mark_read_until("a", "t1", 1_000 + 439).unwrap().as_deref(), Some(conv.id.as_str()));
+    assert_eq!(s.conversation_meta(&conv.id).unwrap().unwrap().unread_count, 10, "all 440 older messages, not the newest 300");
+    assert_eq!(s.mark_read_until("a", "t1", 1_000 + 439).unwrap(), None, "nothing changed the second time");
+    assert_eq!(s.mark_read_until("a", "missing", i64::MAX).unwrap(), None);
+}
+
+#[test]
+fn a_column_another_process_already_added_counts_as_migrated() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    c.execute_batch("CREATE TABLE t (a TEXT, b TEXT);").unwrap();
+    crate::store::add_column(&c, "t", "b", "TEXT").unwrap();
+    crate::store::add_column(&c, "t", "c", "TEXT").unwrap();
+    assert!(crate::store::add_column(&c, "missing", "c", "TEXT").is_err(), "other errors still fail");
+}
+
+#[test]
+fn removing_and_adding_an_account_again_starts_without_old_cursors() {
+    let s = store();
+    s.set_sync_state("a", "since", "s9").unwrap();
+    s.remember_undecrypted("a", "$e", "!r", "{}").unwrap();
+    s.remember_relation("a", "$rel", "$target", "!r", "{}").unwrap();
+    s.delete_account("a").unwrap();
+    assert_eq!(s.sync_state("a", "since").unwrap(), None);
+    assert_eq!(s.pending_decryption_count("a").unwrap(), 0);
+    assert!(s.ready_relations("a", 10).unwrap().is_empty());
+
+    // A connector that was still running wrote a cursor after the purge.
+    s.set_sync_state("a", "since", "late").unwrap();
+    assert!(s.forget_stale_state("a").unwrap());
+    assert_eq!(s.sync_state("a", "since").unwrap(), None);
+
+    // An account with stored messages keeps its cursors.
+    s.upsert_account(&acct()).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "x")).unwrap();
+    s.set_sync_state("a", "since", "s1").unwrap();
+    assert!(!s.forget_stale_state("a").unwrap());
+    assert_eq!(s.sync_state("a", "since").unwrap().as_deref(), Some("s1"));
+}
+
+#[test]
+fn relations_wait_for_their_target() {
+    let s = store();
+    s.remember_relation("a", "$edit", "$target", "!r", r#"{"x":1}"#).unwrap();
+    assert!(s.ready_relations("a", 10).unwrap().is_empty());
+    s.ingest("a", AccountKind::Email, &msg("$target", "!r", 1_000, "x")).unwrap();
+    assert_eq!(s.ready_relations("a", 10).unwrap(), [("$edit".to_string(), "!r".to_string(), r#"{"x":1}"#.to_string())]);
+    s.clear_relation("a", "$edit").unwrap();
+    assert!(s.ready_relations("a", 10).unwrap().is_empty());
+}
+
+#[test]
+fn a_message_dated_in_the_future_is_clamped_to_a_day_ahead() {
+    let s = store();
+    let now = now_millis();
+    let far = now + 365 * 24 * 3600 * 1000;
+    s.ingest("a", AccountKind::Email, &msg("future", "t1", far, "from a wrong clock")).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("soon", "t2", now + 1_000, "fine")).unwrap();
+    let conv = s.conversation_by_external("a", "t1").unwrap().unwrap();
+    let (_, msgs) = s.conversation(&conv.id).unwrap().unwrap();
+    let day = 24 * 3600 * 1000;
+    assert!(msgs[0].sent_at <= now_millis() + day && msgs[0].sent_at >= now + day - 1, "{}", msgs[0].sent_at);
+    assert!(conv.last_activity <= now_millis() + day);
+    let soon = s.conversation_by_external("a", "t2").unwrap().unwrap();
+    assert_eq!(soon.last_activity, now + 1_000, "a date less than a day ahead is kept");
+}
+
+#[test]
+fn a_damaged_database_gives_a_clear_error_and_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("birdsong.sqlite");
+    std::fs::write(&path, vec![0x5Au8; 8192]).unwrap();
+    let err = Store::open(&path).err().expect("a damaged file must not open");
+    assert!(matches!(err, StoreError::Damaged(..)), "{err:?}");
+    let text = err.to_string();
+    assert!(text.starts_with("The Birdsong database is damaged: "), "{text}");
+    assert!(text.contains("birdsong.sqlite"), "{text}");
+    assert_eq!(std::fs::read(&path).unwrap(), vec![0x5Au8; 8192], "nothing is deleted or rewritten");
 }

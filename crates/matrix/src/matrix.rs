@@ -19,6 +19,13 @@ use crate::{avatars, cryptolog, media, readstate, ssss};
 
 /// Most /messages pages fetched to close one room's gap per sync.
 const MAX_GAP_PAGES: usize = 10;
+/// Events per /messages page when closing a gap.
+const GAP_PAGE: &str = "100";
+/// Events read from a room Birdsong holds no history for (a room just joined).
+/// Older history is not paged in, and what is read arrives already read.
+const NEW_ROOM_PAGE: &str = "50";
+/// Most kept relations applied per pass once their targets are stored.
+const READY_RELATIONS: i64 = 500;
 const GAP_FILTER: &str = r#"{"lazy_load_members":true}"#;
 
 fn clear_olm_sessions(db: &Path) -> anyhow::Result<usize> {
@@ -741,6 +748,7 @@ impl Inner {
                 }
             }
         }
+        self.apply_ready_relations(&mut sink);
         sink.finish()?;
         if let Some(e) = failure {
             return Err(e);
@@ -759,12 +767,25 @@ impl Inner {
     /// hold, the room start, or `MAX_GAP_PAGES`. Returns events oldest first, and
     /// the token to go on from when the page cap cut the fill short.
     async fn fetch_gap(&self, ctx: &Context, room_id: &str, prev_batch: &str) -> anyhow::Result<(Vec<Value>, Option<String>)> {
+        self.fetch_pages(ctx, room_id, prev_batch, MAX_GAP_PAGES, GAP_PAGE).await
+    }
+
+    /// `fetch_gap` with the page count and page size spelled out. The token to go
+    /// on from is returned only when `max_pages` cut the read short.
+    async fn fetch_pages(
+        &self,
+        ctx: &Context,
+        room_id: &str,
+        prev_batch: &str,
+        max_pages: usize,
+        limit: &str,
+    ) -> anyhow::Result<(Vec<Value>, Option<String>)> {
         let path = format!("/_matrix/client/v3/rooms/{}/messages", escape(room_id));
         let mut token = prev_batch.to_string();
         let mut newest_first: Vec<Value> = Vec::new();
         let mut resume = None;
-        'pages: for page_no in 0..MAX_GAP_PAGES {
-            let query = [("dir", "b"), ("from", token.as_str()), ("limit", "100"), ("filter", GAP_FILTER)];
+        'pages: for page_no in 0..max_pages {
+            let query = [("dir", "b"), ("from", token.as_str()), ("limit", limit), ("filter", GAP_FILTER)];
             let page = Value::Object(self.http.get(&path, &query).await?);
             let chunk = page.get("chunk").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
             for event in chunk {
@@ -780,7 +801,7 @@ impl Inner {
             match str_field(&page, "end") {
                 Some(end) if !chunk.is_empty() && end != token => {
                     token = end.to_string();
-                    if page_no + 1 == MAX_GAP_PAGES {
+                    if page_no + 1 == max_pages {
                         resume = Some(token.clone());
                     }
                 }
@@ -831,6 +852,7 @@ impl Inner {
                 }
             }
         }
+        self.apply_ready_relations(&mut sink);
         // A failed save keeps the old tokens, so the same pages are read again.
         if sink.finish().is_ok() {
             left.retain(|_, t| !t.is_empty());
@@ -874,7 +896,18 @@ impl Inner {
     async fn process_joined(&self, sink: &mut Sink<'_>, room_id: &str, room: &Value, backfill: bool) -> anyhow::Result<()> {
         let limited = room.get("timeline").and_then(|t| t.get("limited")).and_then(Value::as_bool).unwrap_or(false);
         let prev_batch = room.get("timeline").and_then(|t| str_field(t, "prev_batch"));
+        // A room with no stored history (just joined) gets one short page, not its
+        // whole past: gap fills only close gaps after events we already hold.
+        let new_room = backfill
+            && limited
+            && prev_batch.is_some()
+            && matches!(sink.ctx.store.conversation_by_external(&self.account_id, room_id), Ok(None));
         let (gap, resume) = match prev_batch {
+            Some(prev) if new_room => match self.fetch_pages(sink.ctx, room_id, prev, 1, NEW_ROOM_PAGE).await {
+                Ok((events, _)) => (events, None),
+                Err(e) if matrix_error(&e).is_some_and(|m| matches!(m.status, 403 | 404)) => (Vec::new(), None),
+                Err(e) => return Err(e),
+            },
             Some(prev) if backfill && limited => match self.fetch_gap(sink.ctx, room_id, prev).await {
                 Ok(g) => g,
                 // A room we cannot read history for must not stall every other room.
@@ -912,6 +945,11 @@ impl Inner {
         for event in gap.iter().chain(timeline) {
             self.handle(sink, event, room_id).await;
         }
+        // History read in for a new room is old news: it arrives read.
+        if new_room && let Some(newest) = gap.iter().map(naming::timestamp).max() {
+            sink.flush();
+            readstate::mark_read_until(sink.ctx, room_id, newest);
+        }
         if let Some(token) = resume {
             Self::remember_gap(sink.ctx, room_id, token);
         }
@@ -937,7 +975,7 @@ impl Inner {
             }
             Some("m.room.encrypted") => self.handle_encrypted(sink, event, room_id).await,
             Some("m.room.message") => self.handle_message(sink, event, room_id),
-            Some("m.reaction") => self.handle_reaction(sink, event),
+            Some("m.reaction") => self.handle_reaction(sink, event, room_id),
             _ => {}
         }
     }
@@ -986,26 +1024,68 @@ impl Inner {
             }
             return;
         };
-        if let Some(obj) = decrypted.as_object_mut() {
-            for k in ["event_id", "sender", "origin_server_ts", "unsigned"] {
-                if let Some(v) = event.get(k) {
-                    obj.insert(k.to_string(), v.clone());
-                }
-            }
-        }
+        with_envelope(&mut decrypted, event);
         // A re-sync delivers events stored earlier as locked placeholders; fill those in.
-        if let Some(id) = str_field(event, "event_id")
-            && sink.is_locked(id)
-            && let Some(body) = self.render_clear(&decrypted, str_field(event, "sender"), room_id)
+        if self.apply_decrypted(sink, &decrypted, room_id)
+            && let Some(id) = str_field(event, "event_id")
         {
-            sink.amend(id, &body);
             let _ = sink.ctx.store.clear_pending_decryption(&self.account_id, id);
-            return;
         }
-        match str_field(&decrypted, "type") {
-            Some("m.room.message") => self.handle_message(sink, &decrypted, room_id),
-            Some("m.reaction") => self.handle_reaction(sink, &decrypted),
+    }
+
+    /// Applies a decrypted event the way a clear one is applied: a message is
+    /// stored, an edit changes its target, a reaction joins its target's list.
+    /// When the event was stored earlier as a locked placeholder, the placeholder
+    /// takes the text (a plain message) or goes away (a reaction, an edit or any
+    /// other event, which are not messages of their own). Returns whether a
+    /// placeholder was resolved.
+    fn apply_decrypted(&self, sink: &mut Sink<'_>, clear: &Value, room_id: &str) -> bool {
+        let event_id = str_field(clear, "event_id");
+        let locked = event_id.is_some_and(|id| sink.is_locked(id));
+        let kind = str_field(clear, "type");
+        let is_edit = clear
+            .get("content")
+            .and_then(|c| c.get("m.relates_to"))
+            .is_some_and(|r| str_field(r, "rel_type") == Some("m.replace"));
+        match (kind, event_id) {
+            (Some("m.room.message"), Some(id)) if locked && !is_edit => {
+                if let Some(body) = self.render_clear(clear, str_field(clear, "sender"), room_id) {
+                    sink.amend(id, &body);
+                }
+                return true;
+            }
+            (_, Some(id)) if locked => sink.redact(id),
             _ => {}
+        }
+        match kind {
+            Some("m.room.message") => self.handle_message(sink, clear, room_id),
+            Some("m.reaction") => self.handle_reaction(sink, clear, room_id),
+            _ => {}
+        }
+        locked
+    }
+
+    /// Keeps a reaction or edit whose target is not stored yet; it is applied
+    /// once the target arrives (see `apply_ready_relations`).
+    fn defer_relation(&self, sink: &Sink<'_>, event: &Value, target: &str, room_id: &str) {
+        let Some(id) = str_field(event, "event_id") else { return };
+        if let Err(e) = sink.ctx.store.remember_relation(&self.account_id, id, target, room_id, &event.to_string()) {
+            tracing::warn!("could not keep a relation for later: {e}");
+        }
+    }
+
+    /// Applies kept relations whose targets are now stored.
+    fn apply_ready_relations(&self, sink: &mut Sink<'_>) {
+        sink.flush();
+        let Ok(ready) = sink.ctx.store.ready_relations(&self.account_id, READY_RELATIONS) else { return };
+        for (id, room_id, json) in ready {
+            let _ = sink.ctx.store.clear_relation(&self.account_id, &id);
+            let Ok(event) = serde_json::from_str::<Value>(&json) else { continue };
+            match str_field(&event, "type") {
+                Some("m.room.message") => self.handle_message(sink, &event, &room_id),
+                Some("m.reaction") => self.handle_reaction(sink, &event, &room_id),
+                _ => {}
+            }
         }
     }
 
@@ -1016,9 +1096,14 @@ impl Inner {
             && let Some(target) = str_field(rel, "event_id")
         {
             let replacement = content.get("m.new_content");
+            let original = sink.stored_sender(target);
+            if original.is_none() {
+                self.defer_relation(sink, event, target, room_id);
+                return;
+            }
             if let Some(body) = replacement.and_then(|r| str_field(r, "body"))
                 && let Some(editor) = str_field(event, "sender")
-                && sink.stored_sender(target).as_deref() == Some(editor)
+                && original.as_deref() == Some(editor)
             {
                 let rendered = {
                     let st = self.state.lock();
@@ -1094,7 +1179,7 @@ impl Inner {
         m.reactions.into_iter().map(|key| Reaction { event_id: None, key }).collect()
     }
 
-    fn handle_reaction(&self, sink: &mut Sink<'_>, event: &Value) {
+    fn handle_reaction(&self, sink: &mut Sink<'_>, event: &Value, room_id: &str) {
         if event.get("unsigned").and_then(|u| u.get("redacted_because")).is_some() {
             return;
         }
@@ -1106,9 +1191,12 @@ impl Inner {
         if key.is_empty() || key.len() > 256 {
             return;
         }
+        if sink.stored_sender(target).is_none() {
+            self.defer_relation(sink, event, target, room_id);
+            return;
+        }
         let reaction_id = str_field(event, "event_id").map(str::to_string);
         let sender = str_field(event, "sender").unwrap_or_default().to_string();
-        sink.flush();
         let seeded = !self.state.lock().reactions.contains_key(target);
         let seed = if seeded { self.stored_reactions(target) } else { Vec::new() };
         let keys = {
@@ -1536,6 +1624,7 @@ impl Inner {
         self.retry_passes.fetch_add(1, Ordering::SeqCst);
         cryptolog::write(&format!("retrying {} locked messages", pending.len()));
         let mut unlocked = 0;
+        let mut sink = Sink::new(&ctx);
         for (external_id, room_id, event_json) in &pending {
             let Ok(event) = serde_json::from_str::<Value>(event_json) else {
                 let _ = ctx.store.clear_pending_decryption(&self.account_id, external_id);
@@ -1545,12 +1634,18 @@ impl Inner {
             if attempt.is_none() && self.fetch_session_from_backup(&event, room_id).await == Some(true) {
                 attempt = crypto.decrypt_logged(&event, room_id, false).await;
             }
-            let Some(clear) = attempt else { continue };
-            let Some(rendered) = self.render_clear(&clear, str_field(&event, "sender"), room_id) else { continue };
-            ctx.amend(external_id, &rendered);
+            let Some(mut clear) = attempt else { continue };
+            with_envelope(&mut clear, &event);
+            if let Some(obj) = clear.as_object_mut() {
+                obj.entry("event_id").or_insert_with(|| Value::String(external_id.clone()));
+            }
+            // A reaction or an edit is applied to its target, as when it arrives in the clear.
+            self.apply_decrypted(&mut sink, &clear, room_id);
             let _ = ctx.store.clear_pending_decryption(&self.account_id, external_id);
             unlocked += 1;
         }
+        self.apply_ready_relations(&mut sink);
+        drop(sink);
         cryptolog::write(&format!("unlocked {unlocked} of {}", pending.len()));
         unlocked
     }
@@ -1563,6 +1658,18 @@ pub(crate) fn unlocked_by(keys: &HashSet<crypto::RoomKey>, room_id: &str, event_
     let Ok(event) = serde_json::from_str::<Value>(event_json) else { return true };
     let Some(session_id) = event.get("content").and_then(|c| str_field(c, "session_id")) else { return true };
     keys.iter().any(|k| k.session_id == session_id && k.room_id == room_id)
+}
+
+/// Copies the encrypted event's id, sender, time and unsigned data onto its
+/// decrypted payload, which carries only `type` and `content`.
+fn with_envelope(clear: &mut Value, event: &Value) {
+    if let Some(obj) = clear.as_object_mut() {
+        for k in ["event_id", "sender", "origin_server_ts", "unsigned"] {
+            if let Some(v) = event.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
+        }
+    }
 }
 
 fn room_name_delay(tries: u32) -> i64 {

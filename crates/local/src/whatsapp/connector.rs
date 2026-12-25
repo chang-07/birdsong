@@ -72,6 +72,11 @@ impl WhatsAppConnector {
         self.sync_once(ctx).await
     }
 
+    #[cfg(test)]
+    pub(crate) fn phone_for_tests(&self, jid: &str) -> Option<String> {
+        self.inner.state.lock().people.phone(jid)
+    }
+
     pub(crate) async fn sync_once(&self, ctx: &Context) -> anyhow::Result<usize> {
         let (inner, ctx) = (self.inner.clone(), ctx.clone());
         tokio::task::spawn_blocking(move || inner.sync(&ctx)).await?
@@ -99,8 +104,11 @@ impl Inner {
         if open.version == Some(version) {
             return Ok(0);
         }
-        let ppl = people(open.contacts.as_ref(), &open.chats);
+        let mut ppl = people(open.contacts.as_ref(), &open.chats);
         let list = chats(&open.chats, &ppl, CHATS)?;
+        for chat in &list {
+            ppl.insert_partner_name(&chat.jid, chat.partner.as_deref());
+        }
         let mut delivered = 0;
         let mut unread_now = HashMap::new();
         for chat in &list {

@@ -85,6 +85,19 @@ CREATE TABLE IF NOT EXISTS pending_decryption (
   PRIMARY KEY (account_id, external_id)
 );
 
+-- Relations (reactions, edits) that arrived before the message they point at,
+-- kept until that message is stored (a gap fill can bring it later).
+CREATE TABLE IF NOT EXISTS pending_relations (
+  account_id  TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  target_id   TEXT NOT NULL,
+  room_id     TEXT NOT NULL,
+  event_json  TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (account_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_relations_target ON pending_relations(account_id, target_id);
+
 -- Per-connector sync cursors (IMAP UIDVALIDITY/UID, Matrix since token).
 CREATE TABLE IF NOT EXISTS sync_state (
   account_id TEXT NOT NULL,

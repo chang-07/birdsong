@@ -136,6 +136,16 @@ thread_local! {
     pub(crate) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A message changed after it was sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub guid: String,
+    /// The text to show now; `None` when the message was unsent.
+    pub body: Option<String>,
+    /// When it last changed (Apple time), to apply each change once.
+    pub stamp: i64,
+}
+
 pub(crate) struct Page {
     pub items: Vec<Item>,
     pub top: Option<i64>,
@@ -483,6 +493,60 @@ impl Reader {
         let quoted = clean_body(raw, attributed.as_deref());
         let quoted = if quoted.is_empty() { "Attachment".to_string() } else { quoted };
         Some((if from_me { "You".into() } else { names.name(&handle) }, quoted))
+    }
+
+    /// The query for messages edited or unsent after `?1` (a ROWID), or `None`
+    /// when this chat.db has neither `date_edited` nor `date_retracted` (before
+    /// macOS 13). Built once per open database.
+    pub(crate) fn changes_query(db: &Connection) -> anyhow::Result<Option<String>> {
+        let has = |column: &str| -> anyhow::Result<bool> {
+            let n = Self::rows(db, "SELECT COUNT(*) FROM pragma_table_info('message') WHERE name = ?", &[&column], |r| Some(int(r, 0)))?;
+            Ok(n.first().copied().unwrap_or(0) > 0)
+        };
+        let edited = if has("date_edited")? { "IFNULL(m.date_edited, 0)" } else { "0" };
+        let retracted = if has("date_retracted")? { "IFNULL(m.date_retracted, 0)" } else { "0" };
+        if edited == "0" && retracted == "0" {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "SELECT m.guid, IFNULL(m.text,''), m.attributedBody, {edited}, {retracted},
+                    IFNULL(m.thread_originator_guid,''), m.cache_has_attachments
+             FROM message m
+             WHERE m.ROWID > ? AND m.associated_message_type = 0 AND ({edited} > 0 OR {retracted} > 0)"
+        )))
+    }
+
+    /// Messages after ROWID `after` that were edited or unsent, with what to show
+    /// now: the new text, or `None` for an unsent message. Messages can only be
+    /// edited or unsent for minutes after sending, so callers pass a recent ROWID
+    /// and the scan stays short.
+    pub(crate) fn changes_in(db: &Connection, sql: &str, names: &ContactBook, after: i64) -> anyhow::Result<Vec<Change>> {
+        let raw = Self::rows(db, sql, &[&after], |r| {
+            Some((text(r, 0), text(r, 1), blob(r, 2), int(r, 3), int(r, 4), text(r, 5), int(r, 6) != 0))
+        })?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|(guid, raw, attributed, edited, retracted, origin, has_files)| {
+                // An unsent message keeps its row with the text gone.
+                let emptied = raw.is_empty() && attributed.is_none() && !has_files;
+                let unsent = retracted > 0 || emptied;
+                let stamp = edited.max(retracted);
+                if unsent {
+                    return Some(Change { guid, body: None, stamp });
+                }
+                let mut body = clean_body(raw, attributed.as_deref());
+                if body.is_empty() {
+                    // Text this reader cannot decode is no reason to blank the message.
+                    return None;
+                }
+                if !origin.is_empty()
+                    && let Some((who, quoted)) = Self::original(db, &origin, names)
+                {
+                    body = birdsong_core::text::with_reply(&body, &who, &quoted);
+                }
+                Some(Change { guid, body: Some(body), stamp })
+            })
+            .collect())
     }
 
     pub fn receipts(&self, since: Millis) -> anyhow::Result<Vec<(String, Millis, Millis)>> {

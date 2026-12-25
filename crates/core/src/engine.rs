@@ -113,6 +113,10 @@ impl Engine {
     }
 
     pub fn add_and_start(&self, config: &AccountConfig) -> anyhow::Result<()> {
+        // A removed account's cursors can outlive its purge; a fresh start must not skip history.
+        if let Err(e) = self.store.forget_stale_state(&config.id) {
+            tracing::warn!("could not clear old sync state for {}: {e}", config.id);
+        }
         self.register(config)?;
         self.start(&config.id);
         Ok(())
