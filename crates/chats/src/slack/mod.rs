@@ -57,8 +57,10 @@ pub const REQUIRED_SCOPES: &[&str] = &[
     "chat:write",
 ];
 
-/// User token scopes that turn on extras: reactions (read and send).
-pub const OPTIONAL_SCOPES: &[&str] = &["reactions:read", "reactions:write"];
+/// User token scopes that turn on extras: reactions (read and send), and
+/// `conversations.mark` (the four `*:write` scopes) to send read state back.
+pub const OPTIONAL_SCOPES: &[&str] =
+    &["reactions:read", "reactions:write", "channels:write", "groups:write", "im:write", "mpim:write"];
 
 /// A Slack app manifest (JSON) to paste at api.slack.com/apps → Create New
 /// App → From a manifest. It asks only for user scopes, has no bot user, and
@@ -82,7 +84,11 @@ pub const MANIFEST: &str = r#"{
         "users:read",
         "chat:write",
         "reactions:read",
-        "reactions:write"
+        "reactions:write",
+        "channels:write",
+        "groups:write",
+        "im:write",
+        "mpim:write"
       ]
     }
   },
@@ -122,6 +128,16 @@ const CHANNEL_REFRESH: Duration = Duration::from_secs(10 * 60);
 const SAFETY_PASS: Duration = Duration::from_secs(30 * 60);
 /// How long a batch of socket events may gather before it is applied.
 const EVENT_SETTLE: Duration = Duration::from_millis(150);
+/// A thread with a reply this recent is checked for new replies on each poll
+/// of its conversation, even when its parent is no longer on the newest page.
+const ACTIVE_THREAD_WINDOW: i64 = 3 * 24 * 3_600_000;
+/// Most older active threads checked per poll of one conversation.
+const ACTIVE_THREAD_CHECKS: usize = 3;
+/// After a socket reconnect, conversations active this recently (and all
+/// direct messages) are read at once; the rest wait for the safety pass.
+const CATCH_UP_WINDOW: i64 = 24 * 3_600_000;
+/// Stored messages looked at when the read marker is imported.
+const READ_TAIL: i64 = 100;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -210,6 +226,11 @@ struct Inner {
     names: Mutex<HashMap<String, String>>,
     /// Thread replies seen: message external ID → parent `ts`.
     parents: Mutex<HashMap<String, String>>,
+    /// Threads with replies, per conversation: parent `ts` → newest reply `ts`.
+    threads: Mutex<HashMap<String, HashMap<String, String>>>,
+    /// Reactions the user just added from Birdsong: (external ID, emoji). The
+    /// engine stores these itself, so their socket echo must not add them again.
+    own_reactions: Mutex<HashSet<(String, String)>>,
     ctx: Mutex<Option<Context>>,
     socket_live: Mutex<bool>,
 }
@@ -246,6 +267,8 @@ impl SlackConnector {
                 chans: Mutex::new(HashMap::new()),
                 names: Mutex::new(HashMap::new()),
                 parents: Mutex::new(HashMap::new()),
+                threads: Mutex::new(HashMap::new()),
+                own_reactions: Mutex::new(HashSet::new()),
                 ctx: Mutex::new(None),
                 socket_live: Mutex::new(false),
             }),
@@ -260,6 +283,11 @@ impl SlackConnector {
     #[cfg(test)]
     pub(crate) async fn poll_chan(&self, ctx: &Context, id: &str) -> anyhow::Result<()> {
         self.inner.sync_chan(ctx, id).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn catch_up(&self, ctx: &Context) -> anyhow::Result<()> {
+        self.inner.catch_up(ctx).await
     }
 }
 
@@ -465,6 +493,50 @@ impl Inner {
         v.get("channel").and_then(|c| c.get("last_read")).and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string)
     }
 
+    /// Marks stored messages read up to the user's Slack read marker, so a
+    /// read in another Slack client shows here. Asks Slack only when the
+    /// conversation has unread messages.
+    async fn import_read(&self, ctx: &Context, chan: &str) {
+        let Ok(Some(conv)) = ctx.store.conversation_by_external(&self.account.id, chan) else { return };
+        if conv.unread_count == 0 {
+            return;
+        }
+        let Some(marker) = self.last_read(chan).await else { return };
+        let Ok(Some((_, messages))) = ctx.store.conversation_tail(&conv.id, READ_TAIL) else { return };
+        for m in messages.iter().filter(|m| !m.read && !m.outbound) {
+            if let Some((_, ts)) = split_external_id(&m.external_id)
+                && ts_cmp(ts, &marker) != std::cmp::Ordering::Greater
+            {
+                ctx.set_read(&m.external_id, true);
+            }
+        }
+    }
+
+    /// Remembers a thread and its newest reply.
+    fn track_thread(&self, chan: &str, parent: &str, latest: &str) {
+        let mut all = self.threads.lock();
+        let entry = all.entry(chan.to_string()).or_default().entry(parent.to_string()).or_insert_with(|| latest.to_string());
+        if ts_cmp(latest, entry) == std::cmp::Ordering::Greater {
+            *entry = latest.to_string();
+        }
+    }
+
+    /// Reads new replies of threads active lately whose parent was not on
+    /// the page just read: a reply to an older thread does not bring the
+    /// parent back to the newest page.
+    async fn sync_active_threads(&self, ctx: &Context, chan: &Chan, title: &str, on_page: &HashSet<String>) {
+        let picked = {
+            let mut all = self.threads.lock();
+            let tracked = all.entry(chan.id.clone()).or_default();
+            pick_active_threads(tracked, on_page, now_millis())
+        };
+        for parent in picked {
+            if let Err(e) = self.sync_thread(ctx, chan, title, &parent, None, None).await {
+                tracing::debug!(chan = %chan.id, "Slack thread {parent} skipped: {e:#}");
+            }
+        }
+    }
+
     /// Reads one conversation: the newest page, and older pages back to the
     /// saved cursor when there is a gap. On the first sync the page size is
     /// the backfill size and messages before the read marker arrive read.
@@ -512,6 +584,11 @@ impl Inner {
         self.resolve_messages(&msgs).await;
         self.deliver(ctx, &chan, &title, &msgs, read_before.as_deref(), None)?;
         self.sync_threads(ctx, &chan, &title, &msgs, read_before.as_deref()).await;
+        if !first {
+            let on_page: HashSet<String> = msgs.iter().filter(|m| m.is_parent()).map(|m| m.ts.clone()).collect();
+            self.sync_active_threads(ctx, &chan, &title, &on_page).await;
+            self.import_read(ctx, id).await;
+        }
         if let Some((low, high)) = &new_gap {
             ctx.set_cursor(&gap_key(id), &format!("{low} {high}"));
         }
@@ -571,6 +648,11 @@ impl Inner {
 
     /// Reads replies of the thread parents in `msgs` that have new replies.
     async fn sync_threads(&self, ctx: &Context, chan: &Chan, title: &str, msgs: &[SlackMessage], read_before: Option<&str>) {
+        for m in msgs.iter().filter(|m| m.is_parent()) {
+            if let Some(l) = &m.latest_reply {
+                self.track_thread(&chan.id, &m.ts, l);
+            }
+        }
         let threads: Vec<SlackMessage> = msgs
             .iter()
             .filter(|m| m.is_parent())
@@ -587,30 +669,48 @@ impl Inner {
             .cloned()
             .collect();
         for parent in threads {
-            if let Err(e) = self.sync_thread(ctx, chan, title, &parent, read_before).await {
+            if let Err(e) = self.sync_thread(ctx, chan, title, &parent.ts, Some(&parent), read_before).await {
                 tracing::debug!(chan = %chan.id, "Slack thread {} skipped: {e:#}", parent.ts);
             }
         }
     }
 
-    async fn sync_thread(&self, ctx: &Context, chan: &Chan, title: &str, parent: &SlackMessage, read_before: Option<&str>) -> anyhow::Result<()> {
-        let key = thread_key(&chan.id, &parent.ts);
+    /// Reads the replies of one thread after its saved cursor. Without
+    /// `parent`, the parent comes from the `conversations.replies` answer.
+    async fn sync_thread(
+        &self,
+        ctx: &Context,
+        chan: &Chan,
+        title: &str,
+        parent_ts: &str,
+        parent: Option<&SlackMessage>,
+        read_before: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let key = thread_key(&chan.id, parent_ts);
         let seen = ctx.cursor(&key);
-        let mut params = vec![("channel", chan.id.clone()), ("ts", parent.ts.clone()), ("limit", "200".to_string())];
+        let mut params = vec![("channel", chan.id.clone()), ("ts", parent_ts.to_string()), ("limit", "200".to_string())];
         if let Some(s) = &seen {
             params.push(("oldest", s.clone()));
         }
         let all = self.client.paginate("conversations.replies", &params, "messages", MAX_THREAD_PAGES).await?;
-        let mut replies: Vec<SlackMessage> = all.iter().filter_map(SlackMessage::from_json).filter(SlackMessage::is_reply).collect();
+        let msgs: Vec<SlackMessage> = all.iter().filter_map(SlackMessage::from_json).collect();
+        let head = parent.cloned().or_else(|| msgs.iter().find(|m| m.ts == parent_ts && !m.is_reply()).cloned());
+        let mut replies: Vec<SlackMessage> = msgs.into_iter().filter(SlackMessage::is_reply).collect();
         replies.sort_by(|a, b| ts_cmp(&a.ts, &b.ts));
+        if let Some(last) = replies.last() {
+            self.track_thread(&chan.id, parent_ts, &last.ts);
+        }
         self.resolve_messages(&replies).await;
-        let mut parent_list = vec![parent.clone()];
+        let mut parent_list: Vec<SlackMessage> = head.into_iter().collect();
         self.resolve_messages(&parent_list).await;
         let read = read_before.map(str::to_string).or(seen.clone());
-        self.deliver(ctx, chan, title, &replies, read.as_deref(), parent_list.pop().as_ref())?;
+        let head = parent_list.pop();
+        self.deliver(ctx, chan, title, &replies, read.as_deref(), head.as_ref())?;
         if let Some(last) = replies.last() {
             ctx.set_cursor(&key, &last.ts);
-        } else if let Some(l) = &parent.latest_reply {
+        } else if let Some(l) = head.as_ref().and_then(|h| h.latest_reply.as_ref())
+            && seen.as_deref().is_none_or(|s| ts_cmp(l, s) == std::cmp::Ordering::Greater)
+        {
             ctx.set_cursor(&key, l);
         }
         Ok(())
@@ -632,6 +732,27 @@ impl Inner {
             }
         }
         self.reschedule_all();
+        Ok(())
+    }
+
+    /// Syncs the conversations a socket outage most likely touched: direct
+    /// messages and conversations active in the last day. Their cursors stay,
+    /// so each costs one page. The rest wait for the safety pass.
+    async fn catch_up(&self, ctx: &Context) -> anyhow::Result<()> {
+        let ids = {
+            let chans = self.chans.lock();
+            catch_up_ids(chans.values().map(|s| (s.chan.id.as_str(), s.chan.kind.priority(), s.last_activity)), now_millis())
+        };
+        for id in ids {
+            if let Err(e) = self.sync_chan(ctx, &id).await {
+                if let Some(a) = api::api_error(&e)
+                    && a.is_auth()
+                {
+                    anyhow::bail!(a.describe());
+                }
+                tracing::debug!(chan = %id, "Slack catch-up skipped a conversation: {e:#}");
+            }
+        }
         Ok(())
     }
 
@@ -695,10 +816,14 @@ impl Inner {
                 }
             }
             Event::Deleted { channel, ts } => ctx.redact(&external_id(&channel, &ts)),
-            Event::Reaction { channel, ts, name, added } => {
+            Event::Reaction { channel, ts, name, user, added } => {
                 let ext = external_id(&channel, &ts);
-                let Some(m) = self.stored(ctx, &ext) else { return };
                 let emoji = model::reaction_emoji(&name);
+                // The echo of a reaction sent from Birdsong: the engine stored it already.
+                if added && user == self.me_id() && self.own_reactions.lock().remove(&(ext.clone(), emoji.clone())) {
+                    return;
+                }
+                let Some(m) = self.stored(ctx, &ext) else { return };
                 let mut r = m.reactions.clone();
                 if added {
                     r.push(emoji);
@@ -855,9 +980,9 @@ impl Connector for SlackConnector {
                     inner.apply(&ctx, ev).await;
                 }
                 if reconnected {
-                    // Events sent while the socket was down are gone: read everything once.
-                    inner.sync_all(&ctx).await?;
-                    last_pass = Instant::now();
+                    // Events sent while the socket was down are gone: read the
+                    // likely ones now from their cursors; the safety pass gets the rest.
+                    inner.catch_up(&ctx).await?;
                 }
             }
             if last_refresh.elapsed() >= CHANNEL_REFRESH {
@@ -911,6 +1036,10 @@ impl Connector for SlackConnector {
             Err(e) if api::api_error(&e).is_some_and(|a| a.code == "already_reacted") => return Ok(()),
             Err(e) => anyhow::bail!(api::describe(&e)),
         }
+        if *self.inner.socket_live.lock() {
+            let emoji = model::reaction_emoji(&model::reaction_name(emoji));
+            self.inner.own_reactions.lock().insert((to.external_id.clone(), emoji));
+        }
         // Without Socket Mode no event will echo the reaction back.
         if !*self.inner.socket_live.lock()
             && let Some(ctx) = self.inner.ctx.lock().clone()
@@ -924,8 +1053,8 @@ impl Connector for SlackConnector {
     }
 
     async fn mark_read(&self, conversation: &Conversation) -> anyhow::Result<()> {
-        // `conversations.mark` needs the *:write scopes, which the manifest
-        // does not ask for; without them this quietly does nothing.
+        // `conversations.mark` needs the *:write scopes. Apps made from an
+        // older manifest lack them; there this quietly does nothing.
         let Some(ctx) = self.inner.ctx.lock().clone() else { return Ok(()) };
         let Some(ts) = ctx.cursor(&cursor_key(&conversation.external_id)).filter(|t| t != "0") else { return Ok(()) };
         if let Err(e) = self.inner.client.call("conversations.mark", &[("channel", conversation.external_id.clone()), ("ts", ts)]).await {
@@ -937,6 +1066,28 @@ impl Connector for SlackConnector {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Older threads to check for new replies: active within
+/// `ACTIVE_THREAD_WINDOW`, not on the page just read, newest first, at most
+/// `ACTIVE_THREAD_CHECKS`. Threads past the window are forgotten.
+pub fn pick_active_threads(tracked: &mut HashMap<String, String>, on_page: &HashSet<String>, now: i64) -> Vec<String> {
+    tracked.retain(|_, latest| ts_millis(latest).is_some_and(|ms| now.saturating_sub(ms) <= ACTIVE_THREAD_WINDOW));
+    let mut active: Vec<(&String, &String)> = tracked.iter().filter(|(parent, _)| !on_page.contains(*parent)).collect();
+    active.sort_by(|a, b| ts_cmp(b.1, a.1));
+    active.into_iter().take(ACTIVE_THREAD_CHECKS).map(|(p, _)| p.clone()).collect()
+}
+
+/// Conversations to read after a socket reconnect, from (id, priority,
+/// last activity): direct messages and any conversation active within
+/// `CATCH_UP_WINDOW`, direct ones first, then the most recent.
+pub fn catch_up_ids<'a>(chans: impl Iterator<Item = (&'a str, u8, i64)>, now: i64) -> Vec<String> {
+    let mut picked: Vec<(bool, i64, String)> = chans
+        .filter(|(_, prio, last)| *prio <= 1 || now.saturating_sub(*last) <= CATCH_UP_WINDOW)
+        .map(|(id, prio, last)| (prio > 1, -last, id.to_string()))
+        .collect();
+    picked.sort();
+    picked.into_iter().map(|(_, _, id)| id).collect()
 }
 
 /// The required scopes a token lacks. An empty `granted` list (Slack sent no

@@ -118,7 +118,8 @@ impl Chat {
             .collect()
     }
 
-    fn read_until(&self) -> Option<Millis> {
+    /// The time up to which the user read the chat, in any client.
+    pub fn read_until(&self) -> Option<Millis> {
         parse_time(self.viewpoint.as_ref()?.last_message_read_date_time.as_deref())
     }
 }

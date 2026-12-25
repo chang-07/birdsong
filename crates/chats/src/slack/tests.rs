@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+use ::core::prelude::v1::test;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -229,6 +230,69 @@ fn reaction_names_round_trip() {
 }
 
 #[test]
+fn common_reactions_have_emoji() {
+    assert_eq!(model::reaction_emoji("open_mouth"), "😮");
+    assert_eq!(model::reaction_name("😮"), "open_mouth", "Teams' surprised reaction maps back");
+    for name in ["hushed", "astonished", "confused", "grimacing", "upside_down_face", "face_palm", "raised_hand", "bulb", "heart_eyes", "joy"] {
+        let e = model::reaction_emoji(name);
+        assert!(!e.starts_with(':'), "{name} has no emoji");
+        assert_eq!(model::reaction_name(&e), name, "{name} does not round-trip");
+    }
+}
+
+#[test]
+fn bot_messages_without_text_use_blocks_or_attachments() {
+    let chan = chan(ChanKind::Public);
+    let cx = MapContext { chan: &chan, title: "#general", me: "UME", names: &names, channels: &channels, parent: None, read: false };
+    let blocks = SlackMessage::from_json(&json!({
+        "type": "message", "subtype": "bot_message", "bot_id": "B1", "ts": "1.0", "text": "",
+        "bot_profile": { "name": "Deploy Bot" },
+        "blocks": [
+            { "type": "header", "text": { "type": "plain_text", "text": "Deploy finished" } },
+            { "type": "section", "text": { "type": "mrkdwn", "text": "*web* is live" }, "fields": [{ "type": "mrkdwn", "text": "took 3 min" }] },
+            { "type": "rich_text", "elements": [{ "type": "rich_text_section", "elements": [{ "type": "text", "text": "by " }, { "type": "text", "text": "Bob" }] }] },
+            { "type": "actions", "elements": [{ "type": "button", "text": { "type": "plain_text", "text": "Roll back" } }] }
+        ]
+    }))
+    .unwrap();
+    let m = model::to_incoming(&blocks, &cx).expect("a block message is shown");
+    assert_eq!(m.body, "Deploy finished\n*web* is live\ntook 3 min\nby Bob");
+    assert_eq!(m.sender_name, "Deploy Bot");
+
+    let legacy = SlackMessage::from_json(&json!({
+        "type": "message", "subtype": "bot_message", "bot_id": "B2", "ts": "2.0", "text": "",
+        "attachments": [{ "fallback": "CI failed: main", "color": "danger" }, { "title": "Build 42", "text": "3 tests failed" }]
+    }))
+    .unwrap();
+    assert_eq!(model::to_incoming(&legacy, &cx).unwrap().body, "CI failed: main\nBuild 42\n3 tests failed");
+
+    let empty = SlackMessage::from_json(&json!({ "type": "message", "subtype": "bot_message", "bot_id": "B3", "ts": "3.0", "text": "" })).unwrap();
+    assert!(model::to_incoming(&empty, &cx).is_none());
+}
+
+#[test]
+fn active_threads_and_catch_up_pick_recent_ones() {
+    let now = 1_800_000_000_000i64;
+    let ts = |ago_ms: i64| format!("{}.000100", (now - ago_ms) / 1000);
+    let mut tracked: HashMap<String, String> = [
+        ("p1".to_string(), ts(3_600_000)),
+        ("p2".to_string(), ts(60_000)),
+        ("p3".to_string(), ts(10 * 24 * 3_600_000)),
+        ("p4".to_string(), ts(120_000)),
+        ("p5".to_string(), ts(7_200_000)),
+    ]
+    .into_iter()
+    .collect();
+    let on_page: std::collections::HashSet<String> = ["p4".to_string()].into_iter().collect();
+    assert_eq!(pick_active_threads(&mut tracked, &on_page, now), vec!["p2", "p1", "p5"]);
+    assert!(!tracked.contains_key("p3"), "a thread past the window is forgotten");
+
+    let hour = 3_600_000;
+    let chans = [("C_OLD", 3u8, now - 30 * 24 * hour), ("D_OLD", 0, now - 30 * 24 * hour), ("C_NEW", 3, now - hour), ("G_NEW", 2, now - 2 * hour)];
+    assert_eq!(catch_up_ids(chans.iter().copied(), now), vec!["D_OLD", "C_NEW", "G_NEW"]);
+}
+
+#[test]
 fn escapes_outgoing_text() {
     assert_eq!(model::escape_outgoing("a < b & c > d"), "a &lt; b &amp; c &gt; d");
 }
@@ -256,6 +320,10 @@ fn manifest_is_valid_json_with_the_scopes() {
     let user: Vec<&str> = v["oauth_config"]["scopes"]["user"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     for s in REQUIRED_SCOPES.iter().chain(OPTIONAL_SCOPES) {
         assert!(user.contains(s), "{s} missing from the manifest");
+    }
+    // conversations.mark needs one write scope per conversation kind.
+    for s in ["channels:write", "groups:write", "im:write", "mpim:write"] {
+        assert!(user.contains(&s), "{s} missing from the manifest");
     }
     assert_eq!(v["settings"]["socket_mode_enabled"], json!(true));
 }
@@ -286,7 +354,7 @@ fn parses_socket_frames() {
     let del = json!({ "type": "message", "subtype": "message_deleted", "channel": "C1", "deleted_ts": "1.0" });
     assert_eq!(socket::parse_event(&del), Some(Event::Deleted { channel: "C1".into(), ts: "1.0".into() }));
     let react = json!({ "type": "reaction_added", "user": "U1", "reaction": "eyes", "item": { "type": "message", "channel": "C1", "ts": "1.0" } });
-    assert_eq!(socket::parse_event(&react), Some(Event::Reaction { channel: "C1".into(), ts: "1.0".into(), name: "eyes".into(), added: true }));
+    assert_eq!(socket::parse_event(&react), Some(Event::Reaction { channel: "C1".into(), ts: "1.0".into(), name: "eyes".into(), user: "U1".into(), added: true }));
     let file_react = json!({ "type": "reaction_added", "reaction": "eyes", "item": { "type": "file", "file": "F1" } });
     assert_eq!(socket::parse_event(&file_react), None);
 }
@@ -543,9 +611,9 @@ async fn live_events_update_the_store() {
     assert_eq!(birdsong_core::text::split_reply(&m.body), (Some("Bob: ship it?"), "late reply"));
     assert_eq!(ctx.cursor("slack.thread.C1.50.000000").as_deref(), Some("53.000000"));
 
-    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "fire".into(), added: true }).await;
+    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "fire".into(), user: "UALICE".into(), added: true }).await;
     assert_eq!(stored(&store, "C1:50.000000").unwrap().reactions, vec!["👀", "🔥"]);
-    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "eyes".into(), added: false }).await;
+    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "eyes".into(), user: "UALICE".into(), added: false }).await;
     assert_eq!(stored(&store, "C1:50.000000").unwrap().reactions, vec!["🔥"]);
 
     let edited = SlackMessage::from_json(&json!({ "user": "UALICE", "ts": "101.000000", "text": "are you there??", "edited": { "ts": "102.0" } })).unwrap();
@@ -673,4 +741,128 @@ async fn a_long_gap_fills_over_several_polls() {
         assert!(!m.read, "gap messages are newer than the old cursor, so unread");
     }
     assert_eq!(ctx.cursor("slack.gap.C1").as_deref(), Some(""));
+}
+
+/// The standard workspace, with `override_` answering first.
+fn workspace_with(override_: impl Fn(&str, &Params) -> Option<Reply> + Send + Sync + 'static) -> impl Fn(&str, &Params) -> Reply + Send + Sync + 'static {
+    let base = workspace();
+    move |method, p| override_(method, p).unwrap_or_else(|| base(method, p))
+}
+
+#[tokio::test]
+async fn reads_in_another_client_are_imported() {
+    let marker = Arc::new(Mutex::new("100.000000".to_string()));
+    let m = marker.clone();
+    let f = fake(workspace_with(move |method, p| {
+        (method == "conversations.info").then(|| ok(json!({ "ok": true, "channel": { "id": p.get("channel"), "last_read": m.lock().clone() } })))
+    }))
+    .await;
+    let (ctx, store) = context();
+    let c = slack(&f);
+    c.run(ctx.clone()).await.unwrap();
+    assert!(!stored(&store, "D1:101.000000").unwrap().read);
+
+    *marker.lock() = "101.000000".into();
+    c.poll_chan(&ctx, "D1").await.unwrap();
+    assert!(stored(&store, "D1:101.000000").unwrap().read, "read in Slack, so read here");
+
+    // Nothing unread: the marker is not asked for again.
+    let asked = f.calls_to("conversations.info").len();
+    c.poll_chan(&ctx, "D1").await.unwrap();
+    assert_eq!(f.calls_to("conversations.info").len(), asked);
+}
+
+#[tokio::test]
+async fn polling_finds_new_replies_in_older_threads() {
+    let now = now_millis() / 1000;
+    let parent = format!("{}.000100", now - 3600);
+    let r1 = format!("{}.000100", now - 3500);
+    let r2 = format!("{}.000100", now - 50);
+    let newer = format!("{}.000100", now - 100);
+    let round = Arc::new(Mutex::new(0));
+    let (rd, p, a, b, n) = (round.clone(), parent.clone(), r1.clone(), r2.clone(), newer.clone());
+    let f = fake(workspace_with(move |method, q| {
+        if q.get("channel").map(String::as_str) != Some("C1") {
+            return None;
+        }
+        let first = *rd.lock() == 0;
+        match method {
+            "conversations.history" if first => Some(ok(json!({ "ok": true, "has_more": false, "messages": [
+                { "type": "message", "user": "UBOB", "ts": p, "text": "plan?", "thread_ts": p, "reply_count": 1, "latest_reply": a }
+            ] }))),
+            "conversations.history" => Some(ok(json!({ "ok": true, "has_more": false, "messages": [
+                { "type": "message", "user": "UBOB", "ts": n, "text": "unrelated" }
+            ] }))),
+            "conversations.replies" => {
+                let mut msgs = vec![
+                    json!({ "type": "message", "user": "UBOB", "ts": p, "text": "plan?", "thread_ts": p, "reply_count": 2, "latest_reply": if first { a.clone() } else { b.clone() } }),
+                    json!({ "type": "message", "user": "UALICE", "ts": a, "text": "draft one", "thread_ts": p }),
+                ];
+                if !first {
+                    msgs.push(json!({ "type": "message", "user": "UALICE", "ts": b, "text": "draft two", "thread_ts": p }));
+                }
+                Some(ok(json!({ "ok": true, "has_more": false, "messages": msgs })))
+            }
+            _ => None,
+        }
+    }))
+    .await;
+    let (ctx, store) = context();
+    let c = slack(&f);
+    c.run(ctx.clone()).await.unwrap();
+    assert!(stored(&store, &format!("C1:{r1}")).is_some());
+
+    // The parent is no longer on the newest page, but its thread got a reply.
+    *round.lock() = 1;
+    c.poll_chan(&ctx, "C1").await.unwrap();
+    let late = stored(&store, &format!("C1:{r2}")).expect("the new reply in the older thread is found");
+    assert_eq!(birdsong_core::text::split_reply(&late.body), (Some("Bob: plan?"), "draft two"));
+    assert!(!late.read);
+    let last = f.calls_to("conversations.replies").pop().unwrap();
+    assert_eq!(last.get("oldest"), Some(&r1), "only replies after the thread cursor are asked for");
+    assert_eq!(ctx.cursor(&format!("slack.thread.C1.{parent}")), Some(r2));
+}
+
+#[tokio::test]
+async fn own_reaction_echo_is_not_counted_twice() {
+    let f = fake(workspace()).await;
+    let (ctx, store) = context();
+    let c = slack(&f);
+    c.run(ctx.clone()).await.unwrap();
+    *c.inner.socket_live.lock() = true;
+    *c.inner.ctx.lock() = Some(ctx.clone());
+
+    let general = conversation(&store, "C1");
+    let parent = stored(&store, "C1:50.000000").unwrap();
+    c.react(&general, &parent, "👍").await.unwrap();
+    // The engine stores the reaction after the connector sent it.
+    let mut r = parent.reactions.clone();
+    r.push("👍".into());
+    store.set_reactions("slack-acme", "C1:50.000000", &r).unwrap();
+
+    // Slack echoes it over the socket: no second 👍.
+    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "+1".into(), user: "UME".into(), added: true }).await;
+    assert_eq!(stored(&store, "C1:50.000000").unwrap().reactions, vec!["👀", "👍"]);
+    // Someone else adds the same one: that one counts.
+    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "+1".into(), user: "UALICE".into(), added: true }).await;
+    assert_eq!(stored(&store, "C1:50.000000").unwrap().reactions, vec!["👀", "👍", "👍"]);
+    // The user's own reaction from another Slack client also counts.
+    c.apply_event(&ctx, Event::Reaction { channel: "C1".into(), ts: "50.000000".into(), name: "fire".into(), user: "UME".into(), added: true }).await;
+    assert_eq!(stored(&store, "C1:50.000000").unwrap().reactions, vec!["👀", "👍", "👍", "🔥"]);
+}
+
+#[tokio::test]
+async fn reconnect_catch_up_reads_only_recent_conversations() {
+    let f = fake(workspace()).await;
+    let (ctx, _store) = context();
+    let c = slack(&f);
+    c.run(ctx.clone()).await.unwrap();
+    // D1 is a DM; C1's newest message is from 1970, far outside the window.
+    let before_d1 = f.calls_to("conversations.history").iter().filter(|p| p.get("channel").map(String::as_str) == Some("D1")).count();
+    let before_c1 = f.calls_to("conversations.history").iter().filter(|p| p.get("channel").map(String::as_str) == Some("C1")).count();
+    c.catch_up(&ctx).await.unwrap();
+    let calls = f.calls_to("conversations.history");
+    assert_eq!(calls.iter().filter(|p| p.get("channel").map(String::as_str) == Some("D1")).count(), before_d1 + 1);
+    assert_eq!(calls.iter().filter(|p| p.get("channel").map(String::as_str) == Some("C1")).count(), before_c1, "the quiet channel waits for the safety pass");
+    assert_eq!(ctx.cursor("slack.ts.D1").as_deref(), Some("101.000000"), "cursors are kept");
 }

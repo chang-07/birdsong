@@ -46,6 +46,8 @@ const USER_FIX_WAIT: Duration = Duration::from_secs(10 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// Longest wait honoured from a `Retry-After`, so a bad header cannot stall the account.
 const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(60 * 60);
+/// Stored messages looked at when the chat's read time is imported.
+const READ_TAIL: i64 = 100;
 
 pub fn connector(config: &AccountConfig) -> anyhow::Result<Arc<dyn birdsong_core::Connector>> {
     connector_with_secrets(config, birdsong_mail::credentials::core_secrets())
@@ -174,6 +176,9 @@ impl TeamsConnector {
             if old_title.is_some_and(|t| t != title) {
                 ctx.rename(&chat.id, &title);
             }
+            // A read in another client moves only the viewpoint, not the
+            // chat's activity, so this runs for quiet chats too.
+            self.import_read(ctx, chat);
             if known {
                 continue;
             }
@@ -294,6 +299,19 @@ impl TeamsConnector {
             ctx.redact(&id);
         }
         Ok(())
+    }
+
+    /// Marks stored messages read up to the chat's `viewpoint` read time.
+    fn import_read(&self, ctx: &Context, chat: &Chat) {
+        let Some(until) = chat.read_until() else { return };
+        let Ok(Some(conv)) = ctx.store.conversation_by_external(&self.account.id, &chat.id) else { return };
+        if conv.unread_count == 0 {
+            return;
+        }
+        let Ok(Some((_, messages))) = ctx.store.conversation_tail(&conv.id, READ_TAIL) else { return };
+        for m in messages.iter().filter(|m| !m.read && !m.outbound && m.sent_at <= until) {
+            ctx.set_read(&m.external_id, true);
+        }
     }
 
     fn chat_for(&self, conversation: &Conversation) -> Chat {

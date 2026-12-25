@@ -66,6 +66,14 @@ pub fn problem(e: &InvocationError) -> Problem {
     }
 }
 
+/// The seconds of a flood wait, when `e` is one.
+pub fn flood_wait(e: &InvocationError) -> Option<u32> {
+    match e {
+        InvocationError::Rpc(rpc) => super::map::flood_wait_secs(rpc.code, &rpc.name, rpc.value),
+        _ => None,
+    }
+}
+
 pub fn explain(e: &InvocationError) -> String {
     match problem(e) {
         Problem::SignedOut(s) | Problem::Other(s) => s,

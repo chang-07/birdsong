@@ -157,6 +157,21 @@ pub fn to_incoming(m: &ChatMessage, view: &SpaceView<'_>) -> Option<IncomingMess
     })
 }
 
+/// The new text of an edited message, or `None` when the message was never
+/// edited, is deleted, or has no text to show.
+pub fn edited_body(m: &ChatMessage) -> Option<String> {
+    if m.name.is_empty() || m.delete_time.is_some() || m.last_update_time.is_none() {
+        return None;
+    }
+    let body = body_of(m);
+    (!body.trim().is_empty()).then_some(body)
+}
+
+/// External ids of unread inbound messages sent at or before `last_read`.
+pub fn read_up_to(unread: &[(String, Millis)], last_read: Millis) -> Vec<String> {
+    unread.iter().filter(|(_, at)| *at <= last_read).map(|(id, _)| id.clone()).collect()
+}
+
 /// The time to resume from: the newest create time in the batch.
 pub fn newest_time(messages: &[ChatMessage]) -> Option<String> {
     messages

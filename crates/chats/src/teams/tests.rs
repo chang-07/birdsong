@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+use ::core::prelude::v1::test;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -699,4 +700,64 @@ async fn a_long_gap_fills_over_several_rounds() {
     teams.sync(&ctx).await.unwrap();
     assert_eq!(stored(&store, CHAT).len(), 300);
     assert_eq!(ctx.cursor(&gap_key(CHAT)).as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn a_post_is_not_retried_on_503_but_a_get_is() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let g = gets.clone();
+    let server = fake(move |req, _| {
+        if req.method == "POST" {
+            return Reply { status: 503, headers: vec![("Retry-After", "0".into())], body: r#"{"error":{"code":"ServiceUnavailable"}}"#.into() };
+        }
+        if g.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Reply { status: 503, headers: vec![("Retry-After", "0".into())], body: "{}".into() };
+        }
+        ok(me_json())
+    })
+    .await;
+    let client = graph(&server.base);
+    let err = client.post(&format!("chats/{CHAT}/messages"), &json!({"body": {"content": "hi"}})).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<GraphError>().map(|e| e.status), Some(503));
+    assert_eq!(server.requests().iter().filter(|r| r.method == "POST").count(), 1, "a 503 POST may have run; no second send");
+
+    let me: Me = client.get("me", &[]).await.unwrap();
+    assert_eq!(me.id, ME);
+    assert_eq!(gets.load(Ordering::SeqCst), 2, "a GET is safe to send again");
+
+    assert!(graph::retryable(&reqwest::Method::POST, reqwest::StatusCode::TOO_MANY_REQUESTS));
+    assert!(!graph::retryable(&reqwest::Method::POST, reqwest::StatusCode::GATEWAY_TIMEOUT));
+    assert!(graph::retryable(&reqwest::Method::GET, reqwest::StatusCode::GATEWAY_TIMEOUT));
+}
+
+#[tokio::test]
+async fn reads_in_another_client_are_imported() {
+    let read_until = Arc::new(parking_lot::Mutex::new("2026-12-01T09:00:00Z".to_string()));
+    let r = read_until.clone();
+    let server = fake(move |req, _| {
+        if req.target.starts_with("/v1.0/me?") {
+            return ok(me_json());
+        }
+        if req.target.starts_with("/v1.0/me/chats") {
+            let mut chat = chat_json(CHAT, "2026-12-01T10:00:00Z");
+            chat["viewpoint"]["lastMessageReadDateTime"] = json!(r.lock().clone());
+            return ok(json!({"value": [chat]}));
+        }
+        if req.method == "GET" && req.target.starts_with(&format!("/v1.0/chats/{CHAT}/messages")) {
+            return ok(json!({"value": [message_json("1", "user-ada", "Ada Lovelace", "2026-12-01T10:00:00Z", "<p>Lunch?</p>")]}));
+        }
+        Reply { status: 404, headers: vec![], body: "{}".into() }
+    })
+    .await;
+    let (ctx, store, _rx) = context();
+    let teams = TeamsConnector::with_interval(account(), graph(&server.base), std::time::Duration::ZERO);
+    teams.sync(&ctx).await.unwrap();
+    assert!(!stored(&store, CHAT)[0].read);
+
+    // Read in Teams: only the viewpoint moves, the chat's activity does not.
+    *read_until.lock() = "2026-12-01T10:05:00Z".into();
+    let before = server.requests().len();
+    teams.sync(&ctx).await.unwrap();
+    assert!(stored(&store, CHAT)[0].read);
+    assert!(server.requests()[before..].iter().all(|r| !r.target.contains("/messages")), "no message read is needed");
 }
