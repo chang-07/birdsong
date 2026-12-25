@@ -548,14 +548,16 @@ impl CalendarView {
 fn pill(id: &'static str, label: &'static str, filled: bool, t: &Theme) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(14.))
-        .py(px(6.))
-        .rounded_full()
+        .h(px(28.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
         .border_1()
         .border_color(t.border)
-        .text_size(px(13.5))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(if filled { t.text } else { t.text2 })
-        .when(filled, |d| d.bg(t.selected))
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
         .child(label)
@@ -564,12 +566,12 @@ fn pill(id: &'static str, label: &'static str, filled: bool, t: &Theme) -> State
 fn icon_button(id: &'static str, glyph: &'static str, help: &'static str, t: &Theme) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(30.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
-        .text_size(px(17.))
+        .rounded(px(6.))
+        .text_size(px(16.))
         .text_color(t.text3)
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
@@ -637,17 +639,46 @@ fn letter_badge(letter: &'static str, t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn event_chip(id: SharedString, e: &Event, compact: bool, join: Option<JoinLink>, t: &Theme) -> Stateful<Div> {
-    let tip = format!("{}\n{}", e.title, e.calendar);
+/// How much text an event block has room for. A block shows only whole lines: a
+/// line that does not fit is left out, never cut through the middle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChipFit {
+    /// One line: the title, cut short with an ellipsis.
+    Line,
+    /// The title on one line and the time under it.
+    TitleAndTime,
+    /// A title of up to two lines and the time under it.
+    Full,
+}
+
+impl ChipFit {
+    /// `height` is the block's height in points; `lanes` is how many events share its
+    /// day column. In a shared column a long word would break across lines, so the
+    /// title stays on one line there.
+    fn for_block(height: f32, lanes: usize) -> Self {
+        // Two lines need 4 + 16 + 1 + 15 + 4 points of padding and text, plus the border.
+        if height < 44. {
+            Self::Line
+        } else if height < 68. || lanes > 1 {
+            Self::TitleAndTime
+        } else {
+            Self::Full
+        }
+    }
+}
+
+fn event_chip(id: SharedString, e: &Event, fit: ChipFit, join: Option<JoinLink>, t: &Theme) -> Stateful<Div> {
+    let tip = format!("{}\n{}\n{}", e.title, chip_subtitle(e), e.calendar);
+    let compact = fit == ChipFit::Line;
     div()
         .id(id)
         .size_full()
         .px(px(7.))
-        .py(px(if compact { 2. } else { 5. }))
-        .rounded(px(7.))
-        .bg(tint(&e.color_hex, 0.22))
+        .py(px(if compact { 2. } else { 4. }))
+        .rounded(px(6.))
+        .bg(tint(&e.color_hex, if t.dark { 0.16 } else { 0.10 }))
         .border_1()
-        .border_color(tint(&e.color_hex, 0.45))
+        .border_color(tint(&e.color_hex, if t.dark { 0.38 } else { 0.34 }))
         .overflow_hidden()
         .flex()
         .flex_col()
@@ -655,14 +686,15 @@ fn event_chip(id: SharedString, e: &Event, compact: bool, join: Option<JoinLink>
         .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
         .child(
             div()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text)
-                .when(compact, |d| d.truncate())
-                .when(!compact, |d| d.line_clamp(2))
+                .line_height(px(15.))
+                .when(fit != ChipFit::Full, |d| d.truncate())
+                .when(fit == ChipFit::Full, |d| d.line_clamp(2))
                 .child(e.title.clone()),
         )
-        .when(!compact, |d| d.child(div().text_size(px(11.5)).text_color(t.text2).truncate().child(chip_subtitle(e))))
+        .when(!compact, |d| d.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(t.text3).truncate().child(chip_subtitle(e))))
         .when_some(join, |d, link| {
             d.cursor_pointer().on_click(move |_, _, cx| cx.open_url(&link.url))
         })
@@ -796,15 +828,17 @@ impl CalendarView {
         });
         div()
             .flex_none()
-            .h(px(56.))
-            .pl(px(if sidebar_hidden { 84. } else { 20. }))
-            .pr(px(20.))
+            .h(px(48.))
+            .pl(px(if sidebar_hidden { 76. } else { 20. }))
+            .pr(px(8.))
+            .border_b_1()
+            .border_color(t.divider)
             .flex()
             .items_center()
             .gap(px(10.))
             .window_control_area(WindowControlArea::Drag)
-            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(month_title(self.week_start)))
-            .child(div().text_size(px(14.)).text_color(t.text3).child(range_title(self.week_start)))
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(month_title(self.week_start)))
+            .child(div().text_size(px(12.)).text_color(t.text3).child(range_title(self.week_start)))
             .child(div().flex_1())
             .when(self.linking, |d| d.child(Spinner::new().small().color(t.text3)))
             .when(!errors.is_empty(), |d| {
@@ -841,32 +875,32 @@ impl CalendarView {
 
     fn render_day_headers(&self, t: &Theme) -> impl IntoElement {
         let now = today();
-        div().flex_none().flex().pb(px(8.)).child(div().w(px(GUTTER)).flex_none()).children(week_days(self.week_start).into_iter().map(
+        div().flex_none().flex().border_b_1().border_color(t.divider).child(div().w(px(GUTTER)).flex_none()).children(week_days(self.week_start).into_iter().map(
             |day| {
                 let is_today = day == now;
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h(px(40.))
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap(px(4.))
+                    .justify_center()
+                    .gap(px(6.))
+                    .border_l_1()
+                    .border_color(t.divider)
+                    .text_size(px(12.))
+                    .child(div().text_color(if is_today { t.text } else { t.text3 }).child(day.format("%a").to_string()))
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text3)
-                            .child(day.format("%a").to_string().to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .size(px(32.))
-                            .rounded_full()
+                            .min_w(px(22.))
+                            .h(px(22.))
+                            .px(px(4.))
+                            .rounded(px(11.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(17.))
-                            .when(is_today, |d| d.bg(t.primary).text_color(t.primary_fg).font_weight(FontWeight::BOLD))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(is_today, |d| d.bg(t.primary).text_color(t.primary_fg))
                             .when(!is_today, |d| d.text_color(t.text))
                             .child(day.day().to_string()),
                     )
@@ -900,7 +934,7 @@ impl CalendarView {
                     let (start, end) = day_bounds(day);
                     div().flex_1().min_w_0().px(px(2.)).flex().flex_col().gap(px(3.)).children(
                         self.events.iter().enumerate().filter(|(_, e)| all_day_on(e, start, end)).map(|(i, e)| {
-                            div().h(px(20.)).child(event_chip(format!("allday-{d}-{i}").into(), e, true, join_link(e), t))
+                            div().h(px(20.)).child(event_chip(format!("allday-{d}-{i}").into(), e, ChipFit::Line, join_link(e), t))
                         }),
                     )
                 }))
@@ -916,8 +950,8 @@ impl CalendarView {
                 .absolute()
                 .top(px(h as f32 * HOUR_HEIGHT - 7.))
                 .right(px(8.))
-                .text_size(px(11.))
-                .text_color(t.text3)
+                .text_size(px(10.5))
+                .text_color(t.text4)
                 .child(hour_label(h))
         }));
         let columns = week_days(self.week_start).into_iter().enumerate().map(|(d, day)| {
@@ -933,8 +967,8 @@ impl CalendarView {
                     .h(px(8.))
                     .flex()
                     .items_center()
-                    .child(div().size(px(8.)).flex_none().rounded_full().bg(t.destructive))
-                    .child(div().flex_1().h(px(1.5)).bg(t.destructive))
+                    .child(div().size(px(8.)).flex_none().rounded_full().bg(t.accent))
+                    .child(div().flex_1().h(px(2.)).bg(t.accent))
             });
             let mut weekend = t.hover;
             weekend.a *= 0.6;
@@ -963,7 +997,7 @@ impl CalendarView {
                             .child(event_chip(
                                 format!("event-{d}-{}", p.index).into(),
                                 e,
-                                p.height < 40.,
+                                ChipFit::for_block(p.height - 2., p.lanes),
                                 join_link(e),
                                 t,
                             )),
@@ -984,15 +1018,14 @@ impl CalendarView {
             .h_full()
             .flex()
             .flex_col()
-            .bg(t.sidebar)
             .border_l_1()
             .border_color(t.divider)
             .child(
                 div()
                     .px(px(18.))
-                    .pt(px(18.))
-                    .pb(px(10.))
-                    .text_size(px(15.))
+                    .pt(px(16.))
+                    .pb(px(8.))
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
                     .child("Coming up"),
@@ -1009,17 +1042,17 @@ impl CalendarView {
                         div()
                             .id(group.clone())
                             .group(group.clone())
-                            .px(px(10.))
-                            .py(px(8.))
+                            .px(px(8.))
+                            .py(px(6.))
                             .flex()
                             .items_start()
                             .gap(px(10.))
-                            .rounded(px(10.))
+                            .rounded(px(8.))
                             .hover(|s| s.bg(t.hover))
                             .cursor_pointer()
                             .tooltip(|w, cx| Tooltip::new("Ask the assistant about this event").build(w, cx))
                             .on_click(cx.listener(move |v, _, _, cx| v.ask(prompt.clone(), cx)))
-                            .child(div().mt(px(6.)).size(px(8.)).flex_none().rounded_full().bg(hex(&e.color_hex)))
+                            .child(div().mt(px(5.)).size(px(8.)).flex_none().rounded_full().bg(hex(&e.color_hex)))
                             .child(
                                 div()
                                     .flex_1()
@@ -1029,13 +1062,12 @@ impl CalendarView {
                                     .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(t.text)
                                             .line_clamp(2)
                                             .child(e.title.clone()),
                                     )
-                                    .child(div().text_size(px(12.5)).text_color(t.text3).truncate().child(agenda_subtitle(&e, now))),
+                                    .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(agenda_subtitle(&e, now))),
                             )
                             .when_some(join, |d, link| {
                                 let url = link.url.clone();
@@ -1044,12 +1076,15 @@ impl CalendarView {
                                     div()
                                         .id(SharedString::from(format!("join-{i}")))
                                         .flex_none()
-                                        .mt(px(1.))
-                                        .px(px(10.))
-                                        .py(px(3.))
-                                        .rounded_full()
-                                        .bg(t.primary)
-                                        .text_color(t.primary_fg)
+                                        .h(px(24.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_color(t.text2)
+                                        .hover(|s| s.bg(t.hover))
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .cursor_pointer()
@@ -1081,7 +1116,8 @@ impl CalendarView {
             let max = self.scroll.max_offset().y;
             if self.scroll.bounds().size.height > px(0.) {
                 if max > px(0.) {
-                    self.scroll.set_offset(point(px(0.), -px(8. * HOUR_HEIGHT).min(max)));
+                    // Stop a little above 8 AM so its hour label, drawn 7 points above the line, is not cut off.
+                    self.scroll.set_offset(point(px(0.), -px(8. * HOUR_HEIGHT - 12.).min(max)));
                 }
                 self.scrolled = true;
             } else {
@@ -1153,6 +1189,16 @@ mod tests {
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    #[test]
+    fn event_blocks_show_only_whole_lines() {
+        use super::ChipFit;
+        assert!(ChipFit::for_block(0.5 * HOUR_HEIGHT - 2., 1) == ChipFit::Line);
+        assert!(ChipFit::for_block(0.75 * HOUR_HEIGHT - 2., 1) == ChipFit::Line);
+        assert!(ChipFit::for_block(HOUR_HEIGHT - 2., 1) == ChipFit::TitleAndTime);
+        assert!(ChipFit::for_block(1.5 * HOUR_HEIGHT - 2., 1) == ChipFit::Full);
+        assert!(ChipFit::for_block(1.5 * HOUR_HEIGHT - 2., 2) == ChipFit::TitleAndTime);
     }
 
     #[test]

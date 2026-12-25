@@ -959,6 +959,30 @@ async fn edits_and_redactions_require_the_original_sender() {
     assert!(messages(&store, "acct-authz", room).iter().all(|m| m.reactions.is_empty()));
 }
 
+#[tokio::test]
+async fn beeper_mxc_attachments_come_through_its_local_api() {
+    home();
+    let m = mock(Arc::new(|r: &Req| {
+        if r.path == "/v1/assets/serve?url=mxc%3A%2F%2Flocal.beeper.com%2Fme_pic" {
+            return (200, vec![], b"picture".to_vec());
+        }
+        (404, vec![], vec![])
+    }))
+    .await;
+    beeper::BeeperClient::new(&m.base, "btok").serve_media();
+    let att = birdsong_core::Attachment {
+        filename: "pic.png".into(),
+        mime_type: "image/png".into(),
+        url: Some("mxc://local.beeper.com/me_pic".into()),
+        ..Default::default()
+    };
+    let path = media::fetch_with(&att, Some("matrix-token")).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"picture");
+    assert_eq!(media::cached_path(&att), Some(path));
+    let log = m.log.lock().clone();
+    assert_eq!(log[0].headers.get("authorization").map(String::as_str), Some("Bearer btok"), "Beeper gets its own token");
+}
+
 #[cfg(target_os = "macos")]
 fn quarantine_attr(path: &std::path::Path) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;

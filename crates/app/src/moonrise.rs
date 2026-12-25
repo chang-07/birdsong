@@ -270,8 +270,8 @@ fn paint_birds(window: &mut Window, bounds: Bounds<Pixels>, sky: &Sky, time: f64
 
 /// The accent, or a cool blue and teal pair for Mono.
 fn field_colors(theme: &Theme) -> [Hsla; 3] {
-    let mono = theme.primary == theme.text || (theme.primary.s < 0.1);
-    let main = if mono { hex(if theme.dark { 0x3B6FD8 } else { 0x7FA7F0 }) } else { theme.primary };
+    let mono = theme.accent == theme.text || theme.accent.s < 0.1;
+    let main = if mono { hex(if theme.dark { 0x3B6FD8 } else { 0x7FA7F0 }) } else { theme.accent };
     let second = Hsla { h: (main.h + 0.08).fract(), ..main };
     let third = Hsla { h: (main.h + 0.92).fract(), ..main };
     [main, second, third]

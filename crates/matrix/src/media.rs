@@ -26,6 +26,29 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
+/// Beeper Desktop's local API, as (base URL, token). Its `mxc://` attachments exist only
+/// behind that API, which downloads and decrypts them on request.
+static BEEPER: RwLock<Option<(String, String)>> = RwLock::new(None);
+
+pub(crate) fn set_beeper(base_url: &str, token: &str) {
+    *BEEPER.write() = Some((base_url.to_string(), token.to_string()));
+}
+
+/// Where to download `url` from, and the token to send if it is not the caller's.
+fn source(url: &str) -> anyhow::Result<(Url, Option<String>)> {
+    let parsed = Url::parse(url)?;
+    match parsed.scheme() {
+        "http" | "https" => Ok((parsed, None)),
+        "mxc" | "localmxc" => {
+            let (base, token) = BEEPER.read().clone().ok_or_else(|| anyhow::anyhow!("Beeper is not connected"))?;
+            let mut serve = Url::parse(&format!("{base}/v1/assets/serve"))?;
+            serve.query_pairs_mut().append_pair("url", url);
+            Ok((serve, Some(token)))
+        }
+        _ => anyhow::bail!("unsupported attachment URL"),
+    }
+}
+
 pub fn set_token(host: &str, token: &str) {
     TOKENS.write().insert(host.to_string(), token.to_string());
 }
@@ -163,11 +186,8 @@ pub async fn fetch_with(att: &Attachment, bearer: Option<&str>) -> anyhow::Resul
     if file.is_file() {
         return Ok(file);
     }
-    let url = Url::parse(url_str)?;
-    if !matches!(url.scheme(), "http" | "https") {
-        anyhow::bail!("unsupported attachment URL");
-    }
-    let bearer = bearer.map(str::to_string).or_else(|| url.host_str().and_then(token_for));
+    let (url, own) = source(url_str)?;
+    let bearer = own.or_else(|| bearer.map(str::to_string)).or_else(|| url.host_str().and_then(token_for));
     let result = download(url, bearer.as_deref()).await;
     INFLIGHT.lock().remove(url_str);
     let raw = match result {

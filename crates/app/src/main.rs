@@ -37,8 +37,7 @@ mod shortcuts;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod sources;
-mod spaces;
-mod spaces_ui;
+mod views;
 mod theme;
 mod workspace;
 mod zoom;
@@ -212,7 +211,6 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         shortcuts::bind_keys(cx);
         settings::bind_keys(cx);
-        spaces_ui::bind_keys(cx);
         cx.set_menus(vec![Menu {
             name: "Birdsong".into(),
             items: vec![
@@ -232,9 +230,13 @@ fn main() {
                 MenuItem::action("Zoom Out", keymap::ZoomOut),
                 MenuItem::action("Actual Size", keymap::ActualSize),
                 MenuItem::separator(),
-                MenuItem::action("Next Workspace", keymap::NextSpace),
-                MenuItem::action("Previous Workspace", keymap::PrevSpace),
-                MenuItem::action("Edit Workspaces…", keymap::EditSpaces),
+                MenuItem::action("Inbox", workspace::GoInbox),
+                MenuItem::action("Chats", workspace::GoChats),
+                MenuItem::action("Mail", workspace::GoMail),
+                MenuItem::action("Birdsong Assistant", keymap::GoAssistant),
+                MenuItem::action("Drafts to Approve", workspace::OpenApprovals),
+                MenuItem::action("Archive", workspace::ShowArchived),
+                MenuItem::action("Calendar", workspace::GoCalendar),
             ],
             disabled: false,
         }]);

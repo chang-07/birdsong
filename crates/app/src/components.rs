@@ -92,9 +92,9 @@ pub mod chat {
     use crate::theme::Theme;
     use crate::zoom::px;
 
-    pub const TEXT: f32 = 14.;
-    pub const LINE: f32 = 20.;
-    pub const RADIUS: f32 = 18.;
+    pub const TEXT: f32 = 13.5;
+    pub const LINE: f32 = 19.5;
+    pub const RADIUS: f32 = 16.;
     /// The corner of the last bubble in a run, on the sender's side.
     pub const TAIL: f32 = 6.;
     pub const COMPOSER_RADIUS: f32 = 20.;
@@ -104,7 +104,7 @@ pub mod chat {
     pub fn bubble(t: &Theme, out: bool, tail: bool) -> Div {
         div()
             .px(px(12.))
-            .py(px(8.))
+            .py(px(7.))
             .rounded(px(RADIUS))
             .when(tail && out, |d| d.rounded_br(px(TAIL)))
             .when(tail && !out, |d| d.rounded_bl(px(TAIL)))

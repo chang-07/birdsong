@@ -36,7 +36,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(400).await;
         if std::env::var_os("BIRDSONG_BACKDROP_SHEET").is_some() {
             let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
-            model.update(cx, |m, cx| m.show_space_at(1, cx));
+            model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
             wait(500).await;
             let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
             if let Some(id) = first {
@@ -82,13 +82,19 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             cx.update(|cx| cx.quit());
             return;
         }
-        if std::env::var_os("BIRDSONG_WORKSPACE_SCENES").is_some() {
-            workspace_scenes(&dir, window, &model, cx).await;
-            cx.update(|cx| cx.quit());
-            return;
-        }
         shot("1-inbox", cx);
-        model.update(cx, |m, cx| m.show_space_at(1, cx));
+        // Open the first unread conversation: once read, it stays listed while open.
+        let first_unread = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
+        if let Some(id) = first_unread {
+            model.update(cx, |m, cx| m.select(&id, cx));
+            wait(500).await;
+            model.update(cx, |m, _| m.mark_read_if_needed());
+            wait(900).await;
+            refresh(cx);
+            wait(200).await;
+            shot("1-inbox-open", cx);
+        }
+        model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
         wait(500).await;
         let first_chat = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
         if let Some(id) = first_chat.clone() {
@@ -199,7 +205,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
             }
         });
         wait(300).await;
-        model.update(cx, |m, cx| m.show_space_at(2, cx));
+        model.update(cx, |m, cx| m.show_view(crate::views::View::Mail, cx));
         wait(500).await;
         let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
         if let Some(id) = first {
@@ -209,6 +215,15 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("3-mail", cx);
+        // Mail whose HTML is built from layout tables.
+        let invoice = model.read_with(cx, |m, _| m.items.iter().find(|i| i.conversation.title.contains("2941")).map(|i| i.conversation.id.clone()));
+        if let Some(id) = invoice {
+            model.update(cx, |m, cx| m.select(&id, cx));
+        }
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("3-mail-html", cx);
         let _ = window.update(cx, |_, w, cx| ws.update(cx, |ws, cx| ws.toggle_palette_for_snapshot(w, cx)));
         wait(400).await;
         shot("4-palette", cx);
@@ -218,7 +233,19 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(200).await;
         shot("5-search", cx);
+        model.update(cx, |m, cx| m.set_search("zzqx".into(), cx));
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("5-search-empty", cx);
         model.update(cx, |m, cx| m.set_search(String::new(), cx));
+        model.update(cx, |m, cx| m.set_filter(birdsong_core::FeedFilter::Archived, cx));
+        wait(500).await;
+        refresh(cx);
+        wait(200).await;
+        shot("5-archive-empty", cx);
+        model.update(cx, |m, cx| m.set_filter(birdsong_core::FeedFilter::All, cx));
+        wait(300).await;
         model.update(cx, |m, cx| {
             if let Some(c) = m.items.first().map(|i| i.conversation.clone()) {
                 let _ = m.engine.store.enqueue_draft(&birdsong_core::outbox::Draft {
@@ -256,7 +283,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         shot("7-calendar", cx);
         model.update(cx, |m, cx| {
             m.set_search(String::new(), cx);
-            m.show_space_at(1, cx);
+            m.show_view(crate::views::View::Chats, cx);
         });
         wait(500).await;
         media_scenes(&dir, window, &model, cx).await;
@@ -281,7 +308,7 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         refresh(cx);
         wait(300).await;
         shot("10-assistant", cx);
-        model.update(cx, |m, cx| m.show_space_at(1, cx));
+        model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
         wait(500).await;
         let first = model.read_with(cx, |m, _| m.items.first().map(|i| i.conversation.id.clone()));
         if let Some(id) = first {
@@ -299,6 +326,27 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
         wait(300).await;
         shot("12-assistant-home-dark", cx);
         let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
+        // Read everything: Inbox empties, while Chats and Mail still list it all.
+        model.update(cx, |m, cx| {
+            let ids: Vec<String> = m.store.feed(&birdsong_core::FeedQuery { filter: birdsong_core::FeedFilter::Unread, limit: 1000, ..Default::default() })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| i.conversation.id)
+                .collect();
+            for id in ids {
+                let _ = m.store.mark_read(&id, true);
+            }
+            m.show_view(crate::views::View::Inbox, cx);
+        });
+        wait(700).await;
+        refresh(cx);
+        wait(200).await;
+        shot("15-inbox-empty", cx);
+        model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
+        wait(600).await;
+        refresh(cx);
+        wait(200).await;
+        shot("16-chats-all-read", cx);
         settings_scenes(window, &model, &shot, cx).await;
         crate::accounts::snapshot_scenes(window, &ws, &model, &shot, cx).await;
         cx.update(|cx| cx.quit());
@@ -342,7 +390,7 @@ async fn settings_scenes(window: AnyWindowHandle, model: &Entity<Model>, shot: &
         shot(name, cx);
     }
     cx.update(crate::settings::close);
-    model.update(cx, |m, cx| m.show_space_at(1, cx));
+    model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
     wait(400).await;
     let themes = [
         ("19-theme-graphite-blue", with_accent(dark(DarkTheme::Graphite), Accent::Blue)),
@@ -456,7 +504,7 @@ async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut Asyn
     ];
     for phase in ["list", "composer"] {
         if phase == "composer" {
-            model.update(cx, |m, cx| m.show_space_at(1, cx));
+            model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
             wait(400).await;
             let second = model.read_with(cx, |m, _| m.items.get(1).map(|i| i.conversation.id.clone()));
             if let Some(id) = second {
@@ -480,66 +528,6 @@ async fn key_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut Asyn
             wait(100).await;
         }
     }
-}
-
-async fn workspace_scenes(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
-    let exec = cx.background_executor().clone();
-    let wait = |ms| exec.timer(Duration::from_millis(ms));
-    let report = |label: &str, cx: &mut AsyncApp| {
-        let (active, selected, items) = model.read_with(cx, |m, _| (m.spaces.active_id().to_string(), m.selected.clone().unwrap_or_default(), m.items.len()));
-        eprintln!("SPACES {label}: active={active} selected={selected} items={items}");
-    };
-    capture(dir, "ws-1-inbox", window, cx);
-    report("launch", cx);
-    let mut chats_pick = None;
-    for (stroke, name) in [("ctrl-2", "ws-2-chats"), ("ctrl-right", "ws-3-mail"), ("ctrl-right", "ws-wrap-inbox"), ("ctrl-left", "ws-wrap-mail"), ("ctrl-2", "")] {
-        probe_key(window, stroke, cx);
-        wait(600).await;
-        report(stroke, cx);
-        if name == "ws-2-chats" {
-            chats_pick = model.read_with(cx, |m, _| m.items.get(1).map(|i| i.conversation.id.clone()));
-            if let Some(id) = chats_pick.clone() {
-                model.update(cx, |m, cx| m.select(&id, cx));
-                wait(300).await;
-            }
-        }
-        if !name.is_empty() && !name.contains("wrap") {
-            capture(dir, name, window, cx);
-        }
-    }
-    let remembered = model.read_with(cx, |m, _| m.selected.clone());
-    eprintln!("SPACES chats selection remembered: {}", remembered.is_some() && remembered == chats_pick);
-    model.update(cx, |m, cx| {
-        m.edit_spaces(cx, |s| {
-            let id = s.add("Work", crate::spaces::Members::Accounts { ids: vec!["demo-chat".into()] });
-            s.move_by(&id, -2);
-            true
-        })
-    });
-    probe_key(window, "ctrl-2", cx);
-    wait(600).await;
-    report("custom", cx);
-    capture(dir, "ws-4-custom", window, cx);
-    let active = model.read_with(cx, |m, _| m.spaces.active_id().to_string());
-    cx.update(|cx| crate::spaces_ui::open(model, Some(active), cx));
-    wait(500).await;
-    capture(dir, "ws-5-sheet", window, cx);
-    let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::dark(), w, cx));
-    wait(300).await;
-    capture(dir, "ws-6-sheet-dark", window, cx);
-    cx.update(crate::spaces_ui::close);
-    wait(300).await;
-    capture(dir, "ws-7-switcher-dark", window, cx);
-    let _ = window.update(cx, |_, w, cx| crate::apply_theme(Theme::light(), w, cx));
-    cx.update(crate::shortcuts::open);
-    wait(400).await;
-    capture(dir, "ws-8-shortcuts", window, cx);
-    cx.update(crate::shortcuts::close);
-    probe_key(window, "cmd-k", cx);
-    wait(400).await;
-    capture(dir, "ws-9-palette", window, cx);
-    probe_key(window, "escape", cx);
-    wait(200).await;
 }
 
 async fn click_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
@@ -572,7 +560,7 @@ async fn click_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
             );
         });
     };
-    model.update(cx, |m, cx| m.show_space_at(1, cx));
+    model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
     wait(600).await;
     report("launch", cx);
     for (label, y) in [("click row 2", 170.), ("click row 1", 112.), ("click row 1 again", 112.)] {
@@ -600,7 +588,7 @@ async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
     let exec = cx.background_executor().clone();
     let wait = |ms| exec.timer(Duration::from_millis(ms));
     cx.update(|_| crate::agent::force_for_probe());
-    model.update(cx, |m, cx| m.show_space_at(1, cx));
+    model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
     wait(600).await;
     let target = model.read_with(cx, |m, _| {
         m.items.iter().find(|i| {
@@ -646,7 +634,7 @@ async fn agent_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
 async fn reply_probe(dir: &std::path::Path, window: AnyWindowHandle, model: &Entity<Model>, cx: &mut AsyncApp) {
     let exec = cx.background_executor().clone();
     let wait = |ms| exec.timer(Duration::from_millis(ms));
-    model.update(cx, |m, cx| m.show_space_at(1, cx));
+    model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
     wait(600).await;
     let target = model.read_with(cx, |m, _| {
         m.items.first().map(|i| i.conversation.id.clone())

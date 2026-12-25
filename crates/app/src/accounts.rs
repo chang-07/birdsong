@@ -427,7 +427,7 @@ impl AccountsUi {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(div().text_size(px(18.5)).font_weight(FontWeight::SEMIBOLD).child("Accounts"))
+                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Accounts"))
                             .child(
                                 div().text_size(px(12.)).text_color(t.text3).child("Passwords and tokens stay on this Mac, never in config.json."),
                             ),
@@ -476,12 +476,14 @@ impl AccountsUi {
         div()
             .id(SharedString::from(format!("acct-row-{id}")))
             .p(px(12.))
-            .rounded(px(8.))
-            .bg(t.hover)
+            .rounded(px(10.))
+            .border_1()
+            .border_color(if failing { t.destructive.opacity(0.4) } else { t.border })
+            .bg(t.raised)
             .flex()
             .items_center()
             .gap(px(11.))
-            .child(div().size(px(11.)).flex_none().rounded(px(4.)).bg(hex(&config.default_color())))
+            .child(div().size(px(8.)).flex_none().rounded_full().bg(hex(&config.default_color())))
             .child(
                 div()
                     .flex_1()
@@ -601,21 +603,21 @@ pub fn button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.5))
+        .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
         .child(label.into());
     let d = match kind {
-        Kind::Primary => d.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(t.primary).text_color(t.primary_fg),
-        Kind::Danger => d.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(t.destructive).text_color(if t.dark { t.page } else { gpui_kit::white() }),
+        Kind::Primary => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.primary).text_color(t.primary_fg),
+        Kind::Danger => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.destructive).text_color(if t.dark { t.page } else { gpui_kit::white() }),
         Kind::Ghost => d
             .h(px(28.))
             .px(px(10.))
-            .rounded(px(7.))
+            .rounded(px(6.))
             .border_1()
             .border_color(t.border)
             .text_color(t.text2)
-            .when(!disabled, |d| d.hover(|s| s.bg(t.selected))),
-        Kind::Link => d.text_color(hex("#2383E2")),
+            .when(!disabled, |d| d.hover(|s| s.bg(t.hover))),
+        Kind::Link => d.text_color(t.accent),
     };
     if disabled { d.opacity(0.4) } else { d.cursor_pointer().on_click(on_click) }
 }
@@ -633,11 +635,11 @@ pub fn card(t: &Theme, id: &'static str, width: f32) -> Stateful<Div> {
         .id(id)
         .w(px(width))
         .max_h(relative(0.92))
-        .rounded(px(14.))
+        .rounded(px(12.))
         .bg(t.page)
         .border_1()
         .border_color(t.border)
-        .shadow_2xl()
+        .when(!t.dark, |d| d.shadow_2xl())
         .overflow_hidden()
         .flex()
         .flex_col()

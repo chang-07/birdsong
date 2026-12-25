@@ -12,7 +12,7 @@ use crate::zoom::px;
 use parking_lot::Mutex;
 
 use crate::sources::{SourceInfo, initials};
-use crate::theme::{Theme, hex, sender_color};
+use crate::theme::{Theme, hex, sender_tint};
 
 /// Avatars are drawn at most 30 pt (60 px on Retina, more when zoomed in), so every
 /// picture is shrunk once to a 128 px square and cached on disk. GPUI then decodes a
@@ -240,21 +240,25 @@ fn request(handle: String) {
     });
 }
 
-fn initials_disc(name: &str, handle: &str, size: f32) -> Div {
+/// A disc with the initials, tinted with the person's hue: a deep tint with light text in
+/// dark mode, a pale tint with dark text in light mode.
+fn initials_disc(name: &str, handle: &str, size: f32, dark: bool) -> Div {
+    let (bg, fg) = sender_tint(handle, dark);
     div()
         .size_full()
         .rounded_full()
-        .bg(sender_color(handle))
+        .bg(bg)
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(size * 0.4))
+        .text_size(px((size * 0.38).round()))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(gpui_kit::white())
+        .text_color(fg)
         .child(initials(name))
 }
 
 pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&SourceInfo>) -> impl IntoElement {
+    let dark = t.dark;
     let face = match lookup(handle) {
         Some(pic) => {
             let (fallback_name, fallback_handle) = (name.to_string(), handle.to_string());
@@ -263,23 +267,24 @@ pub fn avatar(t: &Theme, name: &str, handle: &str, size: f32, badge: Option<&Sou
                 .size_full()
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
-                .with_fallback(move || initials_disc(&fallback_name, &fallback_handle, size).into_any_element())
-                .with_loading(move || initials_disc(&loading_name, &loading_handle, size).into_any_element())
+                .with_fallback(move || initials_disc(&fallback_name, &fallback_handle, size, dark).into_any_element())
+                .with_loading(move || initials_disc(&loading_name, &loading_handle, size, dark).into_any_element())
                 .into_any_element()
         }
-        None => initials_disc(name, handle, size).into_any_element(),
+        None => initials_disc(name, handle, size, dark).into_any_element(),
     };
     div().size(px(size)).flex_none().relative().child(face).children(badge_dot(t, size, badge))
 }
 
+/// The account color as a small dot on the avatar's corner, ringed with the panel color.
 fn badge_dot(t: &Theme, size: f32, badge: Option<&SourceInfo>) -> Option<Div> {
-    badge.filter(|b| b.glyph != "@").map(|b| {
-        let s = (size * 0.42).max(11.);
+    badge.map(|b| {
+        let s = (size * 0.27).round().max(8.);
         div()
             .absolute()
-            .right(px(-2.))
-            .bottom(px(-2.))
-            .size(px(s))
+            .right(px(-3.))
+            .bottom(px(-3.))
+            .size(px(s + 4.))
             .rounded_full()
             .bg(hex(&b.color))
             .border_2()

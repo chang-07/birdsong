@@ -113,7 +113,7 @@ fn switch(t: &Theme, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .rounded_full()
         .p(px(2.))
         .flex()
-        .when(on, |d| d.justify_end().bg(t.primary))
+        .when(on, |d| d.justify_end().bg(t.accent))
         .when(!on, |d| d.justify_start().bg(t.muted).border_1().border_color(t.border))
         .cursor_pointer()
         .child(div().size(px(16.)).rounded_full().bg(if on { t.primary_fg } else { t.text3 }).shadow_sm())
@@ -283,7 +283,7 @@ impl SettingsSheet {
                 .child(m.label())
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.mode = m, cx)))
         }));
-        let ring = t.primary;
+        let ring = t.accent;
         let label = |text: &'static str, on: bool| div().text_size(px(12.)).text_color(if on { t.text } else { t.text3 }).child(text);
         let dark_tiles = div().flex().flex_wrap().gap(px(14.)).children(DarkTheme::ALL.into_iter().enumerate().map(|(i, d)| {
             let theme = crate::appearance::with_accent(crate::appearance::dark(d), a.accent);
@@ -352,7 +352,7 @@ impl SettingsSheet {
             group_title(t, "Light theme").into_any_element(),
             div().py(px(10.)).child(light_tiles).into_any_element(),
             group_title(t, "Accent").into_any_element(),
-            row(t, "Accent color", Some("Used for buttons, the selected conversation and your own messages."), accents).into_any_element(),            group_title(t, "Background").into_any_element(),
+            row(t, "Accent color", Some("Used for unread marks, focus, the assistant and your own messages."), accents).into_any_element(),            group_title(t, "Background").into_any_element(),
             div().pt(px(4.)).text_size(px(12.)).text_color(t.text3).child("Shown on the home screen. Chats and the assistant use a quieter version.").into_any_element(),
             div().py(px(10.)).child(backdrops).into_any_element(),
         ]

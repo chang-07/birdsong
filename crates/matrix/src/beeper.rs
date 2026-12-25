@@ -291,6 +291,12 @@ impl BeeperClient {
         keychain_token().map(|t| Self::new(DEFAULT_BASE_URL, &t))
     }
 
+    /// Lets `media` fetch this client's attachments: the app draws them without a
+    /// connector in hand.
+    pub(crate) fn serve_media(&self) {
+        crate::media::set_beeper(&self.base_url, &self.token);
+    }
+
     pub async fn probe(token: &str) -> anyhow::Result<Vec<String>> {
         let accounts = Self::new(DEFAULT_BASE_URL, token).accounts().await?;
         Ok(accounts.into_iter().filter_map(|a| a.network).collect())

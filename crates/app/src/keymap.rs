@@ -16,18 +16,6 @@ actions!(
         ZoomIn,
         ZoomOut,
         ActualSize,
-        GoSpace1,
-        GoSpace2,
-        GoSpace3,
-        GoSpace4,
-        GoSpace5,
-        GoSpace6,
-        GoSpace7,
-        GoSpace8,
-        GoSpace9,
-        NextSpace,
-        PrevSpace,
-        EditSpaces,
     ]
 );
 
@@ -68,7 +56,8 @@ pub enum ShortcutAction {
     ToggleSidebar,
     Assistant,
     Inbox,
-    Unread,
+    Chats,
+    Mail,
     Archived,
     Calendar,
     Reply,
@@ -80,14 +69,11 @@ pub enum ShortcutAction {
     ZoomIn,
     ZoomOut,
     ActualSize,
-    Workspace(u8),
-    NextWorkspace,
-    PreviousWorkspace,
 }
 
 use ShortcutAction as S;
 
-pub const ALL: [ShortcutAction; 39] = [
+pub const ALL: [ShortcutAction; 29] = [
     S::NewAsk,
     S::Palette,
     S::ChatSwitcher,
@@ -102,9 +88,10 @@ pub const ALL: [ShortcutAction; 39] = [
     S::NextSection,
     S::PreviousSection,
     S::ToggleSidebar,
-    S::Assistant,
     S::Inbox,
-    S::Unread,
+    S::Chats,
+    S::Mail,
+    S::Assistant,
     S::Archived,
     S::Calendar,
     S::Reply,
@@ -116,24 +103,9 @@ pub const ALL: [ShortcutAction; 39] = [
     S::ZoomIn,
     S::ZoomOut,
     S::ActualSize,
-    S::NextWorkspace,
-    S::PreviousWorkspace,
-    S::Workspace(1),
-    S::Workspace(2),
-    S::Workspace(3),
-    S::Workspace(4),
-    S::Workspace(5),
-    S::Workspace(6),
-    S::Workspace(7),
-    S::Workspace(8),
-    S::Workspace(9),
 ];
 
-pub const GROUPS: [&str; 5] = ["General", "Navigate", "View", "Workspaces", "Conversation"];
-
-const WORKSPACE_RAW: [&str; 9] = ["workspace1", "workspace2", "workspace3", "workspace4", "workspace5", "workspace6", "workspace7", "workspace8", "workspace9"];
-const WORKSPACE_TITLE: [&str; 9] = ["Workspace 1", "Workspace 2", "Workspace 3", "Workspace 4", "Workspace 5", "Workspace 6", "Workspace 7", "Workspace 8", "Workspace 9"];
-const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+pub const GROUPS: [&str; 4] = ["General", "Navigate", "View", "Conversation"];
 
 impl ShortcutAction {
     pub fn raw(self) -> &'static str {
@@ -154,7 +126,8 @@ impl ShortcutAction {
             S::ToggleSidebar => "toggleSidebar",
             S::Assistant => "assistant",
             S::Inbox => "inbox",
-            S::Unread => "unread",
+            S::Chats => "chats",
+            S::Mail => "mail",
             S::Archived => "archived",
             S::Calendar => "calendar",
             S::Reply => "reply",
@@ -166,14 +139,16 @@ impl ShortcutAction {
             S::ZoomIn => "zoomIn",
             S::ZoomOut => "zoomOut",
             S::ActualSize => "actualSize",
-            S::Workspace(n) => slot(&WORKSPACE_RAW, n).unwrap_or("workspace"),
-            S::NextWorkspace => "nextWorkspace",
-            S::PreviousWorkspace => "previousWorkspace",
         }
     }
 
-    pub fn workspace(index: usize) -> Option<Self> {
-        (index < crate::spaces::HOTKEY_SLOTS).then(|| S::Workspace(index as u8 + 1))
+    /// The shortcut that shows a view.
+    pub fn view(view: crate::views::View) -> Self {
+        match view {
+            crate::views::View::Inbox => S::Inbox,
+            crate::views::View::Chats => S::Chats,
+            crate::views::View::Mail => S::Mail,
+        }
     }
 
     pub fn title(self) -> &'static str {
@@ -192,10 +167,11 @@ impl ShortcutAction {
             S::NextSection => "Next sidebar item",
             S::PreviousSection => "Previous sidebar item",
             S::ToggleSidebar => "Show / hide sidebar",
-            S::Assistant => "Assistant",
+            S::Assistant => "Birdsong assistant",
             S::Inbox => "Inbox",
-            S::Unread => "Unread",
-            S::Archived => "Archived",
+            S::Chats => "Chats",
+            S::Mail => "Mail",
+            S::Archived => "Archive",
             S::Calendar => "Calendar",
             S::Reply => "Jump to the message box",
             S::Summarize => "Summarize",
@@ -206,9 +182,6 @@ impl ShortcutAction {
             S::ZoomIn => "Zoom in",
             S::ZoomOut => "Zoom out",
             S::ActualSize => "Actual size",
-            S::Workspace(n) => slot(&WORKSPACE_TITLE, n).unwrap_or("Workspace"),
-            S::NextWorkspace => "Next workspace",
-            S::PreviousWorkspace => "Previous workspace",
         }
     }
 
@@ -222,12 +195,12 @@ impl ShortcutAction {
             | S::ToggleSidebar
             | S::Assistant
             | S::Inbox
-            | S::Unread
+            | S::Chats
+            | S::Mail
             | S::Archived
             | S::Calendar => "Navigate",
             S::Reply | S::Summarize | S::SuggestReply | S::ToggleRead | S::Archive | S::Mute => "Conversation",
             S::ZoomIn | S::ZoomOut | S::ActualSize => "View",
-            S::Workspace(_) | S::NextWorkspace | S::PreviousWorkspace => "Workspaces",
         }
     }
 
@@ -242,17 +215,18 @@ impl ShortcutAction {
             S::Shortcuts => b("/", COMMAND),
             S::Settings => b(",", COMMAND),
             S::Accounts => None,
-            S::Approvals => b("e", COMMAND | SHIFT),
+            S::Approvals => b("5", COMMAND),
             S::NextChat => b("]", COMMAND | SHIFT),
             S::PreviousChat => b("[", COMMAND | SHIFT),
             S::NextSection => b(DOWN, OPTION),
             S::PreviousSection => b(UP, OPTION),
             S::ToggleSidebar => b("s", COMMAND | CONTROL),
-            S::Assistant => b("1", COMMAND),
-            S::Inbox => b("2", COMMAND),
-            S::Unread => b("3", COMMAND),
-            S::Archived => b("4", COMMAND),
-            S::Calendar => b("5", COMMAND),
+            S::Inbox => b("1", COMMAND),
+            S::Chats => b("2", COMMAND),
+            S::Mail => b("3", COMMAND),
+            S::Assistant => b("4", COMMAND),
+            S::Archived => b("6", COMMAND),
+            S::Calendar => b("7", COMMAND),
             S::Reply => b("j", COMMAND),
             S::Summarize => b("s", COMMAND | SHIFT),
             S::SuggestReply => b("r", COMMAND | SHIFT),
@@ -262,9 +236,6 @@ impl ShortcutAction {
             S::ZoomIn => b("=", COMMAND),
             S::ZoomOut => b("-", COMMAND),
             S::ActualSize => b("0", COMMAND),
-            S::Workspace(n) => slot(&DIGITS, n).and_then(|d| b(d, CONTROL)),
-            S::NextWorkspace => b(RIGHT, CONTROL),
-            S::PreviousWorkspace => b(LEFT, CONTROL),
         }
     }
 
@@ -286,7 +257,8 @@ impl ShortcutAction {
             S::ToggleSidebar => Box::new(ws::ToggleSidebar),
             S::Assistant => Box::new(GoAssistant),
             S::Inbox => Box::new(ws::GoInbox),
-            S::Unread => Box::new(ws::ShowUnread),
+            S::Chats => Box::new(ws::GoChats),
+            S::Mail => Box::new(ws::GoMail),
             S::Archived => Box::new(ws::ShowArchived),
             S::Calendar => Box::new(ws::GoCalendar),
             S::Reply => Box::new(ws::Reply),
@@ -298,26 +270,12 @@ impl ShortcutAction {
             S::ZoomIn => Box::new(ZoomIn),
             S::ZoomOut => Box::new(ZoomOut),
             S::ActualSize => Box::new(ActualSize),
-            S::Workspace(n) => match n {
-                1 => Box::new(GoSpace1),
-                2 => Box::new(GoSpace2),
-                3 => Box::new(GoSpace3),
-                4 => Box::new(GoSpace4),
-                5 => Box::new(GoSpace5),
-                6 => Box::new(GoSpace6),
-                7 => Box::new(GoSpace7),
-                8 => Box::new(GoSpace8),
-                _ => Box::new(GoSpace9),
-            },
-            S::NextWorkspace => Box::new(NextSpace),
-            S::PreviousWorkspace => Box::new(PrevSpace),
         }
     }
 }
 
-fn slot(names: &'static [&'static str; 9], n: u8) -> Option<&'static str> {
-    names.get(usize::from(n).checked_sub(1)?).copied()
-}
+/// Drafts to approve also opens with this, its key before it moved to ⌘5.
+pub const APPROVALS_ALT: &str = "cmd-shift-e";
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, PartialOrd, Ord)]
 pub struct Binding {
@@ -524,25 +482,7 @@ pub fn install(model: Entity<Model>, cx: &mut App) {
             cx.notify();
         })
     };
-    let m = model.clone();
-    cx.on_action(move |_: &GoAssistant, cx| set_mode(&m, Mode::Assistant, cx));
-    let go = |index: usize| {
-        let m = model.clone();
-        move |cx: &mut App| m.update(cx, |m, cx| m.show_space_at(index, cx))
-    };
-    macro_rules! go_space {
-        ($($action:ident => $index:expr),*) => {$(
-            let f = go($index);
-            cx.on_action(move |_: &$action, cx| f(cx));
-        )*};
-    }
-    go_space!(GoSpace1 => 0, GoSpace2 => 1, GoSpace3 => 2, GoSpace4 => 3, GoSpace5 => 4, GoSpace6 => 5, GoSpace7 => 6, GoSpace8 => 7, GoSpace9 => 8);
-    let m = model.clone();
-    cx.on_action(move |_: &NextSpace, cx| m.update(cx, |m, cx| m.step_space(1, cx)));
-    let m = model.clone();
-    cx.on_action(move |_: &PrevSpace, cx| m.update(cx, |m, cx| m.step_space(-1, cx)));
-    let m = model;
-    cx.on_action(move |_: &EditSpaces, cx| crate::spaces_ui::open(&m, None, cx));
+    cx.on_action(move |_: &GoAssistant, cx| set_mode(&model, Mode::Assistant, cx));
     cx.on_action(|_: &ShowShortcuts, cx| crate::shortcuts::toggle(cx));
 }
 
@@ -673,33 +613,24 @@ mod tests {
     }
 
     #[test]
-    fn workspace_hotkeys_default_to_control_digits_and_arrows() {
-        let stroke = |a: super::ShortcutAction| a.default_binding().and_then(|b| b.keystroke());
-        for n in 1..=9u8 {
-            assert_eq!(stroke(S::Workspace(n)), Some(format!("ctrl-{n}")));
-            assert_eq!(S::Workspace(n).group(), "Workspaces");
-            assert_eq!(S::Workspace(n).raw(), format!("workspace{n}"));
+    fn views_and_sidebar_rows_take_command_digits_in_sidebar_order() {
+        let hint = |a: super::ShortcutAction| a.default_binding().map(|b| b.display());
+        let order = [S::Inbox, S::Chats, S::Mail, S::Assistant, S::Approvals, S::Archived, S::Calendar];
+        for (i, a) in order.into_iter().enumerate() {
+            assert_eq!(hint(a), Some(format!("⌘{}", i + 1)), "{}", a.raw());
         }
-        assert_eq!(stroke(S::NextWorkspace).as_deref(), Some("ctrl-right"));
-        assert_eq!(stroke(S::PreviousWorkspace).as_deref(), Some("ctrl-left"));
-        assert_eq!(S::Workspace(1).default_binding().map(|b| b.display()).as_deref(), Some("⌃1"));
-        assert_eq!(super::ShortcutAction::workspace(0), Some(S::Workspace(1)));
-        assert_eq!(super::ShortcutAction::workspace(8), Some(S::Workspace(9)));
-        assert_eq!(super::ShortcutAction::workspace(9), None);
-        assert!(ALL.contains(&S::Workspace(9)) && ALL.contains(&S::NextWorkspace) && ALL.contains(&S::PreviousWorkspace));
+        assert_eq!(super::ShortcutAction::view(crate::views::View::Mail), S::Mail);
+        let alt = ALL.iter().find(|a| a.default_binding().and_then(|b| b.keystroke()).as_deref() == Some(super::APPROVALS_ALT));
+        assert_eq!(alt, None, "⌘⇧E stays free for Drafts to approve");
     }
 
     #[test]
-    fn workspace_hotkeys_rebind_and_persist_like_the_rest() {
-        let mut k = KeyBindings::default();
-        k.set(Some(Binding { key: "1".into(), modifiers: super::OPTION }), S::Workspace(1));
-        assert_eq!(k.hint(S::Workspace(1)).as_deref(), Some("⌥1"));
-        let text = String::from_utf8(encode(&k.overrides)).unwrap_or_default();
-        assert_eq!(text, r#"{"workspace1":{"key":"1","modifiers":524288}}"#);
-        let back = KeyBindings { overrides: decode(text.as_bytes()), ..Default::default() };
-        assert_eq!(back.binding(S::Workspace(1)).and_then(|b| b.keystroke()).as_deref(), Some("alt-1"));
-        k.set(Some(Binding { key: super::RIGHT.into(), modifiers: super::CONTROL }), S::NextChat);
-        assert_eq!(k.binding(S::NextWorkspace), None);
+    fn overrides_saved_for_workspaces_and_unread_are_ignored() {
+        let json = r#"{"workspace1":{"key":"1","modifiers":262144},"nextWorkspace":null,"unread":{"key":"3","modifiers":1048576},"mute":null}"#;
+        let k = KeyBindings { overrides: decode(json.as_bytes()), ..Default::default() };
+        assert_eq!(k.binding(S::Mail).and_then(|b| b.keystroke()).as_deref(), Some("cmd-3"));
+        assert_eq!(k.binding(S::Mute), None);
+        assert_eq!(k.conflict(&Binding { key: "1".into(), modifiers: super::CONTROL }, S::Inbox), None);
     }
 
     #[test]

@@ -36,7 +36,9 @@ pub enum LightTheme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Accent {
+    /// The app's own cyan.
     #[default]
+    Sky,
     Mono,
     Blue,
     Teal,
@@ -154,10 +156,11 @@ impl Backdrop {
 }
 
 impl Accent {
-    pub const ALL: [Accent; 6] = [Accent::Mono, Accent::Blue, Accent::Teal, Accent::Green, Accent::Orange, Accent::Pink];
+    pub const ALL: [Accent; 7] = [Accent::Sky, Accent::Blue, Accent::Teal, Accent::Green, Accent::Orange, Accent::Pink, Accent::Mono];
 
     pub fn label(self) -> &'static str {
         match self {
+            Accent::Sky => "Sky",
             Accent::Mono => "Mono",
             Accent::Blue => "Blue",
             Accent::Teal => "Teal",
@@ -169,6 +172,7 @@ impl Accent {
 
     fn raw(self) -> &'static str {
         match self {
+            Accent::Sky => "sky",
             Accent::Mono => "mono",
             Accent::Blue => "blue",
             Accent::Teal => "teal",
@@ -183,6 +187,8 @@ impl Accent {
     pub fn color(self, dark: bool) -> Option<Hsla> {
         let v = match (self, dark) {
             (Accent::Mono, _) => return None,
+            (Accent::Sky, true) => 0x55BDE0,
+            (Accent::Sky, false) => 0x0B7499,
             (Accent::Blue, true) => 0x3B8EFF,
             (Accent::Blue, false) => 0x0A6CF0,
             (Accent::Teal, true) => 0x2DC2B4,
@@ -396,26 +402,37 @@ pub fn light(which: LightTheme) -> Theme {
     build(&s, false)
 }
 
-/// Colors the primary buttons and your own message bubbles with the accent. Mono
-/// keeps the theme's near-black or near-white.
+fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    gpui_kit::Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: 1. }.into()
+}
+
+/// Sets the one accent (unread, focus, the assistant) and your own bubbles, a soft
+/// fill of the accent. Buttons stay neutral. Mono uses the theme's text color and
+/// grey bubbles.
 pub fn with_accent(mut t: Theme, accent: Accent) -> Theme {
-    let mono_primary = if t.dark { c(0xF5F5F5) } else { c(0x0A0A0A) };
+    t.primary = t.text;
+    t.primary_fg = t.sidebar;
+    // Black and White with Sky are the app's own tuned palettes: keep them exact.
+    let stock = (t.dark && t.page == Theme::dark().page) || (!t.dark && t.page == Theme::light().page);
+    if accent == Accent::Sky && stock {
+        return t;
+    }
     match accent.color(t.dark) {
         None => {
-            t.primary = mono_primary;
-            t.primary_fg = if t.dark { c(0x000000) } else { c(0xFFFFFF) };
-            t.bubble_out = mono_primary;
-            t.bubble_out_text = t.primary_fg;
+            t.accent = t.text;
+            t.bubble_out = mix(t.page, t.text, if t.dark { 0.16 } else { 0.10 });
+            t.bubble_out_text = t.text;
         }
         Some(color) => {
-            t.primary = color;
-            // The dark-mode accents are bright: white text on them fails contrast.
-            t.primary_fg = if t.dark { c(0x0A0A0A) } else { c(0xFFFFFF) };
-            t.bubble_out = color;
-            t.bubble_out_text = t.primary_fg;
-            let mut sel = color;
-            sel.a = if t.dark { 0.18 } else { 0.12 };
-            t.selected = sel;
+            t.accent = color;
+            if t.dark {
+                t.bubble_out = mix(t.page, color, 0.24);
+                t.bubble_out_text = mix(gpui_kit::rgb(0xFFFFFF).into(), color, 0.08);
+            } else {
+                t.bubble_out = mix(t.page, color, 0.16);
+                t.bubble_out_text = mix(gpui_kit::rgb(0x111111).into(), color, 0.35);
+            }
         }
     }
     t
@@ -444,7 +461,7 @@ fn sync_kit(theme: &Theme, cx: &mut App) {
     k.caret = theme.text;
     k.list_hover = theme.hover;
     k.list_active = theme.selected;
-    let mut sel = theme.primary;
+    let mut sel = theme.accent;
     sel.a = 0.28;
     k.selection = sel;
     k.overlay = theme.scrim;
@@ -520,7 +537,7 @@ mod tests {
         assert_eq!(partial.mode, Mode::Light);
         assert_eq!(partial.dark, DarkTheme::Black);
         assert_eq!(partial.light, LightTheme::Mist);
-        assert_eq!(partial.accent, Accent::Mono);
+        assert_eq!(partial.accent, Accent::Sky);
         // A choice saved before backdrops existed keeps the default backdrop.
         assert_eq!(Appearance::decode("dark;slate;paper;teal").backdrop, Backdrop::Moonlight);
     }
@@ -545,11 +562,15 @@ mod tests {
     }
 
     #[test]
-    fn accent_colors_buttons_and_own_bubbles() {
+    fn accent_colors_unread_and_own_bubbles_not_buttons() {
         let t = with_accent(dark(DarkTheme::Graphite), Accent::Blue);
-        assert_eq!(t.primary, t.bubble_out);
-        assert_ne!(t.primary, Theme::dark().primary);
+        assert_ne!(t.accent, Theme::dark().accent);
+        assert_ne!(t.bubble_out, Theme::dark().bubble_out);
+        assert_eq!(t.primary, t.text);
+        let stock = with_accent(Theme::light(), Accent::Sky);
+        assert_eq!(stock.bubble_out, Theme::light().bubble_out);
         let mono = with_accent(light(LightTheme::Paper), Accent::Mono);
-        assert_eq!(mono.primary, Theme::light().primary);
+        assert_eq!(mono.accent, mono.text);
     }
+
 }

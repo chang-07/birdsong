@@ -7,10 +7,15 @@ use plist::{Dictionary, Value};
 
 /// Every key the app stores in `NSUserDefaults`. Add new keys here too, or they
 /// are not carried over.
-pub const KEYS: [&str; 5] = ["agent.autoDraft", "embeds.linkPreviews", "uiZoom", "birdsong.keyBindings", "birdsong.workspaces"];
+pub const KEYS: [&str; 4] = ["agent.autoDraft", "embeds.linkPreviews", "uiZoom", "birdsong.keyBindings"];
+
+/// Keys older builds stored that nothing reads any more. They are removed at
+/// launch: `birdsong.workspaces` held the workspaces, which Inbox, Chats and Mail replaced.
+pub const RETIRED: [&str; 1] = ["birdsong.workspaces"];
 
 pub trait Sink {
     fn has(&self, key: &str) -> bool;
+    fn remove(&mut self, key: &str);
     fn set_bool(&mut self, key: &str, value: bool);
     fn set_double(&mut self, key: &str, value: f64);
     fn set_data(&mut self, key: &str, value: &[u8]);
@@ -37,6 +42,33 @@ pub fn copy_missing(old: &Dictionary, sink: &mut impl Sink) -> usize {
         copied += 1;
     }
     copied
+}
+
+/// Removes the retired keys `sink` still holds. Returns how many.
+pub fn drop_retired(sink: &mut impl Sink) -> usize {
+    let mut dropped = 0;
+    for key in RETIRED {
+        if sink.has(key) {
+            sink.remove(key);
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Removes the retired keys from this app's preferences. Skipped for snapshot runs,
+/// which never write preferences.
+pub fn forget_retired() {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some() {
+            return;
+        }
+        let n = drop_retired(&mut macos::Defaults);
+        if n > 0 {
+            tracing::info!("removed {n} retired preference(s)");
+        }
+    }
 }
 
 /// Reads the old bundle id's preferences file. Skipped unless this process really is
@@ -70,6 +102,10 @@ mod macos {
             NSUserDefaults::standardUserDefaults().objectForKey(&NSString::from_str(key)).is_some()
         }
 
+        fn remove(&mut self, key: &str) {
+            NSUserDefaults::standardUserDefaults().removeObjectForKey(&NSString::from_str(key));
+        }
+
         fn set_bool(&mut self, key: &str, value: bool) {
             NSUserDefaults::standardUserDefaults().setBool_forKey(value, &NSString::from_str(key));
         }
@@ -99,6 +135,9 @@ mod tests {
         fn has(&self, key: &str) -> bool {
             self.0.contains_key(key)
         }
+        fn remove(&mut self, key: &str) {
+            self.0.remove(key);
+        }
         fn set_bool(&mut self, key: &str, value: bool) {
             self.0.insert(key.into(), format!("bool:{value}"));
         }
@@ -117,6 +156,7 @@ mod tests {
         d.insert("uiZoom".into(), Value::Real(1.25));
         d.insert("birdsong.keyBindings".into(), Value::Data(vec![1, 2, 3]));
         d.insert("NSWindow Frame main".into(), Value::String("not ours".into()));
+        d.insert("birdsong.workspaces".into(), Value::Data(br#"{"list":[{"id":"inbox","name":"Inbox","members":{"type":"all"},"needsYou":true}],"active":"inbox"}"#.to_vec()));
         d
     }
 
@@ -138,6 +178,18 @@ mod tests {
         assert_eq!(copy_missing(&old_prefs(), &mut sink), 3);
         assert_eq!(sink.0["agent.autoDraft"], "bool:false");
         assert_eq!(copy_missing(&old_prefs(), &mut sink), 0);
+    }
+
+    #[test]
+    fn saved_workspaces_are_not_carried_over_and_are_dropped() {
+        let mut sink = Memory::default();
+        copy_missing(&old_prefs(), &mut sink);
+        assert!(!sink.0.contains_key("birdsong.workspaces"));
+        sink.0.insert("birdsong.workspaces".into(), "data:120".into());
+        assert_eq!(drop_retired(&mut sink), 1);
+        assert!(!sink.0.contains_key("birdsong.workspaces"));
+        assert_eq!(sink.0["birdsong.keyBindings"], "data:3", "other settings stay");
+        assert_eq!(drop_retired(&mut sink), 0);
     }
 
     #[test]
