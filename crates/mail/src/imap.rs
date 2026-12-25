@@ -253,6 +253,15 @@ impl ImapClient {
         Ok(parse_fetch(r.untagged))
     }
 
+    /// The address headers of one message, for working out who a reply goes to.
+    pub async fn fetch_address_headers(&mut self, uid: u32) -> ImapResult<Option<Vec<u8>>> {
+        let r = self.execute(&format!("UID FETCH {uid} (UID BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC)])")).await?;
+        if !r.is_ok() {
+            return Ok(None);
+        }
+        Ok(parse_fetch(r.untagged).into_iter().find(|m| m.uid == uid).map(|m| m.source))
+    }
+
     /// The mailbox the server marks `\Sent` (RFC 6154), if it advertises one.
     pub async fn special_use_sent(&mut self) -> ImapResult<Option<String>> {
         let r = self.execute("LIST \"\" \"*\"").await?;

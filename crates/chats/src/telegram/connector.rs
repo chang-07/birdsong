@@ -241,6 +241,17 @@ fn cursor_key(chat_id: i64) -> String {
     format!("tg-last:{chat_id}")
 }
 
+/// Messages after the first id and before the second are not read yet: a
+/// catch-up ran out of its limit. Empty means none.
+fn gap_key(chat_id: i64) -> String {
+    format!("tg-gap:{chat_id}")
+}
+
+fn parse_gap(raw: &str) -> Option<(i32, i32)> {
+    let (low, high) = raw.split_once(' ')?;
+    Some((low.parse().ok()?, high.parse().ok()?))
+}
+
 impl Syncer {
     /// Walk the dialog list and fetch what each recent chat has that the store
     /// doesn't, then apply its read mark.
@@ -277,30 +288,42 @@ impl Syncer {
             self.ctx.rename(&key, &title);
         }
         let fresh = raw.top_message > cursor.unwrap_or(0) && (last_date >= cutoff || cursor.is_some());
-        if fresh && let Ok(Some(peer)) = dialog.peer().to_ref().await {
-            let limit = if cursor.is_some() { CATCH_UP_PER_CHAT } else { FIRST_SYNC_PER_CHAT };
-            // The first sync stops at the cutoff; catching up stops at the cursor.
-            let floor = if cursor.is_some() { i64::MIN } else { cutoff };
-            let mut iter = self.client.iter_messages(peer).limit(limit);
-            let mut page = Vec::new();
-            while let Some(m) = iter.next().await? {
-                if cursor.is_some_and(|c| m.id() <= c) || m.date().as_second() < floor {
-                    break;
+        let gap = self.ctx.cursor(&gap_key(chat_id)).as_deref().and_then(parse_gap);
+        if (fresh || gap.is_some()) && let Ok(Some(peer)) = dialog.peer().to_ref().await {
+            // The low end of a gap still open after this pass, if any.
+            let mut open_low = None;
+            if let Some((low, high)) = gap {
+                // An older gap continues first, so a long absence fills over
+                // several syncs instead of being dropped.
+                let (page, complete) = self.read_back(peer, high, Some(low), i64::MIN, CATCH_UP_PER_CHAT).await?;
+                if self.deliver_page(&page, &title, raw.read_inbox_max_id) {
+                    match page.first() {
+                        Some(oldest) if !complete => {
+                            self.ctx.set_cursor(&gap_key(chat_id), &format!("{low} {}", oldest.id()));
+                            open_low = Some(low);
+                        }
+                        _ => self.ctx.set_cursor(&gap_key(chat_id), ""),
+                    }
+                } else {
+                    open_low = Some(low);
                 }
-                page.push(m);
             }
-            page.reverse();
-            let batch: Vec<IncomingMessage> = page
-                .iter()
-                .filter_map(|m| {
-                    let t = extract(m, &title);
-                    let mut incoming = map::incoming(&t, &self.account, Some(raw.read_inbox_max_id))?;
-                    quote_reply_in(&self.ctx, &t, &page, &mut incoming);
-                    Some(incoming)
-                })
-                .collect();
-            if self.ctx.try_deliver_batch(&batch).is_ok() {
-                self.ctx.set_cursor(&cursor_key(chat_id), &raw.top_message.to_string());
+            if fresh {
+                let limit = if cursor.is_some() { CATCH_UP_PER_CHAT } else { FIRST_SYNC_PER_CHAT };
+                // The first sync stops at the cutoff; catching up stops at the cursor.
+                let floor = if cursor.is_some() { i64::MIN } else { cutoff };
+                let (page, complete) = self.read_back(peer, 0, cursor, floor, limit).await?;
+                if self.deliver_page(&page, &title, raw.read_inbox_max_id) {
+                    if !complete
+                        && let Some(c) = cursor
+                        && let Some(oldest) = page.first()
+                    {
+                        // More than one page since the cursor: keep the rest as a gap.
+                        let low = open_low.unwrap_or(c);
+                        self.ctx.set_cursor(&gap_key(chat_id), &format!("{low} {}", oldest.id()));
+                    }
+                    self.ctx.set_cursor(&cursor_key(chat_id), &raw.top_message.to_string());
+                }
             }
         } else if cursor.is_none() && last_date < cutoff {
             // Too old to backfill; remember the top so a later sync only reads new messages.
@@ -308,6 +331,46 @@ impl Syncer {
         }
         apply_read(&self.ctx, chat_id, raw.read_inbox_max_id);
         Ok(())
+    }
+
+    /// Reads up to `limit` messages older than `before` (0 = the newest),
+    /// stopping at `stop_at` or before `floor`. Returns them oldest first, and
+    /// whether the read reached its stop rather than the limit.
+    async fn read_back(
+        &self,
+        peer: PeerRef,
+        before: i32,
+        stop_at: Option<i32>,
+        floor: i64,
+        limit: usize,
+    ) -> Result<(Vec<grammers_client::message::Message>, bool), grammers_client::InvocationError> {
+        let mut iter = self.client.iter_messages(peer).offset_id(before).limit(limit);
+        let mut page = Vec::new();
+        let mut stopped = false;
+        while let Some(m) = iter.next().await? {
+            if stop_at.is_some_and(|c| m.id() <= c) || m.date().as_second() < floor {
+                stopped = true;
+                break;
+            }
+            page.push(m);
+        }
+        let complete = stopped || page.len() < limit;
+        page.reverse();
+        Ok((page, complete))
+    }
+
+    /// Maps and stores one page; true when the store took it.
+    fn deliver_page(&self, page: &[grammers_client::message::Message], title: &str, read_max: i32) -> bool {
+        let batch: Vec<IncomingMessage> = page
+            .iter()
+            .filter_map(|m| {
+                let t = extract(m, title);
+                let mut incoming = map::incoming(&t, &self.account, Some(read_max))?;
+                quote_reply_in(&self.ctx, &t, page, &mut incoming);
+                Some(incoming)
+            })
+            .collect();
+        self.ctx.try_deliver_batch(&batch).is_ok()
     }
 
     async fn apply(&self, update: Update) {

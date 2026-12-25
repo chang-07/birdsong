@@ -183,6 +183,20 @@ pub fn parse_time(s: Option<&str>) -> Option<Millis> {
     chrono::DateTime::parse_from_rfc3339(s?).ok().map(|d| d.timestamp_millis())
 }
 
+/// File hosts a Teams file attachment may point at.
+const FILE_HOSTS: &[&str] = &["sharepoint.com", "sharepoint.us", "onedrive.com", "1drv.ms", "graph.microsoft.com", "graph.microsoft.us"];
+
+/// True for an https link to SharePoint, OneDrive or Graph. Anything else
+/// (file:, http:, other hosts) came from message content we do not trust.
+pub fn safe_content_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else { return false };
+    let Some(host) = u.host_str().map(str::to_ascii_lowercase) else { return false };
+    u.scheme() == "https"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && FILE_HOSTS.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
 /// Teams message ids are only unique inside a chat, so the stored id carries both.
 pub fn external_id(chat_id: &str, message_id: &str) -> String {
     format!("{chat_id}/{message_id}")
@@ -270,7 +284,7 @@ pub fn map_message(msg: &ChatMessage, chat: &Chat, self_id: &str, self_name: &st
                 filename: a.name.clone().or_else(|| a.id.clone()).unwrap_or_else(|| "attachment".into()),
                 mime_type: "application/octet-stream".into(),
                 size: 0,
-                url: a.content_url.clone(),
+                url: a.content_url.clone().filter(|u| safe_content_url(u)),
                 key: None,
                 iv: None,
             }),

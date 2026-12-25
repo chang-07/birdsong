@@ -174,6 +174,12 @@ fn cursor_key(chan: &str) -> String {
     format!("slack.ts.{chan}")
 }
 
+/// An unfilled stretch of history, stored as "oldest latest": messages after
+/// `oldest` and before `latest` are not read yet. Empty means none.
+fn gap_key(chan: &str) -> String {
+    format!("slack.gap.{chan}")
+}
+
 fn thread_key(chan: &str, parent: &str) -> String {
     format!("slack.thread.{chan}.{parent}")
 }
@@ -467,14 +473,23 @@ impl Inner {
         let key = cursor_key(id);
         let cursor = ctx.cursor(&key);
         let first = cursor.is_none();
+        // An older gap left by an earlier poll continues first, so a long
+        // absence fills over several polls instead of being dropped.
+        let old_gap = self.fill_gap(ctx, &chan, &title).await?;
         let limit = if first { self.options.backfill } else { POLL_PAGE };
         let (mut msgs, mut has_more) = self.history(id, &[("limit", limit.to_string())]).await?;
+        let mut new_gap = None;
         if let Some(c) = &cursor {
             // Every message on the page is new and there are more: page back
             // (`latest` = the oldest seen) until the saved cursor.
             let mut pages = 0;
-            while has_more && pages < MAX_GAP_PAGES && msgs.iter().all(|m| ts_cmp(&m.ts, c) == std::cmp::Ordering::Greater) {
+            while has_more && msgs.iter().all(|m| ts_cmp(&m.ts, c) == std::cmp::Ordering::Greater) {
                 let Some(oldest_seen) = msgs.iter().map(|m| m.ts.clone()).min_by(|a, b| ts_cmp(a, b)) else { break };
+                if pages >= MAX_GAP_PAGES {
+                    // Out of pages for this poll: remember where to go on.
+                    new_gap = Some((old_gap.clone().map_or_else(|| c.clone(), |(low, _)| low), oldest_seen));
+                    break;
+                }
                 let params = [("limit", "200".to_string()), ("oldest", c.clone()), ("latest", oldest_seen)];
                 let (more, more_left) = self.history(id, &params).await?;
                 if more.is_empty() {
@@ -496,25 +511,9 @@ impl Inner {
         msgs.sort_by(|a, b| ts_cmp(&a.ts, &b.ts));
         self.resolve_messages(&msgs).await;
         self.deliver(ctx, &chan, &title, &msgs, read_before.as_deref(), None)?;
-        let threads: Vec<SlackMessage> = msgs
-            .iter()
-            .filter(|m| m.is_parent())
-            .filter(|m| {
-                let seen = ctx.cursor(&thread_key(id, &m.ts));
-                match (&m.latest_reply, &seen) {
-                    (Some(l), Some(s)) => ts_cmp(l, s) == std::cmp::Ordering::Greater,
-                    (Some(_), None) => true,
-                    _ => false,
-                }
-            })
-            .rev()
-            .take(self.options.max_threads)
-            .cloned()
-            .collect();
-        for parent in threads {
-            if let Err(e) = self.sync_thread(ctx, &chan, &title, &parent, read_before.as_deref()).await {
-                tracing::debug!(chan = %id, "Slack thread {} skipped: {e:#}", parent.ts);
-            }
+        self.sync_threads(ctx, &chan, &title, &msgs, read_before.as_deref()).await;
+        if let Some((low, high)) = &new_gap {
+            ctx.set_cursor(&gap_key(id), &format!("{low} {high}"));
         }
         if let Some(newest) = msgs.iter().filter(|m| !m.is_reply()).map(|m| m.ts.clone()).max_by(|a, b| ts_cmp(a, b))
             && cursor.as_deref().is_none_or(|c| ts_cmp(&newest, c) == std::cmp::Ordering::Greater)
@@ -530,6 +529,68 @@ impl Inner {
             ctx.set_cursor(&key, "0");
         }
         Ok(())
+    }
+
+    /// Reads up to `MAX_GAP_PAGES` pages of a stored gap, newest first.
+    /// Returns the gap that is still open afterwards.
+    async fn fill_gap(&self, ctx: &Context, chan: &Chan, title: &str) -> anyhow::Result<Option<(String, String)>> {
+        let gkey = gap_key(&chan.id);
+        let Some(stored) = ctx.cursor(&gkey).filter(|g| !g.is_empty()) else { return Ok(None) };
+        let Some((low, mut high)) = stored.split_once(' ').map(|(l, h)| (l.to_string(), h.to_string())) else {
+            ctx.set_cursor(&gkey, "");
+            return Ok(None);
+        };
+        let mut msgs = Vec::new();
+        let mut open = true;
+        for _ in 0..MAX_GAP_PAGES {
+            let params = [("limit", "200".to_string()), ("oldest", low.clone()), ("latest", high.clone())];
+            let (more, more_left) = self.history(&chan.id, &params).await?;
+            let oldest = more.iter().map(|m| m.ts.clone()).min_by(|a, b| ts_cmp(a, b));
+            msgs.extend(more);
+            match oldest {
+                Some(o) if more_left => high = o,
+                _ => {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        msgs.sort_by(|a, b| ts_cmp(&a.ts, &b.ts));
+        self.resolve_messages(&msgs).await;
+        // Everything in the gap is newer than the cursor it started from.
+        self.deliver(ctx, chan, title, &msgs, Some(&low), None)?;
+        self.sync_threads(ctx, chan, title, &msgs, Some(&low)).await;
+        if open {
+            ctx.set_cursor(&gkey, &format!("{low} {high}"));
+            Ok(Some((low, high)))
+        } else {
+            ctx.set_cursor(&gkey, "");
+            Ok(None)
+        }
+    }
+
+    /// Reads replies of the thread parents in `msgs` that have new replies.
+    async fn sync_threads(&self, ctx: &Context, chan: &Chan, title: &str, msgs: &[SlackMessage], read_before: Option<&str>) {
+        let threads: Vec<SlackMessage> = msgs
+            .iter()
+            .filter(|m| m.is_parent())
+            .filter(|m| {
+                let seen = ctx.cursor(&thread_key(&chan.id, &m.ts));
+                match (&m.latest_reply, &seen) {
+                    (Some(l), Some(s)) => ts_cmp(l, s) == std::cmp::Ordering::Greater,
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            })
+            .rev()
+            .take(self.options.max_threads)
+            .cloned()
+            .collect();
+        for parent in threads {
+            if let Err(e) = self.sync_thread(ctx, chan, title, &parent, read_before).await {
+                tracing::debug!(chan = %chan.id, "Slack thread {} skipped: {e:#}", parent.ts);
+            }
+        }
     }
 
     async fn sync_thread(&self, ctx: &Context, chan: &Chan, title: &str, parent: &SlackMessage, read_before: Option<&str>) -> anyhow::Result<()> {
@@ -753,7 +814,11 @@ impl Connector for SlackConnector {
 
         let mut last_refresh = Instant::now();
         let mut last_pass = Instant::now();
-        let tick = inner.options.poll.min(Duration::from_secs(15));
+        // One timer for the whole loop: a busy socket must not keep pushing
+        // the refresh and the safety pass back.
+        let mut ticker = tokio::time::interval(inner.options.poll.min(Duration::from_secs(15)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
         let mut feed_open = inner.app.is_some();
         // Set when the socket dropped: the next `Up` means events were missed.
         let mut dropped = false;
@@ -761,12 +826,13 @@ impl Connector for SlackConnector {
             let event = if feed_open {
                 tokio::select! {
                     ev = feed.recv() => ev,
-                    _ = tokio::time::sleep(tick) => None,
+                    _ = ticker.tick() => None,
                 }
             } else {
-                tokio::time::sleep(tick).await;
+                ticker.tick().await;
                 None
             };
+            let had_event = event.is_some();
             if feed_open && event.is_none() && feed.is_closed() {
                 feed_open = false;
             }
@@ -793,7 +859,6 @@ impl Connector for SlackConnector {
                     inner.sync_all(&ctx).await?;
                     last_pass = Instant::now();
                 }
-                continue;
             }
             if last_refresh.elapsed() >= CHANNEL_REFRESH {
                 last_refresh = Instant::now();
@@ -809,6 +874,9 @@ impl Connector for SlackConnector {
                     inner.sync_all(&ctx).await?;
                     last_pass = Instant::now();
                 }
+                continue;
+            }
+            if had_event {
                 continue;
             }
             if let Err(e) = inner.poll_due(&ctx).await {

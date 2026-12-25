@@ -10,7 +10,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::avatars;
+use crate::{avatars, readstate};
 use crate::transport::read_limited;
 
 pub const KEYCHAIN_SERVICE: &str = "beeper-desktop-api";
@@ -319,7 +319,7 @@ impl BeeperClient {
         let data = read_limited(resp, MAX_BODY).await?;
         if !(200..300).contains(&status) {
             let detail: String = String::from_utf8_lossy(&data).chars().take(200).collect();
-            anyhow::bail!("Beeper API {status}: {detail}");
+            return Err(BeeperApiError { status, detail }.into());
         }
         if data.is_empty() {
             return Ok(Value::Null);
@@ -435,6 +435,28 @@ impl BeeperClient {
         self.request(Method::POST, &format!("/v1/chats/{}/read", encode_id(chat_id)), &[], None).await?;
         Ok(())
     }
+}
+
+/// A non-2xx reply from the Beeper Desktop API.
+#[derive(Debug)]
+pub struct BeeperApiError {
+    pub status: u16,
+    pub detail: String,
+}
+
+impl std::fmt::Display for BeeperApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Beeper API {}: {}", self.status, self.detail)
+    }
+}
+
+impl std::error::Error for BeeperApiError {}
+
+/// True when the API refused the request itself (a stale cursor), not when it
+/// failed for a passing reason: a timeout, a 5xx, rate limiting or a bad token.
+fn cursor_rejected(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<BeeperApiError>()
+        .is_some_and(|a| (400..500).contains(&a.status) && !matches!(a.status, 401 | 403 | 408 | 429))
 }
 
 pub fn capitalized(s: &str) -> String {
@@ -602,7 +624,25 @@ fn register_avatars(chat: &BeeperChat) {
 }
 
 /// Most pages one chat may read per poll when catching up from its cursor.
+/// A longer gap goes on from the saved cursor at the next poll.
 const MAX_POLL_PAGES: usize = 5;
+
+/// What one `catch_up` read.
+struct CaughtUp {
+    seen: HashSet<String>,
+    /// The page cap stopped the read with pages still left after the cursor.
+    more: bool,
+}
+
+/// Marks a chat's stored messages read when Beeper reports it has no unread
+/// messages, after the user read it on another device. No receipt is sent.
+fn import_read(ctx: &Context, chat: &BeeperChat) {
+    if chat.unread_count != Some(0) {
+        return;
+    }
+    let until = parse_time(chat.last_activity.as_deref()).unwrap_or(i64::MAX);
+    readstate::mark_read_until(ctx, &chat.id, until);
+}
 
 fn cursor_key(chat_id: &str) -> String {
     format!("beeper.cursor.{chat_id}")
@@ -737,14 +777,21 @@ impl BeeperInner {
     async fn backfill_chat(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<()> {
         let key = cursor_key(&chat.id);
         let page = self.client.messages(&chat.id, None, None).await?;
+        let mut gap_open = false;
         if ctx.cursor(&key).is_some() && !self.reaches_stored(ctx, &page) {
-            self.catch_up(ctx, chat).await?;
+            gap_open = self.catch_up(ctx, chat).await?.is_some_and(|c| c.more);
         }
         self.register_people(chat, &page.items).await;
         deliver_page(ctx, chat, &page.items, &self.account, true)?;
+        // While the gap is open the cursor stays inside it and the chat stays out
+        // of `last_activity`, so the next poll reads on from there.
+        if gap_open {
+            return Ok(());
+        }
         if let Some(c) = &page.newest_cursor {
             ctx.set_cursor(&key, c);
         }
+        import_read(ctx, chat);
         self.last_activity.lock().insert(chat.id.clone(), activity(chat));
         Ok(())
     }
@@ -776,10 +823,12 @@ impl BeeperInner {
 
     /// Pages forward from the saved cursor (at most `MAX_POLL_PAGES` pages) and
     /// saves the new cursor once each page is stored. Without a saved cursor it
-    /// reads the latest page. A rejected cursor falls back to the latest page.
-    async fn catch_up(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<Option<HashSet<String>>> {
+    /// reads the latest page. Only a cursor the API rejects (a 4xx) falls back to
+    /// the latest page; any other failure keeps the cursor for the next poll.
+    async fn catch_up(&self, ctx: &Context, chat: &BeeperChat) -> anyhow::Result<Option<CaughtUp>> {
         let key = cursor_key(&chat.id);
         let mut seen = HashSet::new();
+        let mut more = false;
         let Some(mut cursor) = ctx.cursor(&key) else {
             self.latest(ctx, chat).await?;
             return Ok(None);
@@ -787,11 +836,12 @@ impl BeeperInner {
         for _ in 0..MAX_POLL_PAGES {
             let page = match self.client.messages(&chat.id, Some(&cursor), Some("after")).await {
                 Ok(p) => p,
-                Err(e) => {
+                Err(e) if cursor_rejected(&e) => {
                     tracing::debug!(chat = %chat.id, "Beeper cursor rejected, reading the latest page: {e:#}");
                     self.latest(ctx, chat).await?;
                     return Ok(None);
                 }
+                Err(e) => return Err(e),
             };
             self.register_people(chat, &page.items).await;
             deliver_page(ctx, chat, &page.items, &self.account, false)?;
@@ -801,11 +851,17 @@ impl BeeperInner {
                 ctx.set_cursor(&key, n);
             }
             match next {
-                Some(n) if page.has_more == Some(true) => cursor = n,
-                _ => break,
+                Some(n) if page.has_more == Some(true) => {
+                    cursor = n;
+                    more = true;
+                }
+                _ => {
+                    more = false;
+                    break;
+                }
             }
         }
-        Ok(Some(seen))
+        Ok(Some(CaughtUp { seen, more }))
     }
 
     async fn apply(&self, ctx: &Context, chat_id: &str, work: ChatWork) {
@@ -826,15 +882,20 @@ impl BeeperInner {
             return;
         }
         let done = async {
-            let Some(seen) = self.catch_up(ctx, &chat).await? else { return anyhow::Ok(()) };
-            let unseen = work.messages && (work.unknown || work.ids.iter().any(|id| !seen.contains(id)));
+            let Some(caught) = self.catch_up(ctx, &chat).await? else { return anyhow::Ok(true) };
+            // With a gap still open, jumping to the latest page would move the cursor past it.
+            if caught.more {
+                return Ok(false);
+            }
+            let unseen = work.messages && (work.unknown || work.ids.iter().any(|id| !caught.seen.contains(id)));
             if retitled || unseen {
                 self.latest(ctx, &chat).await?;
             }
-            Ok(())
+            Ok(true)
         }
         .await;
-        if done.is_ok() {
+        if matches!(done, Ok(true)) {
+            import_read(ctx, &chat);
             self.last_activity.lock().insert(chat_id.to_string(), activity(&chat));
         }
         avatars::persist();
@@ -858,8 +919,13 @@ impl BeeperInner {
             if self.last_activity.lock().get(&chat.id) == Some(&now) {
                 continue;
             }
-            if self.catch_up(ctx, chat).await.is_ok() {
-                self.last_activity.lock().insert(chat.id.clone(), now);
+            match self.catch_up(ctx, chat).await {
+                // A gap still open stays out of `last_activity`, so the next poll reads on.
+                Ok(Some(CaughtUp { more: true, .. })) | Err(_) => {}
+                Ok(_) => {
+                    import_read(ctx, chat);
+                    self.last_activity.lock().insert(chat.id.clone(), now);
+                }
             }
         }
         avatars::persist();

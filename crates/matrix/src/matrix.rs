@@ -15,7 +15,7 @@ use url::Url;
 use crate::crypto::{self, Crypto, ImportResult, SyncSlice};
 use crate::naming::{self, ENCRYPTED_PLACEHOLDER, INCREMENTAL_SYNC_FILTER, INITIAL_SYNC_FILTER, localpart, str_field};
 use crate::transport::{Http, MatrixError, escape, is_not_found, matrix_error};
-use crate::{avatars, cryptolog, media, ssss};
+use crate::{avatars, cryptolog, media, readstate, ssss};
 
 /// Most /messages pages fetched to close one room's gap per sync.
 const MAX_GAP_PAGES: usize = 10;
@@ -41,6 +41,8 @@ pub mod keys {
     pub const BACKUP_CREDENTIALS_FILE: &str = "backup-credentials.json";
     pub const DEVICE_ID_FILE: &str = "device-id";
     pub const ROOM_NAME_BACKOFF: &str = "roomname.backoff";
+    /// Rooms whose gap fill stopped at the page cap: room id to `/messages` tokens to resume from.
+    pub const GAPS: &str = "gaps";
     /// Where the Swift app (bundle id com.omnibox.app) saved each Matrix account's device id. Read-only fallback;
     /// the Rust app keeps device ids in files, so this domain never follows the bundle id.
     pub const LEGACY_PREFS_DOMAIN: &str = "com.omnibox.app";
@@ -235,6 +237,12 @@ impl<'a> Sink<'a> {
         (m.account_id == self.ctx.account_id && m.external_id == external_id).then_some(m.sender_handle)
     }
 
+    /// True when `external_id` is stored as a locked placeholder.
+    fn is_locked(&self, external_id: &str) -> bool {
+        let id = birdsong_core::Store::identifier(&[&self.ctx.account_id, external_id]);
+        self.ctx.store.message(&id).ok().flatten().is_some_and(|m| m.body == ENCRYPTED_PLACEHOLDER)
+    }
+
     fn react(&mut self, id: &str, keys: &[String]) {
         self.flush();
         self.ctx.react(id, keys);
@@ -309,6 +317,12 @@ impl MatrixConnector {
     pub(crate) async fn sync_for_tests(&self, ctx: &Context) -> anyhow::Result<()> {
         self.inner.set_ctx(ctx);
         self.inner.sync_once(ctx).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn unlock_or_resync_for_tests(&self, ctx: &Context) {
+        self.inner.set_ctx(ctx);
+        self.inner.unlock_or_resync().await;
     }
 
     #[cfg(test)]
@@ -673,6 +687,8 @@ impl Inner {
                 self.retry_pending(None).await;
             }
         }
+        // Gaps left open by an earlier sync go first; one this sync opens waits for the next.
+        self.resume_gaps(ctx).await;
         self.process_inner(ctx, &json, since.is_some()).await?;
         if let Some(next) = str_field(&json, "next_batch")
             && self.resyncs.load(Ordering::SeqCst) == generation
@@ -740,12 +756,14 @@ impl Inner {
     }
 
     /// Pages backwards from `prev_batch` until it reaches a message we already
-    /// hold, the room start, or `MAX_GAP_PAGES`. Returns events oldest first.
-    async fn fetch_gap(&self, ctx: &Context, room_id: &str, prev_batch: &str) -> anyhow::Result<Vec<Value>> {
+    /// hold, the room start, or `MAX_GAP_PAGES`. Returns events oldest first, and
+    /// the token to go on from when the page cap cut the fill short.
+    async fn fetch_gap(&self, ctx: &Context, room_id: &str, prev_batch: &str) -> anyhow::Result<(Vec<Value>, Option<String>)> {
         let path = format!("/_matrix/client/v3/rooms/{}/messages", escape(room_id));
         let mut token = prev_batch.to_string();
         let mut newest_first: Vec<Value> = Vec::new();
-        'pages: for _ in 0..MAX_GAP_PAGES {
+        let mut resume = None;
+        'pages: for page_no in 0..MAX_GAP_PAGES {
             let query = [("dir", "b"), ("from", token.as_str()), ("limit", "100"), ("filter", GAP_FILTER)];
             let page = Value::Object(self.http.get(&path, &query).await?);
             let chunk = page.get("chunk").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -760,25 +778,110 @@ impl Inner {
                 newest_first.push(event.clone());
             }
             match str_field(&page, "end") {
-                Some(end) if !chunk.is_empty() && end != token => token = end.to_string(),
+                Some(end) if !chunk.is_empty() && end != token => {
+                    token = end.to_string();
+                    if page_no + 1 == MAX_GAP_PAGES {
+                        resume = Some(token.clone());
+                    }
+                }
                 _ => break,
             }
         }
         newest_first.reverse();
-        Ok(newest_first)
+        Ok((newest_first, resume))
+    }
+
+    fn load_gaps(ctx: &Context) -> HashMap<String, Vec<String>> {
+        ctx.cursor(keys::GAPS).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
+    }
+
+    fn save_gaps(ctx: &Context, gaps: &HashMap<String, Vec<String>>) {
+        ctx.set_cursor(keys::GAPS, &serde_json::to_string(gaps).unwrap_or_default());
+    }
+
+    fn remember_gap(ctx: &Context, room_id: &str, token: String) {
+        let mut gaps = Self::load_gaps(ctx);
+        let tokens = gaps.entry(room_id.to_string()).or_default();
+        if !tokens.contains(&token) {
+            tokens.push(token);
+        }
+        Self::save_gaps(ctx, &gaps);
+    }
+
+    /// Continues gap fills that stopped at the page cap, so a long gap closes over
+    /// several syncs instead of losing its middle.
+    async fn resume_gaps(&self, ctx: &Context) {
+        let gaps = Self::load_gaps(ctx);
+        if gaps.is_empty() {
+            return;
+        }
+        let mut left: HashMap<String, Vec<String>> = HashMap::new();
+        let mut sink = Sink::new(ctx);
+        for (room_id, tokens) in gaps {
+            for token in tokens {
+                match self.fetch_gap(ctx, &room_id, &token).await {
+                    Ok((events, resume)) => {
+                        for event in &events {
+                            self.handle(&mut sink, event, &room_id).await;
+                        }
+                        left.entry(room_id.clone()).or_default().extend(resume);
+                    }
+                    Err(e) if matrix_error(&e).is_some_and(|m| matches!(m.status, 403 | 404)) => {}
+                    Err(_) => left.entry(room_id.clone()).or_default().push(token),
+                }
+            }
+        }
+        // A failed save keeps the old tokens, so the same pages are read again.
+        if sink.finish().is_ok() {
+            left.retain(|_, t| !t.is_empty());
+            Self::save_gaps(ctx, &left);
+        }
+    }
+
+    /// When the user last read this room on any device, from their own read
+    /// receipt or `m.fully_read` marker in this sync response.
+    fn read_marker(&self, ctx: &Context, room: &Value) -> Option<birdsong_core::Millis> {
+        let me = self.me();
+        let sent_at = |event_id: &str| {
+            let id = birdsong_core::Store::identifier(&[&self.account_id, event_id]);
+            ctx.store.message(&id).ok().flatten().map(|m| m.sent_at)
+        };
+        let mut best: Option<birdsong_core::Millis> = None;
+        for e in naming::arr(room.get("ephemeral").unwrap_or(&Value::Null), "events") {
+            if str_field(e, "type") != Some("m.receipt") {
+                continue;
+            }
+            let Some(content) = e.get("content").and_then(Value::as_object) else { continue };
+            for (event_id, kinds) in content {
+                for kind in ["m.read", "m.read.private"] {
+                    let Some(r) = kinds.get(kind).and_then(|k| k.get(me)) else { continue };
+                    // A receipt on an event we do not store (a reaction, an edit) still dates the read.
+                    let at = sent_at(event_id).or_else(|| r.get("ts").and_then(Value::as_i64));
+                    best = best.max(at);
+                }
+            }
+        }
+        for e in naming::arr(room.get("account_data").unwrap_or(&Value::Null), "events") {
+            if str_field(e, "type") == Some("m.fully_read")
+                && let Some(event_id) = e.get("content").and_then(|c| str_field(c, "event_id"))
+            {
+                best = best.max(sent_at(event_id));
+            }
+        }
+        best
     }
 
     async fn process_joined(&self, sink: &mut Sink<'_>, room_id: &str, room: &Value, backfill: bool) -> anyhow::Result<()> {
         let limited = room.get("timeline").and_then(|t| t.get("limited")).and_then(Value::as_bool).unwrap_or(false);
         let prev_batch = room.get("timeline").and_then(|t| str_field(t, "prev_batch"));
-        let gap = match prev_batch {
+        let (gap, resume) = match prev_batch {
             Some(prev) if backfill && limited => match self.fetch_gap(sink.ctx, room_id, prev).await {
                 Ok(g) => g,
                 // A room we cannot read history for must not stall every other room.
-                Err(e) if matrix_error(&e).is_some_and(|m| matches!(m.status, 403 | 404)) => Vec::new(),
+                Err(e) if matrix_error(&e).is_some_and(|m| matches!(m.status, 403 | 404)) => (Vec::new(), None),
                 Err(e) => return Err(e),
             },
-            _ => Vec::new(),
+            _ => (Vec::new(), None),
         };
         let timeline = naming::arr(room.get("timeline").unwrap_or(&Value::Null), "events");
         let state_events = naming::arr(room.get("state").unwrap_or(&Value::Null), "events");
@@ -808,6 +911,13 @@ impl Inner {
         }
         for event in gap.iter().chain(timeline) {
             self.handle(sink, event, room_id).await;
+        }
+        if let Some(token) = resume {
+            Self::remember_gap(sink.ctx, room_id, token);
+        }
+        if let Some(until) = self.read_marker(sink.ctx, room) {
+            sink.flush();
+            readstate::mark_read_until(sink.ctx, room_id, until);
         }
         Ok(())
     }
@@ -882,6 +992,15 @@ impl Inner {
                     obj.insert(k.to_string(), v.clone());
                 }
             }
+        }
+        // A re-sync delivers events stored earlier as locked placeholders; fill those in.
+        if let Some(id) = str_field(event, "event_id")
+            && sink.is_locked(id)
+            && let Some(body) = self.render_clear(&decrypted, str_field(event, "sender"), room_id)
+        {
+            sink.amend(id, &body);
+            let _ = sink.ctx.store.clear_pending_decryption(&self.account_id, id);
+            return;
         }
         match str_field(&decrypted, "type") {
             Some("m.room.message") => self.handle_message(sink, &decrypted, room_id),
@@ -1359,19 +1478,37 @@ impl Inner {
         Ok(result)
     }
 
+    /// Retries locked messages after new keys arrive. Only when locked messages
+    /// exist and none of them opens does it start a fresh sync. Stored history is
+    /// kept: events the fresh sync can now decrypt replace their placeholders.
     async fn unlock_or_resync(&self) {
+        let Some(ctx) = self.ctx() else { return };
+        let locked = ctx.store.pending_decryption_count(&self.account_id).unwrap_or(0);
         let unlocked = self.retry_pending_decryption().await;
-        cryptolog::write(&format!("unlocked {unlocked} previously locked messages"));
-        if unlocked == 0
-            && let Some(ctx) = self.ctx()
-        {
-            cryptolog::write("no retryable events; re-syncing this account from scratch");
+        cryptolog::write(&format!("unlocked {unlocked} of {locked} previously locked messages"));
+        if locked > 0 && unlocked == 0 {
+            cryptolog::write("no locked message opened; re-syncing this account, history kept");
             self.resyncs.fetch_add(1, Ordering::SeqCst);
-            let _ = ctx.store.delete_messages(&self.account_id);
             ctx.set_cursor(keys::SINCE, "");
             self.state.lock().rooms.clear();
             ctx.poke();
         }
+    }
+
+    /// The text a decrypted `m.room.message` shows in the feed.
+    fn render_clear(&self, clear: &Value, sender: Option<&str>, room_id: &str) -> Option<String> {
+        if str_field(clear, "type") != Some("m.room.message") {
+            return None;
+        }
+        let content = clear.get("content")?;
+        let raw = str_field(content, "body")?;
+        let body = if content.get("m.relates_to").and_then(|r| r.get("m.in_reply_to")).is_some() {
+            naming::strip_reply_fallback(raw)
+        } else {
+            raw.to_string()
+        };
+        let st = self.state.lock();
+        Some(naming::render(str_field(content, "msgtype"), &body, sender, st.rooms.get(room_id).map(|r| &r.members)))
     }
 
     fn full_retry_due(&self) -> bool {
@@ -1409,20 +1546,7 @@ impl Inner {
                 attempt = crypto.decrypt_logged(&event, room_id, false).await;
             }
             let Some(clear) = attempt else { continue };
-            if str_field(&clear, "type") != Some("m.room.message") {
-                continue;
-            }
-            let Some(content) = clear.get("content") else { continue };
-            let Some(raw) = str_field(content, "body") else { continue };
-            let body = if content.get("m.relates_to").and_then(|r| r.get("m.in_reply_to")).is_some() {
-                naming::strip_reply_fallback(raw)
-            } else {
-                raw.to_string()
-            };
-            let rendered = {
-                let st = self.state.lock();
-                naming::render(str_field(content, "msgtype"), &body, str_field(&event, "sender"), st.rooms.get(room_id).map(|r| &r.members))
-            };
+            let Some(rendered) = self.render_clear(&clear, str_field(&event, "sender"), room_id) else { continue };
             ctx.amend(external_id, &rendered);
             let _ = ctx.store.clear_pending_decryption(&self.account_id, external_id);
             unlocked += 1;

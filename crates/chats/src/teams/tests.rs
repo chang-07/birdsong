@@ -603,3 +603,100 @@ fn query_values_use_percent_twenty() {
         "https://graph.example.test/v1.0/chats/19:a@thread.v2/messages?$filter=lastModifiedDateTime%20gt%202026-12-01T10:01:00Z"
     );
 }
+
+#[test]
+fn attachment_links_must_be_https_file_hosts() {
+    assert!(map::safe_content_url("https://contoso.sharepoint.com/personal/x/Documents/a.pdf"));
+    assert!(map::safe_content_url("https://contoso-my.SharePoint.com/a"));
+    assert!(map::safe_content_url("https://graph.microsoft.com/v1.0/drives/x"));
+    assert!(!map::safe_content_url("file:///etc/passwd"));
+    assert!(!map::safe_content_url("http://contoso.sharepoint.com/a"));
+    assert!(!map::safe_content_url("https://sharepoint.com.evil.example/a"));
+    assert!(!map::safe_content_url("https://evilsharepoint.com/a"));
+    assert!(!map::safe_content_url("javascript:alert(1)"));
+    let mut v = message_json("9", "user-ada", "Ada Lovelace", "2026-12-01T10:00:00Z", "<p>file</p>");
+    v["attachments"] = json!([{"id": "a", "contentType": "reference", "name": "x.txt", "contentUrl": "file:///Users/x/secret"}]);
+    let (m, _, _) = message(mapped(v));
+    assert_eq!(m.attachments.len(), 1);
+    assert_eq!(m.attachments[0].url, None);
+}
+
+#[tokio::test]
+async fn long_retry_after_stops_the_round() {
+    let server = fake(|req, _| {
+        if req.target.starts_with("/v1.0/me?") {
+            return ok(me_json());
+        }
+        if req.target.starts_with("/v1.0/me/chats") {
+            return ok(json!({"value": [chat_json(CHAT, "2026-12-01T10:01:00Z")]}));
+        }
+        Reply { status: 429, headers: vec![("Retry-After", "600".into())], body: r#"{"error":{"code":"TooManyRequests"}}"#.into() }
+    })
+    .await;
+    let (ctx, _store, _rx) = context();
+    let teams = TeamsConnector::with_interval(account(), graph(&server.base), std::time::Duration::ZERO);
+    let err = teams.sync(&ctx).await.unwrap_err();
+    let t = err.downcast_ref::<graph::Throttled>().unwrap();
+    assert_eq!(t.wait, std::time::Duration::from_secs(600));
+    // Only one message request: the long wait is not slept through.
+    assert_eq!(server.requests().iter().filter(|r| r.target.contains("/messages")).count(), 1);
+}
+
+/// 300 changes since the cursor: one round reads 250, the rest is a gap the
+/// next round fills, even though the chat list did not change.
+#[tokio::test]
+async fn a_long_gap_fills_over_several_rounds() {
+    let at = |i: i64| (chrono::DateTime::from_timestamp(1_796_083_200 + i * 60, 0).unwrap()).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let server = fake(move |req, base| {
+        if req.target.starts_with("/v1.0/me?") {
+            return ok(me_json());
+        }
+        if req.target.starts_with("/v1.0/me/chats") {
+            return ok(json!({"value": [chat_json(CHAT, &at(300))]}));
+        }
+        let field = |k: &str| {
+            req.target.split(['&', '?']).find_map(|kv| kv.strip_prefix(k)).map(str::to_string)
+        };
+        // First page: the OData filter; next pages: our own skip token.
+        let (gt, lt, skip) = if let Some(skip) = field("skip=") {
+            (field("gt=").unwrap(), field("lt="), skip.parse::<usize>().unwrap())
+        } else {
+            let filter = field("$filter=").unwrap();
+            let gt = filter.split("gt ").nth(1).unwrap().split(' ').next().unwrap().to_string();
+            let lt = filter.split("lt ").nth(1).map(|s| s.trim().to_string());
+            (gt, lt, 0)
+        };
+        let (gt, lt) = (map::parse_time(Some(&gt)).unwrap(), lt.and_then(|l| map::parse_time(Some(&l))));
+        let inside: Vec<i64> = (1..=300)
+            .rev()
+            .filter(|i| {
+                let t = map::parse_time(Some(&at(*i))).unwrap();
+                t > gt && lt.is_none_or(|l| t < l)
+            })
+            .collect();
+        let page: Vec<Value> = inside
+            .iter()
+            .skip(skip)
+            .take(50)
+            .map(|i| message_json(&i.to_string(), "user-ada", "Ada Lovelace", &at(*i), &format!("<p>m{i}</p>")))
+            .collect();
+        let mut body = json!({"value": page});
+        if inside.len() > skip + 50 {
+            let lt = lt.map(|l| format!("&lt={}", chrono::DateTime::from_timestamp_millis(l).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+            body["@odata.nextLink"] = json!(format!("{base}chats/{CHAT}/messages?skip={}&gt={}{}", skip + 50, chrono::DateTime::from_timestamp_millis(gt).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Millis, true), lt.unwrap_or_default()));
+        }
+        ok(body)
+    })
+    .await;
+    let (ctx, store, _rx) = context();
+    ctx.set_cursor(&cursor_key(CHAT), &at(0));
+    let teams = TeamsConnector::with_interval(account(), graph(&server.base), std::time::Duration::ZERO);
+    teams.sync(&ctx).await.unwrap();
+    assert_eq!(stored(&store, CHAT).len(), 250);
+    assert_eq!(ctx.cursor(&cursor_key(CHAT)), Some(at(300)));
+    assert_eq!(ctx.cursor(&gap_key(CHAT)), Some(format!("{} {}", at(0), at(51))));
+
+    teams.sync(&ctx).await.unwrap();
+    assert_eq!(stored(&store, CHAT).len(), 300);
+    assert_eq!(ctx.cursor(&gap_key(CHAT)).as_deref(), Some(""));
+}

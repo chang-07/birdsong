@@ -8,14 +8,14 @@ use birdsong_core::{Account, Connector, ConnectorState, Context, Conversation, I
 use parking_lot::Mutex;
 use rusqlite::Connection;
 
-use super::{Chat, People, Row, chats, messages, people, to_incoming};
+use super::{Chat, People, Row, chats, messages, messages_after, people, to_incoming};
 
 /// Chats read on each pass, most recent first.
 const CHATS: i64 = 80;
 /// Messages taken from each chat the first time Birdsong sees it.
 const FIRST_PASS: i64 = 50;
-/// Messages taken from a chat on later passes; more than this since the last
-/// pass means a long gap, and the newest ones win.
+/// Messages read per page on later passes. A longer gap is read in several
+/// pages, oldest first, so none of it is skipped.
 const LIVE_PASS: i64 = 500;
 /// Newest messages of a chat that WhatsApp's unread count is matched against.
 const READ_WINDOW: i64 = 30;
@@ -120,11 +120,35 @@ impl Inner {
     fn sync_chat(&self, ctx: &Context, db: &Connection, ppl: &People, chat: &Chat) -> anyhow::Result<usize> {
         let key = chat_key(&chat.jid);
         let cursor = ctx.cursor(&key).and_then(|v| v.parse::<i64>().ok());
-        let rows = messages(db, chat.pk, cursor.unwrap_or(0), if cursor.is_some() { LIVE_PASS } else { FIRST_PASS })?;
-        let Some(last) = rows.last().map(|r| r.pk) else { return Ok(0) };
-        let batch = incoming(&rows, chat, ppl);
-        let n = ctx.try_deliver_batch(&batch)?;
-        ctx.set_cursor(&key, &last.to_string());
+        let rows = match cursor {
+            Some(after) => {
+                let mut all = Vec::new();
+                loop {
+                    let from = all.last().map_or(after, |r: &Row| r.pk);
+                    let page = messages_after(db, chat.pk, from, LIVE_PASS)?;
+                    let full = i64::try_from(page.len()).unwrap_or(i64::MAX) >= LIVE_PASS;
+                    all.extend(page);
+                    if !full {
+                        break;
+                    }
+                }
+                all
+            }
+            None => messages(db, chat.pk, 0, FIRST_PASS)?,
+        };
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        // The unread count covers the newest messages, so it is matched against
+        // every row read, not each page alone.
+        let unread = unread_ids(&rows, chat.unread);
+        let mut n = 0;
+        for page in rows.chunks(usize::try_from(LIVE_PASS).unwrap_or(500)) {
+            n += ctx.try_deliver_batch(&incoming_with(page, &unread, chat, ppl))?;
+            if let Some(last) = page.last() {
+                ctx.set_cursor(&key, &last.pk.to_string());
+            }
+        }
         if n > 0 || cursor.is_none() {
             ctx.rename(&chat.jid, &chat.title);
         }
@@ -134,8 +158,13 @@ impl Inner {
 
 /// Maps rows to messages. The newest `chat.unread` messages from others are
 /// unread, as WhatsApp counts them; everything older is read.
+#[cfg(test)]
 pub(crate) fn incoming(rows: &[Row], chat: &Chat, ppl: &People) -> Vec<IncomingMessage> {
-    let unread = unread_ids(rows, chat.unread);
+    incoming_with(rows, &unread_ids(rows, chat.unread), chat, ppl)
+}
+
+/// Maps rows to messages; those in `unread` are unread.
+fn incoming_with(rows: &[Row], unread: &[i64], chat: &Chat, ppl: &People) -> Vec<IncomingMessage> {
     rows.iter().filter_map(|r| to_incoming(r, chat, ppl, !unread.contains(&r.pk))).collect()
 }
 

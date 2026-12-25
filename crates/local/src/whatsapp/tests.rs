@@ -173,3 +173,29 @@ async fn connector_syncs_new_rows_and_reads_from_the_phone() {
     let conv = store.conversation_by_external("whatsapp", "111@lid").unwrap().unwrap();
     assert_eq!(conv.unread_count, 0, "read on the phone means read here");
 }
+
+#[tokio::test]
+async fn a_long_gap_is_read_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = fixture(dir.path());
+    let (store, ctx) = harness();
+    let c = WhatsAppConnector::for_tests(account(), dir.path().to_path_buf());
+    c.sync_once(&ctx).await.unwrap();
+
+    let tx = writer.unchecked_transaction().unwrap();
+    for i in 0..1_234_i64 {
+        tx.execute(
+            "INSERT INTO ZWAMESSAGE VALUES (?1, 1, ?2, 0, 0, 'gap', ?3, '111@lid', NULL, NULL, NULL)",
+            params![100 + i, format!("G{i}"), 800_001_000 + i],
+        )
+        .unwrap();
+    }
+    tx.execute("UPDATE ZWACHATSESSION SET ZUNREADCOUNT = 3 WHERE Z_PK = 1", []).unwrap();
+    tx.commit().unwrap();
+
+    assert_eq!(c.sync_once(&ctx).await.unwrap(), 1_234, "every message of the gap arrives, not only the newest 500");
+    let conv = store.conversation_by_external("whatsapp", "111@lid").unwrap().unwrap();
+    let (_, tail) = store.conversation_tail(&conv.id, 2_000).unwrap().unwrap();
+    let unread: Vec<&str> = tail.iter().filter(|m| m.external_id.starts_with('G') && !m.read).map(|m| m.external_id.as_str()).collect();
+    assert_eq!(unread.len(), 3, "only the newest gap messages count as unread");
+}

@@ -1996,3 +1996,138 @@ async fn bench_beeper_request_counts() {
     }
     eprintln!("5 quiet polls:         {:?}", since(&m, mark));
 }
+
+/// The `from=` token of a `/messages` request.
+fn from_token(path: &str) -> Option<String> {
+    path.split(['?', '&']).find_map(|kv| kv.strip_prefix("from=")).map(str::to_string)
+}
+
+#[tokio::test]
+async fn a_gap_longer_than_the_page_cap_fills_over_several_syncs() {
+    home();
+    let room = "!longgap:example.org";
+    let m = mock(Arc::new(move |r: &Req| {
+        if r.path.contains("/sync") && r.path.contains("since=s0") {
+            return ok(json!({"next_batch": "s1", "rooms": {"join": {room: {"timeline": {"limited": true, "prev_batch": "p0", "events": [text_event("$new", 1_000)]}}}}}));
+        }
+        if r.path.contains("/sync") {
+            return ok(json!({"next_batch": "s2"}));
+        }
+        if r.path.contains("/messages") {
+            let n: u64 = from_token(&r.path).and_then(|t| t.strip_prefix('p').and_then(|n| n.parse().ok())).unwrap_or(0);
+            let chunk = if n < 15 { vec![text_event(&format!("$g{n}"), 900 - n)] } else { vec![text_event("$old", 10)] };
+            return ok(json!({"chunk": chunk, "end": format!("p{}", n + 1)}));
+        }
+        ok(json!({}))
+    }))
+    .await;
+    let (ctx, store, _rx) = context("acct-longgap");
+    let c = connector("acct-longgap", &m.base);
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [text_event("$old", 10)]}}}}})).await;
+    ctx.set_cursor(keys::SINCE, "s0");
+
+    c.sync_for_tests(&ctx).await.unwrap();
+    assert_eq!(messages(&store, "acct-longgap", room).len(), 2 + 10, "the first sync reads up to the page cap");
+    assert!(ctx.cursor(keys::GAPS).is_some_and(|g| g.contains("p10")), "the rest of the gap is remembered");
+
+    c.sync_for_tests(&ctx).await.unwrap();
+    let mut ids: Vec<String> = messages(&store, "acct-longgap", room).into_iter().map(|m| m.external_id).collect();
+    ids.sort();
+    let mut want: Vec<String> = (0..15).map(|n| format!("$g{n}")).chain(["$new".into(), "$old".into()]).collect();
+    want.sort();
+    assert_eq!(ids, want, "the next sync closes the gap");
+    assert_eq!(ctx.cursor(keys::GAPS).as_deref(), Some("{}"));
+}
+
+#[tokio::test]
+async fn read_receipts_from_other_devices_mark_messages_read() {
+    home();
+    let room = "!reads:example.org";
+    let (ctx, store, _rx) = context("acct-reads");
+    let c = connector("acct-reads", "http://127.0.0.1:9");
+    let events = [text_event("$a", 10), text_event("$b", 20), text_event("$c", 30)];
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": events}}}}})).await;
+    let unread = |store: &Store| -> Vec<String> {
+        messages(store, "acct-reads", room).into_iter().filter(|m| !m.read).map(|m| m.external_id).collect()
+    };
+    assert_eq!(unread(&store), ["$a", "$b", "$c"]);
+
+    let someone_else = json!({"type": "m.receipt", "content": {"$c": {"m.read": {"@ann:example.org": {"ts": 99}}}}});
+    let mine = json!({"type": "m.receipt", "content": {"$b": {"m.read": {ME: {"ts": 25}}}}});
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"ephemeral": {"events": [someone_else, mine]}}}}})).await;
+    assert_eq!(unread(&store), ["$c"], "only our own receipt counts, up to the event it names");
+
+    let fully_read = json!({"type": "m.fully_read", "content": {"event_id": "$c"}});
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"account_data": {"events": [fully_read]}}}}})).await;
+    assert!(unread(&store).is_empty());
+}
+
+#[tokio::test]
+async fn a_key_import_with_nothing_locked_keeps_the_account() {
+    home();
+    let room = "!keep:example.org";
+    let (ctx, store, _rx) = context("acct-keep");
+    let c = connector("acct-keep", "http://127.0.0.1:9");
+    c.process_sync(&ctx, &json!({"rooms": {"join": {room: {"timeline": {"events": [text_event("$k", 10)]}}}}})).await;
+    ctx.set_cursor(keys::SINCE, "s9");
+
+    c.unlock_or_resync_for_tests(&ctx).await;
+    assert_eq!(ctx.cursor(keys::SINCE).as_deref(), Some("s9"), "nothing was locked, so nothing re-syncs");
+    assert_eq!(messages(&store, "acct-keep", room).len(), 1);
+
+    store.remember_undecrypted("acct-keep", "$locked", room, "{}").unwrap();
+    store.remember_undecrypted("acct-keep", "$locked2", room, r#"{"content": {}}"#).unwrap();
+    c.unlock_or_resync_for_tests(&ctx).await;
+    assert_eq!(ctx.cursor(keys::SINCE).as_deref(), Some(""), "locked messages that stay locked start a fresh sync");
+    assert_eq!(messages(&store, "acct-keep", room).len(), 1, "a re-sync keeps stored history");
+}
+
+#[tokio::test]
+async fn beeper_long_gap_fills_over_several_polls_and_survives_errors() {
+    home();
+    let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let unread = Arc::new(std::sync::atomic::AtomicI64::new(1));
+    let (f, u) = (failing.clone(), unread.clone());
+    let m = mock(Arc::new(move |r: &Req| {
+        let msg = |n: usize| json!({"id": format!("m{n}"), "senderID": "@q", "senderName": "Quinn", "timestamp": format!("2026-01-01T00:{n:02}:00Z"), "text": "x", "isUnread": true});
+        if r.path.starts_with("/v1/chats?") {
+            let n = u.load(std::sync::atomic::Ordering::SeqCst);
+            return ok(json!({"items": [{"id": "!g:beeper.local", "network": "signal", "title": "Quinn", "lastActivity": "2026-01-01T00:59:00Z", "unreadCount": n}]}));
+        }
+        if !r.path.starts_with("/v1/chats/!g:beeper.local/messages") {
+            return status(404, json!({}));
+        }
+        let after = r.path.split(['?', '&']).find_map(|kv| kv.strip_prefix("cursor=c")).and_then(|n| n.parse::<usize>().ok());
+        match after {
+            Some(_) if f.load(std::sync::atomic::Ordering::SeqCst) => status(500, json!({})),
+            Some(k) if k < 9 => ok(json!({"items": [msg(k + 1)], "newestCursor": format!("c{}", k + 1), "hasMore": k + 1 < 9})),
+            Some(_) => ok(json!({"items": [], "newestCursor": "c9", "hasMore": false})),
+            None => ok(json!({"items": [msg(9)], "newestCursor": "c9", "hasMore": true})),
+        }
+    }))
+    .await;
+    let (ctx, store, _rx) = context("beeper-gap");
+    ctx.set_cursor("beeper.cursor.!g:beeper.local", "c0");
+    let c = beeper::BeeperConnector::with_options(beeper_account("beeper-gap"), beeper::BeeperClient::new(&m.base, "btok"), std::time::Duration::ZERO, 50);
+    c.run(ctx.clone()).await.unwrap();
+    assert_eq!(ctx.cursor("beeper.cursor.!g:beeper.local").as_deref(), Some("c5"), "the cursor stays inside the gap");
+
+    failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mark = m.log.lock().len();
+    c.poll(&ctx).await;
+    assert_eq!(ctx.cursor("beeper.cursor.!g:beeper.local").as_deref(), Some("c5"), "a 500 keeps the cursor");
+    assert_eq!(since(&m, mark).latest, 0, "a 500 does not jump to the latest page");
+
+    failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    c.poll(&ctx).await;
+    let mut ids: Vec<String> = messages(&store, "beeper-gap", "!g:beeper.local").into_iter().map(|m| m.external_id).collect();
+    ids.sort();
+    assert_eq!(ids, (1..=9).map(|n| format!("m{n}")).collect::<Vec<_>>(), "no message of the gap is lost");
+    assert!(messages(&store, "beeper-gap", "!g:beeper.local").iter().all(|m| !m.read));
+
+    unread.store(0, std::sync::atomic::Ordering::SeqCst);
+    let mark = m.log.lock().len();
+    c.poll(&ctx).await;
+    assert!(messages(&store, "beeper-gap", "!g:beeper.local").iter().all(|m| m.read), "read on another device means read here");
+    assert!(!m.log.lock()[mark..].iter().any(|r| r.path.ends_with("/read")), "importing read state sends no receipt");
+}
