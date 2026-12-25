@@ -10,7 +10,7 @@ use crate::beeper::BeeperClient;
 use crate::builtin::{self, ChatAccount, is_builtin_chat};
 use crate::calendar::{self, Access};
 use crate::error::{CliError, Res, fail};
-use crate::format::{self, describe, parse_iso, snippet, when};
+use crate::format::{self, MAX_BODY_CHARS, MAX_OUTPUT_CHARS, body_lines, cap_body, cap_entries, describe, parse_iso, snippet, speaker, when};
 use crate::imap::{FetchedMessage, ImapClient, Peeked};
 use crate::imessage::{IMessageReader, is_imessage_chat};
 use crate::matcher::{self, ChatCandidate, ChatMatch, DISTANT_PAST};
@@ -273,7 +273,7 @@ impl Commands {
                     .iter()
                     .map(|a| format!(" [{}: {}]", if a.mime_type.is_empty() { "file" } else { &a.mime_type }, a.filename))
                     .collect();
-                format!("{}  {who}: {}{files}", when(m.sent_at), m.body)
+                format!("{}  {}: {}{files}", when(m.sent_at), speaker(who), body_lines(&cap_body(&m.body, MAX_BODY_CHARS)))
             })
             .collect();
         if lines.is_empty() {
@@ -403,12 +403,29 @@ impl Commands {
     }
 
     pub fn read(&self, chat: &str, limit: i64) -> Res<String> {
+        let (header, messages) = self.read_lines(chat, limit)?;
+        let (kept, dropped) = cap_entries(messages, MAX_OUTPUT_CHARS, true);
+        let mut lines = header;
+        if dropped > 0 {
+            lines.push(format!("(truncated: {dropped} older messages not shown; the output limit is {MAX_OUTPUT_CHARS} characters)"));
+        }
+        lines.extend(kept);
+        Ok(lines.join("\n"))
+    }
+
+    /// The header lines and the message lines of a chat, oldest message first.
+    fn read_lines(&self, chat: &str, limit: i64) -> Res<(Vec<String>, Vec<String>)> {
         let (c, others) = self.resolve_chat(chat, false)?;
         let unread = if c.unread > 0 { format!(" · {} unread", c.unread) } else { String::new() };
         let mut lines = vec![format!("{} [{}] id={}{unread}", c.title, c.network, c.id)];
         if !others.is_empty() {
             lines.push(format!("(also matched: {})", others.iter().map(describe).collect::<Vec<_>>().join("; ")));
         }
+        let head = lines.len();
+        let split = move |mut lines: Vec<String>| {
+            let messages = lines.split_off(head);
+            Ok((lines, messages))
+        };
         if is_imessage_chat(&c.id) {
             let msgs = self.imessage.messages(&c.id, limit, 0)?;
             for m in &msgs {
@@ -417,16 +434,16 @@ impl Commands {
                     .iter()
                     .map(|a| format!(" [{}: {}]", if a.mime_type.is_empty() { "file" } else { &a.mime_type }, a.filename))
                     .collect();
-                lines.push(format!("{}  {}: {}{files}", when(m.date), m.sender_name, m.text));
+                lines.push(format!("{}  {}: {}{files}", when(m.date), speaker(&m.sender_name), body_lines(&cap_body(&m.text, MAX_BODY_CHARS))));
             }
             if msgs.is_empty() {
                 lines.push("(no messages)".into());
             }
-            return Ok(lines.join("\n"));
+            return split(lines);
         }
         if is_builtin_chat(&c.id) {
             lines.extend(self.builtin_messages(&c.id, limit)?);
-            return Ok(lines.join("\n"));
+            return split(lines);
         }
         let mut items = self.client()?.messages(&c.id)?.items;
         items.sort_by_key(|m| parse_iso(m.timestamp.as_deref()).unwrap_or(DISTANT_PAST));
@@ -441,12 +458,12 @@ impl Commands {
                 .map(|a| format!(" [{}: {}]", a.kind.as_deref().unwrap_or("file"), a.file_name.as_deref().unwrap_or("attachment")))
                 .collect();
             let at = parse_iso(m.timestamp.as_deref()).map(when).unwrap_or_else(|| "?".into());
-            lines.push(format!("{at}  {who}: {}{files}", m.text.as_deref().unwrap_or("")));
+            lines.push(format!("{at}  {}: {}{files}", speaker(who), body_lines(&cap_body(m.text.as_deref().unwrap_or(""), MAX_BODY_CHARS))));
         }
         if empty {
             lines.push("(no messages)".into());
         }
-        Ok(lines.join("\n"))
+        split(lines)
     }
 
     pub fn draft(&self, chat: &str, body: &str, created_by: &str) -> Res<String> {
@@ -596,7 +613,7 @@ impl Commands {
 
     pub fn mark_read(&self, targets: &[String], all: bool, source: Option<&str>) -> Res<String> {
         if !all && targets.is_empty() {
-            return fail("pass chats (ids or names from list_chats), or all: true");
+            return fail("pass chats (ids or names from list_chats)");
         }
         let source = source.map(str::to_lowercase);
         let platform = source.as_deref().and_then(builtin::platform_of);
@@ -673,7 +690,7 @@ impl Commands {
             return Ok(if pending_only { "No pending drafts.".into() } else { "(outbox empty)".into() });
         }
         let limit = usize_of(limit);
-        let mut lines: Vec<String> = items
+        let lines: Vec<String> = items
             .iter()
             .take(limit)
             .map(|i| {
@@ -682,15 +699,19 @@ impl Commands {
                     line.push_str(&format!("  cc {}", env.cc.join(", ")));
                 }
                 line.push_str("\n    ");
-                line.push_str(&i.body.replace('\n', "\n    "));
+                line.push_str(&body_lines(&cap_body(&i.body, MAX_BODY_CHARS)));
                 if let Some(e) = &i.error {
                     line.push_str(&format!("\n    error: {e}"));
                 }
                 line
             })
             .collect();
-        if items.len() > limit {
-            lines.push(format!("({} older; raise limit)", items.len() - limit));
+        let (mut lines, dropped) = cap_entries(lines, MAX_OUTPUT_CHARS, false);
+        let older = items.len().saturating_sub(limit);
+        if dropped > 0 {
+            lines.push(format!("(truncated: {} older drafts not shown; the output limit is {MAX_OUTPUT_CHARS} characters)", dropped + older));
+        } else if older > 0 {
+            lines.push(format!("({older} older; raise limit)"));
         }
         Ok(lines.join("\n"))
     }

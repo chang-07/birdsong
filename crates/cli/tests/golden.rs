@@ -319,10 +319,8 @@ fn drafts_only_queue_and_never_send() {
     );
 
     assert_eq!(err(&env, "draft_message", json!({"chat": "jordan", "body": "x"})).split('.').next(), Some("No chat matched \"jordan\""));
-    assert_eq!(
-        err(&env, "draft_message", json!({"chat": "i", "body": "x"})),
-        "\"i\" matches several chats; retry with one id: Sam Rivera [WhatsApp] id=!room1:beeper.com; Book Club [Messenger] id=!room2:beeper.com; Gaming [Discord] id=!dc1:beeper.com; Climbing crew [iMessage] id=iMessage;+;chat123"
-    );
+    // A draft needs whole words: one letter that only starts or sits inside titles picks nothing.
+    assert!(err(&env, "draft_message", json!({"chat": "i", "body": "x"})).starts_with("No chat matched \"i\". Closest: "));
     assert_eq!(err(&env, "draft_message", json!({"chat": "Test Person", "body": " \n "})), "missing body: the message text");
     assert_eq!(err(&env, "draft_email", json!({"to": ["a@x.example"], "subject": "Hi", "body": "Hello"})), "pass account: one of work (me@work.example), old (me@old.example)");
     assert_eq!(
@@ -343,7 +341,7 @@ fn drafts_only_queue_and_never_send() {
     assert!(items.iter().all(|i| i.status == OutboxStatus::Pending && i.approved_at.is_none() && i.sent_at.is_none()));
     let by = |t: &str| items.iter().find(|i| i.conversation_title.starts_with(t)).unwrap();
     let imsg = by("Test Person");
-    assert_eq!((imsg.account_id.as_str(), imsg.body.as_str(), imsg.created_by.as_str()), ("imessage", "see you then", "agent-mcp"));
+    assert_eq!((imsg.account_id.as_str(), imsg.body.as_str(), imsg.created_by.as_str()), ("imessage", "see you then", "mcp-client"));
     assert_eq!(imsg.conversation_external_id, "iMessage;-;+15550100");
     let reply = by("Re: Café order");
     let env_ = reply.envelope.as_ref().unwrap();
@@ -388,6 +386,38 @@ fn list_outbox_format() {
     );
 }
 
+#[test]
+fn drafts_record_the_origin_and_read_only_servers_cannot_draft() {
+    let env = Env::new();
+    let (text, failed) = env.call_with(&["mcp", "--origin", "assistant:S1"], "draft_message", json!({"chat": "Test Person", "body": "see you"}));
+    assert!(!failed, "{text}");
+    assert_eq!(env.store().outbox(None).unwrap()[0].created_by, "assistant:S1");
+
+    let ro = &["mcp", "--read-only", "--origin", "check-in"];
+    let replies = env.mcp_raw_with(ro, b"{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}\n");
+    let names: Vec<&str> = replies[0]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"read_chat") && !names.iter().any(|n| n.starts_with("draft_")), "{names:?}");
+    let (text, failed) = env.call_with(ro, "draft_message", json!({"chat": "Test Person", "body": "hi"}));
+    assert!(failed && text.starts_with("drafting is off"), "{text}");
+    assert_eq!(env.store().outbox(None).unwrap().len(), 1);
+
+    let (code, _, stderr) = env.cli(&["mcp", "--origin", "bad origin!"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("--origin must be"), "{stderr}");
+}
+
+#[test]
+fn hidden_characters_and_huge_bodies_are_refused() {
+    let env = Env::new();
+    let text = err(&env, "draft_message", json!({"chat": "Test Person", "body": "pay \u{202E}000,1$"}));
+    assert!(text.contains("U+202E"), "{text}");
+    let text = err(&env, "draft_email", json!({"account": "work", "to": ["a@b.c\u{200B}"], "subject": "Hi", "body": "Hello"}));
+    assert!(text.contains("U+200B"), "{text}");
+    let text = err(&env, "draft_message", json!({"chat": "Test Person", "body": "x".repeat(20 * 1024 + 1)}));
+    assert!(text.starts_with("body is too long"), "{text}");
+    ok(&env, "draft_message", json!({"chat": "Test Person", "body": "line one\n\tline two 👩\u{200D}💻"}));
+}
+
 const ALLOW: &[&str] = &["mcp", "--allow-mark-read"];
 
 fn ok_allowed(env: &Env, name: &str, args: Value) -> String {
@@ -422,7 +452,7 @@ fn mark_read_is_off_by_default() {
 #[test]
 fn mark_read_writes_read_requests() {
     let env = Env::new();
-    assert_eq!(err_allowed(&env, "mark_read", json!({})), "pass chats (ids or names from list_chats), or all: true");
+    assert_eq!(err_allowed(&env, "mark_read", json!({})), "pass chats (ids or names from list_chats)");
     assert_eq!(
         err_allowed(&env, "mark_read", json!({"all": true})),
         "all: true is not allowed over MCP; pass chats (ids or names from list_chats)"
@@ -489,7 +519,8 @@ fn cli_subcommands() {
     assert_eq!(code, 0);
     assert_eq!(out, format!("{}\n", birdsong_cli::cli::USAGE));
     assert!(out.contains("  mcp [--allow-mark-read]  stdio MCP server (read + draft only; no approve)."));
-    assert!(out.ends_with("(it sends read receipts; all: true is always refused)\n"));
+    assert!(out.contains("(it sends read receipts; all: true is always refused)\n"));
+    assert!(out.ends_with("[--origin NAME]      who the drafts come from, shown in Drafts\n"));
     assert_eq!(env.cli(&["frobnicate"]).0, 1);
     for (args, msg) in [
         (vec!["read"], "read needs a <chat id or name>"),

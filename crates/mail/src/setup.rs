@@ -179,7 +179,8 @@ fn base_config(id: String, label: &str, address: &str) -> AccountConfig {
         label: label.into(),
         color: None,
         address: address.into(),
-        display_name: Some(address.split('@').next().unwrap_or_default().into()),
+        // Never the address's local part: it would greet the user as "jsmith" and become the From name.
+        display_name: None,
         auth: None,
         imap: None,
         smtp: None,
@@ -334,7 +335,7 @@ pub async fn connect_password(
         secrets.set(&secrets::key(&id, Purpose::Smtp), password)?;
     }
     let mut config = base_config(id, label.unwrap_or(&domain), &address.to_lowercase());
-    config.display_name = Some(discovered.display_name);
+    config.display_name = birdsong_core::names::display_name(Some(&discovered.display_name), address);
     config.auth = Some(AuthMethod::Password);
     config.imap = Some(imap);
     config.smtp = if test.can_send { smtp } else { None };

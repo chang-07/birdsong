@@ -194,7 +194,7 @@ fn drafts_queue_with_the_ids_approve_needs() {
     assert_eq!(tg.conversation_external_id, "1001");
     assert_eq!(tg.conversation_title, "Lena Park");
     assert_eq!(tg.network.as_deref(), Some("Telegram"));
-    assert_eq!((tg.body.as_str(), tg.created_by.as_str(), tg.status), ("you're welcome", "agent-mcp", OutboxStatus::Pending));
+    assert_eq!((tg.body.as_str(), tg.created_by.as_str(), tg.status), ("you're welcome", "mcp-client", OutboxStatus::Pending));
     assert!(tg.envelope.is_none());
     // The app's approve path looks the conversation up by these ids.
     let found = store.conversation_meta(&tg.conversation_id).unwrap().unwrap();

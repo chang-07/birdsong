@@ -103,6 +103,17 @@ impl AccountConfig {
         })
     }
 
+    /// The display name when it looks like a person's name (see [`crate::names`]), else None.
+    /// Use it for the From name of outgoing mail.
+    pub fn person_name(&self) -> Option<String> {
+        crate::names::display_name(self.display_name.as_deref(), &self.address)
+    }
+
+    /// The given name from [`Self::person_name`].
+    pub fn first_name(&self) -> Option<String> {
+        crate::names::first_name(self.display_name.as_deref(), &self.address)
+    }
+
     pub fn can_send(&self) -> bool {
         self.kind != ConfigKind::Imap || self.smtp.is_some()
     }

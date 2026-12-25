@@ -56,7 +56,6 @@ fn server_saves_sent_copy(imap_host: &str) -> bool {
 
 pub struct ImapConnector {
     account: Account,
-    config: AccountConfig,
     imap: ServerConfig,
     smtp: Option<ServerConfig>,
     mailbox: String,
@@ -131,12 +130,12 @@ impl ImapConnector {
         };
         Ok(Self {
             account: config.account(),
-            config: config.clone(),
             imap,
             smtp: config.smtp.clone(),
             mailbox: config.mailbox.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| "INBOX".into()),
             backfill: u32::try_from(config.backfill.unwrap_or(150).clamp(0, 1_000_000)).unwrap_or(150),
-            display_name: config.display_name.clone().unwrap_or_else(|| config.label.clone()),
+            // Only a real name: never the label ("Gmail"), the local part or an empty string.
+            display_name: config.person_name().unwrap_or_default(),
             credentials: CredentialResolver::new(config.clone(), secrets),
             ctx: Mutex::new(None),
             seen_queue: Mutex::new(Vec::new()),
@@ -613,7 +612,7 @@ impl Connector for ImapConnector {
                 if recipients.is_empty() {
                     anyhow::bail!("email has no recipients");
                 }
-                let from_name = self.config.display_name.clone().unwrap_or_else(|| self.config.address.clone());
+                let from_name = self.display_name.clone();
                 let raw = build_message(
                     &OutgoingMessage {
                         from_name: &from_name,
@@ -679,7 +678,7 @@ impl Connector for ImapConnector {
             thread_key: conversation.external_id.clone(),
             thread_title: conversation.title.clone(),
             participants: conversation.participants.clone(),
-            sender_name: from_name,
+            sender_name: if from_name.is_empty() { self.account.self_handle.clone() } else { from_name },
             sender_handle: self.account.self_handle.clone(),
             sent_at: now.timestamp_millis(),
             subject: Some(subject),

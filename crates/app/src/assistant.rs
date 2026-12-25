@@ -226,36 +226,73 @@ pub fn claude_path() -> Option<PathBuf> {
 }
 
 /// The command-line tool that serves MCP to Claude Code: the copy inside this bundle first,
-/// then an installed one. The old names are the fallback for bundles and installs from before the rename.
+/// then an installed one. A Swift-era `omnibox` binary is never used: it lacks `--read-only`
+/// and `--origin`, and its instructions name its author.
 pub fn cli_path() -> Option<PathBuf> {
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-    let bundled = beside.into_iter().flat_map(|d| [d.join("birdsong-cli"), d.join("OmniboxCLI")]);
-    let installed = [home().join(".local/bin/birdsong"), home().join(".local/bin/omnibox")];
+    let bundled = beside.into_iter().map(|d| d.join("birdsong-cli"));
+    let installed = [home().join(".local/bin/birdsong")];
     bundled.chain(installed).find(|p| executable(p))
 }
 
-pub fn mcp_config(cli: &str) -> String {
-    let path = serde_json::to_string(cli).unwrap_or_else(|_| format!("\"{cli}\""));
-    format!(r#"{{"mcpServers":{{"birdsong":{{"command":{path},"args":["mcp"]}}}}}}"#)
+/// What a Claude run may do with Birdsong's MCP server, and the origin its drafts record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpAccess {
+    /// May queue drafts. The origin is the `created_by` the Drafts sheet shows.
+    Drafts(String),
+    /// A background run (check-in, summary): read tools only. The origin names it in logs.
+    ReadOnly(&'static str),
 }
 
-fn common_args(cli: &str) -> Vec<String> {
+impl McpAccess {
+    fn server_args(&self) -> Vec<String> {
+        match self {
+            Self::Drafts(origin) => vec!["mcp".into(), "--origin".into(), origin.clone()],
+            Self::ReadOnly(origin) => vec!["mcp".into(), "--read-only".into(), "--origin".into(), (*origin).into()],
+        }
+    }
+
+    fn disallowed(&self) -> String {
+        // Read receipts are visible to other people and the agent can be prompt-injected: never allow it.
+        let mut tools = vec![DISALLOWED.to_string()];
+        if matches!(self, Self::ReadOnly(_)) {
+            tools.extend(DRAFT_TOOLS.iter().map(|t| format!("mcp__birdsong__{t}")));
+        }
+        tools.join(",")
+    }
+}
+
+/// The origin of drafts from the assistant session with this Birdsong session id.
+pub fn session_origin(current_id: &str) -> String {
+    format!("{ASSISTANT_ORIGIN}{current_id}")
+}
+
+pub const ASSISTANT_ORIGIN: &str = "assistant:";
+pub const COMPANION_ORIGIN: &str = "companion";
+const DRAFT_TOOLS: [&str; 3] = ["draft_message", "draft_email", "draft_email_reply"];
+
+pub fn mcp_config(cli: &str, access: &McpAccess) -> String {
+    let path = serde_json::to_string(cli).unwrap_or_else(|_| format!("\"{cli}\""));
+    let args = serde_json::to_string(&access.server_args()).unwrap_or_else(|_| r#"["mcp","--read-only"]"#.into());
+    format!(r#"{{"mcpServers":{{"birdsong":{{"command":{path},"args":{args}}}}}}}"#)
+}
+
+fn common_args(cli: &str, access: &McpAccess) -> Vec<String> {
     let system = system_prompt();
     [
         "--setting-sources",
         "project",
         "--strict-mcp-config",
         "--mcp-config",
-        &mcp_config(cli),
+        &mcp_config(cli, access),
         "--tools",
         "",
         "--allowedTools",
         "mcp__birdsong",
         "--append-system-prompt",
         &system,
-        // Read receipts are visible to other people and the agent can be prompt-injected: never allow it.
         "--disallowedTools",
-        DISALLOWED,
+        &access.disallowed(),
     ]
     .map(String::from)
     .to_vec()
@@ -264,18 +301,20 @@ fn common_args(cli: &str) -> Vec<String> {
 const DISALLOWED: &str = "mcp__birdsong__mark_read";
 pub const NO_PERSIST: &str = "--no-session-persistence";
 
-pub fn stream_args(prompt: &str, cli: &str, session_id: Option<&str>) -> Vec<String> {
+/// An interactive assistant session. `origin` is [`session_origin`] of the Birdsong session.
+pub fn stream_args(prompt: &str, cli: &str, session_id: Option<&str>, origin: &str) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "stream-json", "--verbose"].map(String::from).to_vec();
-    args.extend(common_args(cli));
+    args.extend(common_args(cli, &McpAccess::Drafts(origin.to_string())));
     if let Some(sid) = session_id {
         args.extend(["--resume".to_string(), sid.to_string()]);
     }
     args
 }
 
+/// A background summary: read-only, no session file.
 pub fn oneshot_args(prompt: &str, cli: &str) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "text"].map(String::from).to_vec();
-    args.extend(common_args(cli));
+    args.extend(common_args(cli, &McpAccess::ReadOnly("summary")));
     args.push(NO_PERSIST.to_string());
     args
 }
@@ -291,6 +330,67 @@ fn command(claude: &Path, args: &[String]) -> Command {
     let path = format!("{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}", home().display(), std::env::var("PATH").unwrap_or_default());
     c.args(args).current_dir(workdir()).env_remove("ANTHROPIC_API_KEY").env("PATH", path).stdin(Stdio::null());
     c
+}
+
+/// Claude processes Birdsong started that may still run. [`kill_children`] stops them when the app quits.
+static CHILDREN: std::sync::Mutex<Vec<Arc<Mutex<Child>>>> = std::sync::Mutex::new(Vec::new());
+
+fn register(child: Child) -> Arc<Mutex<Child>> {
+    let child = Arc::new(Mutex::new(child));
+    if let Ok(mut list) = CHILDREN.lock() {
+        list.push(child.clone());
+    }
+    child
+}
+
+fn unregister(child: &Arc<Mutex<Child>>) {
+    if let Ok(mut list) = CHILDREN.lock() {
+        list.retain(|c| !Arc::ptr_eq(c, child));
+    }
+}
+
+/// Stops every Claude process Birdsong started. The app calls it when it quits; each
+/// Birdsong MCP server then ends too, as its stdin closes.
+pub fn kill_children() {
+    let list = CHILDREN.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+    for c in list {
+        let mut c = c.lock();
+        if matches!(c.try_wait(), Ok(None)) {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// How long an interactive run may go without any output before it is stopped.
+const IDLE_LIMIT: Duration = Duration::from_secs(600);
+
+/// The folder where Claude Code keeps the transcripts of runs started in `cwd`:
+/// `<config>/projects/<cwd with every character but ASCII letters and digits as ->`.
+fn transcript_dir(config: &Path, cwd: &Path) -> PathBuf {
+    let name: String = cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    config.join("projects").join(name)
+}
+
+/// The transcript file and folder Claude Code keeps for session `sid`. None for an id that
+/// is not a plain session id, so a stored value can never point outside that folder.
+fn transcript_paths(config: &Path, cwd: &Path, sid: &str) -> Option<[PathBuf; 2]> {
+    let plain = !sid.is_empty() && sid.len() <= 64 && sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    let dir = transcript_dir(config, cwd);
+    plain.then(|| [dir.join(format!("{sid}.jsonl")), dir.join(sid)])
+}
+
+fn claude_config_dir() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| home().join(".claude"))
+}
+
+/// Removes what Claude Code saved for an assistant session the user deleted.
+fn remove_transcript(sid: &str) {
+    let Some([file, dir]) = transcript_paths(&claude_config_dir(), &workdir(), sid) else { return };
+    let _ = std::fs::remove_file(file);
+    if dir.is_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -446,8 +546,19 @@ struct Finished {
 }
 
 fn output_within(mut cmd: Command, limit: std::time::Duration) -> Result<Finished, String> {
-    use std::io::Read;
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let out = drain_pipes(&mut child);
+    let child = register(child);
+    let result = wait_within(&child, limit);
+    unregister(&child);
+    let (out, err) = out;
+    result.map(|status| Finished { stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default(), status })
+}
+
+type Drain = std::thread::JoinHandle<String>;
+
+fn drain_pipes(child: &mut Child) -> (Drain, Drain) {
+    use std::io::Read;
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -459,20 +570,26 @@ fn output_within(mut cmd: Command, limit: std::time::Duration) -> Result<Finishe
     };
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    (out, err)
+}
+
+fn wait_within(child: &Arc<Mutex<Child>>, limit: std::time::Duration) -> Result<ExitStatus, String> {
     let deadline = std::time::Instant::now() + limit;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+    loop {
+        let mut c = child.lock();
+        match c.try_wait() {
+            Ok(Some(status)) => return Ok(status),
             Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = c.kill();
+                let _ = c.wait();
                 return Err(format!("Claude took longer than {} seconds and was stopped.", limit.as_secs()));
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Ok(None) => {}
             Err(e) => return Err(e.to_string()),
         }
-    };
-    Ok(Finished { stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default(), status })
+        drop(c);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 const PLAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -520,9 +637,12 @@ pub fn run_oneshot(prompt: &str) -> Result<String, String> {
 }
 
 /// `persist: false` makes the run leave no Claude Code session file (and `resume` is then ignored).
+/// Such a run is an automatic check-in, so it also gets read-only tools; a kept turn is one the
+/// user started in the Birdsong chat, and its drafts record the companion origin.
 pub fn turn_args(prompt: &str, cli: &str, resume: Option<&str>, system: &str, persist: bool) -> Vec<String> {
     let mut args: Vec<String> = ["-p", prompt, "--output-format", "json"].map(String::from).to_vec();
-    let mut common = common_args(cli);
+    let access = if persist { McpAccess::Drafts(COMPANION_ORIGIN.into()) } else { McpAccess::ReadOnly("check-in") };
+    let mut common = common_args(cli, &access);
     if let Some(i) = common.iter().position(|a| a == "--append-system-prompt")
         && let Some(v) = common.get_mut(i + 1)
     {
@@ -567,7 +687,7 @@ fn spawn_stream(claude: &Path, args: &[String]) -> std::io::Result<(Arc<Mutex<Ch
     let mut child = command(claude, args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let child = Arc::new(Mutex::new(child));
+    let child = register(child);
     let (tx, rx) = unbounded_channel();
     let waiter = child.clone();
     std::thread::spawn(move || pump_process(stdout, stderr, waiter, tx));
@@ -587,10 +707,17 @@ fn pump_process(
         }
         String::from_utf8_lossy(&buf).into_owned()
     });
+    let last_output = Arc::new(Mutex::new(Instant::now()));
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog = {
+        let (child, last_output, timed_out) = (child.clone(), last_output.clone(), timed_out.clone());
+        std::thread::spawn(move || watch_idle(&child, &last_output, &timed_out, IDLE_LIMIT))
+    };
     if let Some(out) = stdout {
         let mut reader = BufReader::new(out);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            *last_output.lock() = Instant::now();
             let _ = tx.send(RunMsg::Line(String::from_utf8_lossy(&line).trim_end().to_string()));
             line.clear();
         }
@@ -603,8 +730,31 @@ fn pump_process(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stderr = err_reader.join().unwrap_or_default();
+    unregister(&child);
+    let _ = watchdog.join();
+    let mut stderr = err_reader.join().unwrap_or_default();
+    if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+        stderr = format!("Claude sent nothing for {} minutes and was stopped.", IDLE_LIMIT.as_secs() / 60);
+    }
     let _ = tx.send(RunMsg::Exit { status, stderr });
+}
+
+/// Kills `child` once it has gone `limit` without output. Returns when the child has exited.
+fn watch_idle(child: &Mutex<Child>, last_output: &Mutex<Instant>, timed_out: &std::sync::atomic::AtomicBool, limit: Duration) {
+    loop {
+        {
+            let mut c = child.lock();
+            if !matches!(c.try_wait(), Ok(None)) {
+                return;
+            }
+            if last_output.lock().elapsed() >= limit {
+                timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = c.kill();
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250).min(limit));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -649,9 +799,9 @@ impl Assistant {
         let history = history_path.as_ref().and_then(|p| std::fs::read(p).ok()).map(|d| decode_history(&d)).unwrap_or_default();
         let owner_name = Configuration::load(&paths::config())
             .ok()
-            .and_then(|c| c.accounts.into_iter().find_map(|a| a.display_name))
-            // The given name: the first word, as in "Good morning, Ana".
-            .and_then(|n| n.split_whitespace().next().map(str::to_string));
+            // The given name, as in "Good morning, Ana". Only a plausible name: never an
+            // address's local part, a chat id, an emoji or an empty string.
+            .and_then(|c| c.accounts.iter().find_map(birdsong_core::AccountConfig::first_name));
         set_owner_name(owner_name.clone());
         Self {
             turns: vec![],
@@ -710,6 +860,11 @@ impl Assistant {
     }
 
     pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        let sid = self.history.iter().find(|s| s.id == id).and_then(|s| s.session_id.clone());
+        let sid = sid.or_else(|| (id == self.current_id).then(|| self.session_id.clone()).flatten());
+        if let Some(sid) = sid.filter(|_| self.history_path.is_some()) {
+            remove_transcript(&sid);
+        }
         self.history.retain(|s| s.id != id);
         if id == self.current_id {
             self.reset(cx);
@@ -777,7 +932,7 @@ impl Assistant {
         let Some(cli) = cli_path() else {
             return self.fail("The Birdsong command-line tool isn't installed. Build with BIRDSONG_INSTALL=1 or reinstall the app.");
         };
-        let args = stream_args(&scoped, &cli.to_string_lossy(), self.session_id.as_deref());
+        let args = stream_args(&scoped, &cli.to_string_lossy(), self.session_id.as_deref(), &session_origin(&self.current_id));
         let (child, mut rx) = match spawn_stream(&claude, &args) {
             Ok(v) => v,
             Err(e) => return self.fail(&format!("Couldn't start Claude: {e}")),
@@ -1009,6 +1164,18 @@ pub(crate) fn draft_warning(item: &OutboxItem) -> Option<&'static str> {
         .then_some("Discord may ban accounts that send automated messages.")
 }
 
+/// The pending drafts that the assistant session with `origin` queued, in order.
+pub(crate) fn session_drafts<'a>(pending: impl Iterator<Item = &'a OutboxItem>, origin: &str) -> Vec<OutboxItem> {
+    pending.filter(|p| p.created_by == origin).cloned().collect()
+}
+
+/// The start of a draft body on one line, for the "Send all" confirmation.
+pub(crate) fn body_preview(body: &str) -> String {
+    const MAX: usize = 240;
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= MAX { flat } else { format!("{}…", flat.chars().take(MAX).collect::<String>()) }
+}
+
 /// One-line recipient summary for the "Send all" confirmation.
 fn recipient_summary(item: &OutboxItem) -> String {
     match &item.envelope {
@@ -1069,6 +1236,23 @@ fn pill(t: &Theme, id: SharedString, label: impl Into<SharedString>, filled: boo
         .child(label.into())
 }
 
+/// A link Claude wrote may open only when it is http, https or mailto: never file:,
+/// a custom app scheme or javascript:.
+pub(crate) fn safe_link(url: &str) -> Option<&str> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once(':')?;
+    let ok = ["http", "https", "mailto"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) && !rest.is_empty();
+    ok.then_some(url)
+}
+
+/// `on_link_click` handler for text Claude wrote: opens safe links and ignores the rest.
+pub(crate) fn open_safe_link(url: &SharedString, _: &ClickEvent, _: &mut Window, cx: &mut App) {
+    match safe_link(url) {
+        Some(u) => cx.open_url(u),
+        None => tracing::info!("ignored a link with an unsafe scheme"),
+    }
+}
+
 pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
     let m = model.read(cx);
     let Some((conv, msgs)) = m.thread.as_ref() else { return div().into_any_element() };
@@ -1081,7 +1265,7 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
     };
     let body = match state {
         InlineSummary::Loading => div().text_size(px(13.)).text_color(t.text3).child("Reading the conversation…").into_any_element(),
-        InlineSummary::Done(text) => TextView::markdown(SharedString::from(format!("summary-{}", conv.id)), text)
+        InlineSummary::Done(text) => TextView::markdown(SharedString::from(format!("summary-{}", conv.id)), text).on_link_click(open_safe_link)
             .text_size(px(13.))
             .text_color(t.text)
             .selectable(true)
@@ -1750,7 +1934,7 @@ impl AssistantView {
                 d.child(
                     div().w_full().pr(px(48.)).flex().child(
                         crate::components::chat::bubble(t, false, true).px(px(14.)).py(px(10.)).min_w_0().child(
-                            TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone())
+                            TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone()).on_link_click(open_safe_link)
                                 .text_size(px(crate::components::chat::TEXT))
                                 .text_color(color)
                                 .selectable(true),
@@ -1947,7 +2131,9 @@ impl AssistantView {
             (a.turns.clone(), a.running)
         };
         let last_id = turns.last().map(|t| t.id.clone());
-        let pending: Vec<OutboxItem> = self.model.read(cx).pending_outbox().cloned().collect();
+        // Only this session's drafts: Send all must never pick up auto-drafts, check-ins or another client's drafts.
+        let origin = session_origin(&a.read(cx).current_id);
+        let pending: Vec<OutboxItem> = session_drafts(self.model.read(cx).pending_outbox(), &origin);
         let rendered: Vec<AnyElement> =
             turns.iter().map(|turn| self.render_turn(t, turn, running && last_id.as_deref() == Some(turn.id.as_str()), cx)).collect();
         let drafts: Vec<AnyElement> = pending.iter().map(|p| self.render_draft(t, p)).collect();
@@ -1974,8 +2160,15 @@ impl AssistantView {
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("Send {n} drafts? They go out one at a time and stop at the first failure.")))
-                .children(pending.iter().map(|p| div().text_size(px(12.5)).text_color(t.text2).child(recipient_summary(p))))
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(format!("Send {n} drafts from this conversation? They go out one at a time and stop at the first failure.")))
+                .children(pending.iter().map(|p| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .text_size(px(12.5))
+                        .child(div().text_color(t.text2).child(recipient_summary(p)))
+                        .child(div().text_color(t.text).child(body_preview(&p.body)))
+                }))
                 .children(pending.iter().find_map(draft_warning).map(|w| div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(format!("Warning: {w}"))))
                 .child(
                     div()
@@ -2072,7 +2265,7 @@ mod tests {
 
     #[test]
     fn stream_args_match_swift() {
-        let args = stream_args("hi", "/u/.local/bin/birdsong", None);
+        let args = stream_args("hi", "/u/.local/bin/birdsong", None, "assistant:S1");
         assert_eq!(&args[..5], ["-p", "hi", "--output-format", "stream-json", "--verbose"]);
         assert_eq!(
             &args[5..15],
@@ -2081,7 +2274,7 @@ mod tests {
                 "project",
                 "--strict-mcp-config",
                 "--mcp-config",
-                r#"{"mcpServers":{"birdsong":{"command":"/u/.local/bin/birdsong","args":["mcp"]}}}"#,
+                r#"{"mcpServers":{"birdsong":{"command":"/u/.local/bin/birdsong","args":["mcp","--origin","assistant:S1"]}}}"#,
                 "--tools",
                 "",
                 "--allowedTools",
@@ -2092,7 +2285,7 @@ mod tests {
         assert_eq!(args[15], SYSTEM_PROMPT);
         assert_eq!(&args[16..], ["--disallowedTools", "mcp__birdsong__mark_read"]);
         assert_eq!(args.len(), 18);
-        let resumed = stream_args("hi", "/x", Some("sess-1"));
+        let resumed = stream_args("hi", "/x", Some("sess-1"), "assistant:S1");
         assert_eq!(&resumed[18..], ["--resume", "sess-1"]);
         let one = oneshot_args("sum", "/x");
         assert_eq!(&one[..4], ["-p", "sum", "--output-format", "text"]);
@@ -2100,14 +2293,40 @@ mod tests {
         assert!(!one.contains(&"--verbose".to_string()));
     }
 
+    fn disallowed(args: &[String]) -> Vec<String> {
+        args.windows(2).filter(|w| w[0] == "--disallowedTools").flat_map(|w| w[1].split(',').map(str::to_string).collect::<Vec<_>>()).collect()
+    }
+
     fn disallows_mark_read(args: &[String]) -> bool {
-        args.windows(2).any(|w| w[0] == "--disallowedTools" && w[1] == "mcp__birdsong__mark_read")
+        disallowed(args).iter().any(|t| t == "mcp__birdsong__mark_read")
+    }
+
+    fn mcp_server_args(args: &[String]) -> Vec<String> {
+        let config = args.windows(2).find(|w| w[0] == "--mcp-config").map(|w| w[1].clone()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&config).unwrap();
+        v["mcpServers"]["birdsong"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn background_runs_cannot_draft() {
+        for args in [oneshot_args("sum", "/x"), turn_args("check", "/x", None, "sys", false)] {
+            assert!(mcp_server_args(&args).contains(&"--read-only".to_string()), "{args:?}");
+            let denied = disallowed(&args);
+            for t in ["draft_message", "draft_email", "draft_email_reply"] {
+                assert!(denied.contains(&format!("mcp__birdsong__{t}")), "{t} must be denied: {denied:?}");
+            }
+        }
+        let session = stream_args("hi", "/x", None, &session_origin("S1"));
+        assert_eq!(mcp_server_args(&session), ["mcp", "--origin", "assistant:S1"]);
+        assert_eq!(disallowed(&session), ["mcp__birdsong__mark_read"]);
+        let companion = turn_args("hi", "/x", None, "sys", true);
+        assert_eq!(mcp_server_args(&companion), ["mcp", "--origin", "companion"]);
     }
 
     #[test]
     fn mark_read_is_disallowed_in_every_arg_builder() {
-        assert!(disallows_mark_read(&stream_args("hi", "/x", None)));
-        assert!(disallows_mark_read(&stream_args("hi", "/x", Some("s"))));
+        assert!(disallows_mark_read(&stream_args("hi", "/x", None, "assistant:S")));
+        assert!(disallows_mark_read(&stream_args("hi", "/x", Some("s"), "assistant:S")));
         assert!(disallows_mark_read(&oneshot_args("hi", "/x")));
         assert!(disallows_mark_read(&turn_args("hi", "/x", None, "sys", true)));
         assert!(disallows_mark_read(&turn_args("hi", "/x", None, "sys", false)));
@@ -2122,6 +2341,75 @@ mod tests {
         let kept = turn_args("hi", "/x", Some("old"), "sys", true);
         assert!(!kept.iter().any(|a| a == NO_PERSIST));
         assert!(kept.windows(2).any(|w| w == ["--resume", "old"]));
+    }
+
+    #[test]
+    fn only_web_and_mail_links_open() {
+        assert_eq!(safe_link("https://example.com/a"), Some("https://example.com/a"));
+        assert_eq!(safe_link(" HTTP://example.com "), Some("HTTP://example.com"));
+        assert_eq!(safe_link("mailto:a@example.com"), Some("mailto:a@example.com"));
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "x-apple-systempreferences:foo", "tel:123", "ssh://h", "example.com", "https:", ""] {
+            assert_eq!(safe_link(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn transcripts_are_found_where_claude_code_keeps_them() {
+        let cwd = Path::new("/Users/a/Library/Application Support/Birdsong/assistant");
+        let [file, dir] = transcript_paths(Path::new("/h/.claude"), cwd, "0b1c-22").unwrap();
+        assert_eq!(file, Path::new("/h/.claude/projects/-Users-a-Library-Application-Support-Birdsong-assistant/0b1c-22.jsonl"));
+        assert_eq!(dir, Path::new("/h/.claude/projects/-Users-a-Library-Application-Support-Birdsong-assistant/0b1c-22"));
+        for bad in ["", "../x", "a/b", "a.b", &"a".repeat(65)] {
+            assert!(transcript_paths(Path::new("/h"), cwd, bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_idle_child_is_stopped_and_a_busy_one_is_left_alone() {
+        let child = Mutex::new(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        let last = Mutex::new(Instant::now());
+        let timed_out = std::sync::atomic::AtomicBool::new(false);
+        watch_idle(&child, &last, &timed_out, Duration::from_millis(100));
+        assert!(timed_out.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(child.lock().wait().unwrap().signal(), Some(9), "the idle child must be killed");
+
+        let quick = Mutex::new(Command::new("/usr/bin/true").spawn().unwrap());
+        let timed_out = std::sync::atomic::AtomicBool::new(false);
+        watch_idle(&quick, &Mutex::new(Instant::now()), &timed_out, Duration::from_secs(60));
+        assert!(!timed_out.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn kill_children_stops_registered_processes() {
+        let child = register(Command::new("/bin/sleep").arg("30").spawn().unwrap());
+        kill_children();
+        assert_eq!(child.lock().wait().unwrap().signal(), Some(9));
+        assert!(CHILDREN.lock().unwrap().iter().all(|c| !Arc::ptr_eq(c, &child)));
+    }
+
+    #[test]
+    fn send_all_takes_only_this_sessions_drafts() {
+        let mut mine = email_item(&["a@example.com"], &[]);
+        mine.created_by = session_origin("S1");
+        let mut other_session = mine.clone();
+        other_session.id = "o2".into();
+        other_session.created_by = session_origin("S2");
+        let mut auto = mine.clone();
+        auto.id = "o3".into();
+        auto.created_by = "auto-draft".into();
+        let mut external = mine.clone();
+        external.id = "o4".into();
+        external.created_by = "mcp-client".into();
+        let all = [mine, other_session, auto, external];
+        let picked: Vec<String> = session_drafts(all.iter(), &session_origin("S1")).into_iter().map(|d| d.id).collect();
+        assert_eq!(picked, ["o1"]);
+    }
+
+    #[test]
+    fn body_previews_are_one_line_and_short() {
+        assert_eq!(body_preview("hi\n\nsee you  soon"), "hi see you soon");
+        let long = "x".repeat(500);
+        assert_eq!(body_preview(&long).chars().count(), 241);
     }
 
     #[test]
