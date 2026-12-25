@@ -25,7 +25,56 @@ pub enum Size {
     IconSm,
 }
 
+/// The ring drawn around a control that has keyboard focus. It is a shadow, so it
+/// does not change the size of the control.
+pub fn focus_ring(t: &Theme) -> BoxShadow {
+    BoxShadow { color: t.accent.opacity(0.9), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false }
+}
+
+const BUTTON_CONTEXT: &str = "Button";
+
+/// Space and Enter press the focused button. Bindings of an enclosing view (Enter
+/// opens the reply box in the conversation list) would take them first, so they are
+/// switched off while a button has focus.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("enter", NoAction, Some(BUTTON_CONTEXT)), KeyBinding::new("space", NoAction, Some(BUTTON_CONTEXT))]);
+}
+
+/// Puts a clickable element in the Tab order and shows the focus ring when the
+/// keyboard moves focus to it. Space and Enter then press it (GPUI turns them into a
+/// click on the focused element). A mouse click does not move focus to it, as with
+/// native macOS buttons, so a click leaves the text field that has focus alone.
+pub fn focusable(el: Stateful<Div>, t: &Theme) -> Stateful<Div> {
+    let ring = focus_ring(t);
+    el.key_context(BUTTON_CONTEXT)
+        .tab_index(0)
+        .focus_visible(move |s| s.shadow(vec![ring]))
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+}
+
+/// Makes a clickable element a real button: keyboard focus (see [`focusable`]), the
+/// button role, and the name VoiceOver reads. Icon-only buttons must pass a label
+/// that says what they do.
+pub fn with_a11y(el: Stateful<Div>, t: &Theme, label: impl Into<SharedString>) -> Stateful<Div> {
+    focusable(el, t).role(Role::Button).aria_label(label)
+}
+
+/// A button that cannot be pressed now: VoiceOver still reads it, the Tab order skips it.
+pub fn disabled_a11y(el: Stateful<Div>, label: impl Into<SharedString>) -> Stateful<Div> {
+    el.role(Role::Button).aria_label(label).aria_description("Dimmed")
+}
+
+/// The name VoiceOver reads for a list row: the name, then the unread count if any.
+pub fn row_label(name: &str, unread: usize) -> String {
+    match unread {
+        0 => name.to_string(),
+        1 => format!("{name}, 1 unread"),
+        n => format!("{name}, {n} unread"),
+    }
+}
+
 pub fn button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, variant: Variant, size: Size) -> Stateful<Div> {
+    let label = label.into();
     let (h, pad, w) = match size {
         Size::Sm => (30., 12., None),
         Size::Md => (34., 16., None),
@@ -39,7 +88,7 @@ pub fn button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString
         Variant::Ghost => (t.text2, gpui_kit::transparent_black(), t.hover),
         Variant::Destructive => (if t.dark { t.page } else { gpui_kit::white() }, t.destructive, t.destructive.opacity(0.9)),
     };
-    div()
+    let el = div()
         .id(id)
         .h(px(h))
         .when_some(w, |d, w| d.w(px(w)).justify_center())
@@ -55,7 +104,8 @@ pub fn button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .cursor_pointer()
-        .child(label.into())
+        .child(label.clone());
+    with_a11y(el, t, label)
 }
 
 pub fn card(t: &Theme) -> Div {
@@ -81,6 +131,20 @@ pub fn badge(t: &Theme, text: impl Into<SharedString>, dot: Option<Hsla>) -> Div
 
 pub fn separator(t: &Theme) -> Div {
     div().h(px(1.)).w_full().flex_none().bg(t.divider)
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::prelude::v1::test;
+
+    use super::row_label;
+
+    #[test]
+    fn row_label_reads_the_unread_count() {
+        assert_eq!(row_label("Ana", 0), "Ana");
+        assert_eq!(row_label("Ana", 1), "Ana, 1 unread");
+        assert_eq!(row_label("Ana", 12), "Ana, 12 unread");
+    }
 }
 
 /// One look for every conversation: chats with people and with the assistant use
@@ -121,7 +185,7 @@ pub mod chat {
 
     /// The round send button. `active` when there is text to send.
     pub fn send_button(t: &Theme, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-        div()
+        let el = div()
             .id(id)
             .size(px(SEND))
             .flex_none()
@@ -134,6 +198,7 @@ pub mod chat {
             .bg(if active { t.primary } else { t.text.opacity(0.08) })
             .text_color(if active { t.primary_fg } else { t.text3 })
             .when(active, |d| d.cursor_pointer())
-            .child("↑")
+            .child("↑");
+        if active { super::with_a11y(el, t, "Send") } else { super::disabled_a11y(el, "Send") }
     }
 }

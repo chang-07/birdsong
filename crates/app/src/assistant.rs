@@ -1124,8 +1124,9 @@ fn copy(text: &str, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
 }
 
-fn icon_button(t: &Theme, id: SharedString, glyph: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
-    div()
+/// `label` is what VoiceOver reads, since the glyph alone says nothing.
+fn icon_button(t: &Theme, id: SharedString, glyph: &'static str, label: &'static str, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let el = div()
         .id(id)
         .size(px(30.))
         .flex()
@@ -1136,8 +1137,8 @@ fn icon_button(t: &Theme, id: SharedString, glyph: &'static str, on_click: impl 
         .text_color(t.text3)
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
-        .child(glyph)
-        .on_click(on_click)
+        .child(glyph);
+    crate::components::with_a11y(el, t, label).on_click(on_click)
 }
 
 /// Rows the approval UI shows for a draft, built from the stored envelope (never the agent-written title).
@@ -1313,8 +1314,8 @@ pub fn summary_card(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
                         .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text2).child("Summary"))
                         .child(div().text_size(px(11.5)).text_color(t.text4).child(format!("· {count} {}", if count == 1 { "message" } else { "messages" })))
                         .child(div().flex_1())
-                        .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", move |_, _, cx| copy(&text, cx))))
-                        .child(icon_button(t, "summary-close".into(), "✕", move |_, _, cx| {
+                        .children(done.map(|text| icon_button(t, "summary-copy".into(), "⧉", "Copy summary", move |_, _, cx| copy(&text, cx))))
+                        .child(icon_button(t, "summary-close".into(), "✕", "Close summary", move |_, _, cx| {
                             let a = close_m.read(cx).assistant.clone();
                             let id = close_m.read(cx).selected.clone();
                             a.update(cx, |a, cx| {
@@ -1362,7 +1363,7 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
     let (edit_m, discard_m, send_m, composer) = (model.clone(), model.clone(), model.clone(), composer.clone());
     let (edit_item, discard_id, send_id) = (item.clone(), item.id.clone(), item.id.clone());
     let button = |id: &'static str, text: &'static str, bordered: bool| {
-        div()
+        let el = div()
             .id(id)
             .h(px(28.))
             .px(px(10.))
@@ -1375,7 +1376,8 @@ pub fn suggestion_bar(model: &Entity<Model>, composer: &Entity<TextareaState>, t
             .when(bordered, |d| d.border_1().border_color(t.border))
             .hover(|s| s.bg(t.hover).text_color(t.text))
             .cursor_pointer()
-            .child(text)
+            .child(text);
+        crate::components::with_a11y(el, t, text)
     };
     col.child(label("Draft by Birdsong · not sent"))
         .child(
@@ -1503,8 +1505,7 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
                     .child(div().flex_1().min_w_0().truncate().text_color(if on { t.text } else { t.text2 }).child(s.title.clone()))
                     .child(div().flex_none().text_size(px(11.5)).text_color(t.text4).child(short_time(s.updated_at)))
                     .child(
-                        div()
-                            .id(SharedString::from(format!("del-{}", s.id)))
+                        crate::components::with_a11y(div().id(SharedString::from(format!("del-{}", s.id))), t, "Delete conversation")
                             .text_size(px(10.))
                             .text_color(t.text2)
                             .opacity(0.)
@@ -1671,7 +1672,8 @@ impl AssistantView {
         let running = self.assistant(cx).read(cx).running;
         let has_text = !input.read(cx).value().trim().is_empty();
         let active = has_text && !running;
-        div()
+        let label = if running { "Stop" } else { "Send" };
+        let el = div()
             .id(id)
             .size(px(size))
             .flex_none()
@@ -1684,7 +1686,8 @@ impl AssistantView {
             .bg(if active { t.primary } else if running { t.selected } else { t.text.opacity(0.08) })
             .text_color(if active { t.primary_fg } else if running { t.text } else { t.text3 })
             .cursor_pointer()
-            .child(if running { "■" } else { "↑" })
+            .child(if running { "■" } else { "↑" });
+        crate::components::with_a11y(el, t, label)
             .on_click(cx.listener(move |this, _, window, cx| {
                 if running {
                     this.assistant(cx).update(cx, |a, _| a.stop());
@@ -1810,7 +1813,7 @@ impl AssistantView {
             .shadow_2xl()
             .flex()
             .flex_col()
-            .child(div().px(px(18.)).pt(px(16.)).pb(px(6.)).text_size(px(16.)).child(Textarea::new(&self.home_input).appearance(false)))
+            .child(div().px(px(18.)).pt(px(16.)).pb(px(6.)).text_size(px(16.)).child(Textarea::new(&self.home_input).appearance(false).aria_label("Ask Birdsong")))
             .child(
                 div()
                     .pl(px(12.))
@@ -1947,12 +1950,12 @@ impl AssistantView {
                     div()
                         .flex()
                         .gap(px(4.))
-                        .child(icon_button(t, SharedString::from(format!("copy-{}", turn.id)), if copied { "✓" } else { "⧉" }, cx.listener(move |this, _, _, cx| {
+                        .child(icon_button(t, SharedString::from(format!("copy-{}", turn.id)), if copied { "✓" } else { "⧉" }, if copied { "Copied" } else { "Copy reply" }, cx.listener(move |this, _, _, cx| {
                             copy(&text, cx);
                             this.copied.insert(cid.clone());
                             cx.notify();
                         })))
-                        .child(icon_button(t, SharedString::from(format!("retry-{}", turn.id)), "↻", cx.listener(|this, _, _, cx| this.retry(cx)))),
+                        .child(icon_button(t, SharedString::from(format!("retry-{}", turn.id)), "↻", "Try again", cx.listener(|this, _, _, cx| this.retry(cx)))),
                 )
             })
             .into_any_element()
@@ -2226,7 +2229,7 @@ impl AssistantView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().min_w_0().text_size(px(13.5)).child(Textarea::new(&self.followup).appearance(false)))
+                        .child(div().flex_1().min_w_0().text_size(px(13.5)).child(Textarea::new(&self.followup).appearance(false).aria_label("Ask a follow-up")))
                         .children(send_all)
                         .child(self.send_button(t, "followup-send", 28., self.followup.clone(), cx)),
                 ),

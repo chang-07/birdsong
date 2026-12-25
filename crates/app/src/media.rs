@@ -329,8 +329,8 @@ fn inline_image(t: &Theme, id: SharedString, att: &Attachment) -> AnyElement {
         }
         State::Loading => placeholder(t, id, "Loading image…"),
         State::Failed(why) => {
-            let name = if att.filename.is_empty() { "Image unavailable" } else { att.filename.as_str() };
-            failed_placeholder(t, id, name, &why)
+            let name = if att.filename.is_empty() { "Image unavailable".into() } else { crate::format::display_name(&att.filename) };
+            failed_placeholder(t, id, &name, &why)
         }
     }
 }
@@ -434,6 +434,11 @@ fn human_size(bytes: i64) -> String {
     }
 }
 
+/// The name shown for an attachment, with bidi control characters removed.
+pub fn attachment_name(att: &Attachment) -> String {
+    if att.filename.is_empty() { "Attachment".to_string() } else { crate::format::display_name(&att.filename).into_owned() }
+}
+
 fn chip(t: &Theme, id: SharedString, att: &Attachment, tinted: bool) -> impl IntoElement {
     let size = human_size(att.size);
     let target = att.clone();
@@ -451,7 +456,7 @@ fn chip(t: &Theme, id: SharedString, att: &Attachment, tinted: bool) -> impl Int
         .text_color(if tinted { gpui_kit::white().opacity(0.9) } else { t.text2 })
         .when(key(att).is_some(), |d| d.cursor_pointer().hover(|s| s.bg(t.selected)))
         .child("📎")
-        .child(div().min_w_0().truncate().child(if att.filename.is_empty() { "Attachment".to_string() } else { att.filename.clone() }))
+        .child(div().min_w_0().truncate().child(attachment_name(att)))
         .when(!size.is_empty(), |d| d.child(div().flex_none().text_color(t.text4).child(size)))
         .on_click(move |_, _, cx| open_attachment(target.clone(), cx))
 }
@@ -522,7 +527,7 @@ impl ImageViewer {
     }
 
     fn display_name(&self) -> String {
-        if self.attachment.filename.is_empty() { "Image".into() } else { self.attachment.filename.clone() }
+        if self.attachment.filename.is_empty() { "Image".into() } else { crate::format::display_name(&self.attachment.filename).into_owned() }
     }
 
     fn copy(&self, cx: &mut App) {

@@ -60,9 +60,13 @@ fn set(f: f32, persist: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// The snapshot build renders at the default zoom, whatever this Mac has saved.
 #[cfg(target_os = "macos")]
 fn load() -> Option<f32> {
     use objc2_foundation::{NSString, NSUserDefaults};
+    if cfg!(feature = "snapshot") {
+        return None;
+    }
     let v = NSUserDefaults::standardUserDefaults().doubleForKey(&NSString::from_str(DEFAULTS_KEY));
     (v > 0.).then_some(v as f32)
 }
@@ -70,6 +74,9 @@ fn load() -> Option<f32> {
 #[cfg(target_os = "macos")]
 fn save(f: f32) {
     use objc2_foundation::{NSString, NSUserDefaults};
+    if cfg!(feature = "snapshot") {
+        return;
+    }
     NSUserDefaults::standardUserDefaults().setDouble_forKey(f as f64, &NSString::from_str(DEFAULTS_KEY));
 }
 
