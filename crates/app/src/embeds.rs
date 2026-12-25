@@ -70,13 +70,19 @@ pub fn set_enabled(on: bool) {
     crate::media::request_redraw();
 }
 
+/// Turns link previews on or off, saves the choice and redraws.
+pub fn choose(on: bool, cx: &mut App) {
+    set_enabled(on);
+    save_setting(on);
+    cx.refresh_windows();
+}
+
 pub fn install(model: &Entity<crate::model::Model>, cx: &mut App) {
     set_enabled(saved_setting().unwrap_or(false));
     let m = model.clone();
     cx.on_action(move |_: &ToggleLinkPreviews, cx| {
         let on = !enabled();
-        set_enabled(on);
-        save_setting(on);
+        choose(on, cx);
         let text = if on { "Link previews are on: Birdsong will fetch links you receive" } else { "Link previews are off" };
         m.update(cx, |_, cx| cx.emit(crate::model::ModelEvent::Toast(text.into())));
         cx.refresh_windows();

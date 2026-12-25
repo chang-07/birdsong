@@ -11,12 +11,17 @@ It is a Rust workspace with a GPUI front end. It began as a Swift app called Omn
 | Mail (IMAP and SMTP) | Password, or OAuth sign-in for Google, Microsoft 365 and Fastmail. |
 | Apple Mail | Reads the mail Mail.app already has in `~/Library/Mail`. Needs Full Disk Access. |
 | iMessage and SMS | Reads `~/Library/Messages/chat.db` (Full Disk Access). Sends by asking Messages to send (Automation). |
+| WhatsApp | Reads the chats WhatsApp for Mac keeps in its group container (`ChatStorage.sqlite`, plain SQLite). Needs Full Disk Access. Birdsong never connects to WhatsApp's servers. To send, it opens the chat in WhatsApp with the text typed in (when WhatsApp knows the contact's phone number) or puts the text on the clipboard, and you press Send in WhatsApp. Shows what WhatsApp for Mac has synced from the phone. |
 | Beeper | Talks to Beeper Desktop's local API (`localhost:23373`) with an access token you create in Beeper's developer settings. Reaches WhatsApp, Instagram, Messenger, LinkedIn, Signal and the other networks Beeper bridges. |
 | Matrix | Any homeserver, with end-to-end encryption. |
+| Telegram | Telegram's own client API (MTProto, through the pure-Rust `grammers` crates). Register a free app at [my.telegram.org](https://my.telegram.org/apps) once and paste its api_id and api_hash, then sign in with your phone number, the login code and your two-step password if you have one. Syncs private chats, groups and channels: the last 30 days (up to 50 messages a chat) first, then live. The session is kept in the secrets folder, never in config.json. |
+| Slack | The Slack Web API with a user token. Create a small internal Slack app from the manifest the setup panel copies, install it, and paste its User OAuth Token (`xoxp-`). An optional app-level token (`xapp-`) turns on live updates through Socket Mode; without it Birdsong polls. One workspace is one account. See `crates/chats/src/slack/README.md`. |
+| Microsoft Teams | Microsoft Graph, with the same app registration as Outlook mail plus the Graph permissions Chat.ReadWrite and User.Read. Work or school accounts only; Microsoft does not offer Teams chats of personal accounts to apps. Covers 1:1, group and meeting chats, not channels. |
+| Google Chat | The Google Chat API, with the same Google client as Gmail. Google Workspace accounts only. The Cloud project needs the Google Chat API turned on and a Chat app configured; the setup panel lists the steps. |
 | Calendar | The Calendar app, Google Calendar, or Outlook. Read-only. |
 | Demo | Two accounts with scripted messages, for trying the app without credentials. |
 
-Add accounts from **Birdsong › Accounts…** inside the app.
+Add accounts from **Birdsong › Accounts…** inside the app. All other preferences are in **Birdsong › Settings…** (⌘,): open at login, text size, appearance (System, Light or Dark; five dark themes, three light themes and an accent color), the assistant, link previews and Full Disk Access.
 
 ## Build and run
 
@@ -53,7 +58,7 @@ Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script
 
 ## Drafts, approval and the MCP server
 
-Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘⇧E) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The `birdsong approve <id>` command exists for a person at a terminal.
+Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘5) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The CLI cannot approve either: `birdsong approve` refuses, and only the app sends. `birdsong reject <id>` works.
 
 `birdsong mcp` is a stdio MCP server for Claude Code or any other MCP client. Its tools:
 
@@ -86,8 +91,8 @@ macOS asks for most of these when the app first needs them:
 
 The assistant runs the `claude` command (Claude Code) on your Mac. When you ask it a question, summarize a thread or ask for a suggested reply, the message text it reads is sent to Anthropic.
 
-- **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on from the Birdsong menu.
-- **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off from the Birdsong menu if you do not want that.
+- **Auto-draft replies** do the same in the background, so they are **off by default**. Turn them on in Settings › Assistant.
+- **Birdsong check-ins** (a daily brief and nudges in the Birdsong chat, between 8:00 and 23:00) also run Claude Code and are **on by default**. Turn them off in Settings › Assistant if you do not want that.
 - Birdsong has no server of its own. It talks to your mail, Matrix and Beeper providers directly, and the database stays on your Mac.
 
 ## Layout

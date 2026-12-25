@@ -1,10 +1,20 @@
+//! The picture behind the home screen: a smooth night (or dawn) sky with a soft
+//! moon and birds, slow color fields, or an almost flat page. Everything is drawn
+//! on the GPU from gradients, blurred shadows and paths, so it stays sharp at any
+//! size and costs little to redraw. Chats and assistant replies use
+//! [`ambient`], a still and quieter version of the same picture.
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui_kit::*;
 
+use crate::appearance::Backdrop;
+use crate::theme::Theme;
+
+/// One bird. `x` and `y` are fractions of the width and height; `size` is the
+/// half wingspan in points.
 struct Bird {
     x: f64,
     y: f64,
@@ -15,65 +25,24 @@ struct Bird {
     group: u64,
 }
 
-const CRATERS: [(f64, f64, f64); 5] = [(-0.3, -0.2, 0.22), (0.25, 0.1, 0.16), (-0.05, 0.4, 0.13), (0.35, -0.35, 0.1), (-0.45, 0.25, 0.09)];
-
-fn bayer() -> Vec<f32> {
-    let base = [[0usize, 2], [3, 1]];
-    let mut b: Vec<Vec<usize>> = base.iter().map(|r| r.to_vec()).collect();
-    let mut n = 2;
-    while n < 8 {
-        let next: Vec<Vec<usize>> = (0..n * 2)
-            .map(|y| {
-                (0..n * 2)
-                    .map(|x| {
-                        let inner = b.get(y % n).and_then(|r| r.get(x % n)).copied().unwrap_or(0);
-                        let outer = base.get(y / n).and_then(|r| r.get(x / n)).copied().unwrap_or(0);
-                        4 * inner + outer
-                    })
-                    .collect()
-            })
-            .collect();
-        b = next;
-        n *= 2;
-    }
-    b.into_iter().flatten().map(|v| (v as f32 + 0.5) / 64.).collect()
-}
+const CRATERS: [(f32, f32, f32); 4] = [(-0.3, -0.2, 0.22), (0.25, 0.1, 0.16), (-0.05, 0.4, 0.13), (0.35, -0.35, 0.1)];
+/// Where the moon (or the dawn sun) sits, as fractions of the width and height.
+const MOON: (f32, f32) = (0.76, 0.26);
+const STARS: usize = 140;
 
 fn hash(x: f64, y: f64) -> f64 {
     let h = (x * 127.1 + y * 311.7).sin() * 43758.5453;
     h - h.floor()
 }
 
+/// The moving part of the sky: the birds and how lively they are.
 pub struct Sky {
-    cols: usize,
-    rows: usize,
-    buf: Vec<f32>,
-    stars: Vec<Option<u8>>,
     birds: Vec<Bird>,
     next_group: u64,
     big_x: Option<f64>,
     last: Option<f64>,
     energy: f64,
     rng: u64,
-    bayer: Vec<f32>,
-    line: Vec<u8>,
-    grid_line: Vec<u8>,
-    painted: Option<Painted>,
-}
-
-type PaintKey = (u32, u32, u32, u64, u64, bool);
-
-pub struct Painted {
-    key: PaintKey,
-    pub image: Arc<RenderImage>,
-    pub width: usize,
-    pub height: usize,
-}
-
-pub struct Frame {
-    pub pixels: Vec<u8>,
-    pub width: usize,
-    pub height: usize,
 }
 
 impl Default for Sky {
@@ -84,22 +53,7 @@ impl Default for Sky {
 
 impl Sky {
     pub fn new() -> Self {
-        Self {
-            cols: 0,
-            rows: 0,
-            buf: vec![],
-            stars: vec![],
-            birds: vec![],
-            next_group: 0,
-            big_x: None,
-            last: None,
-            energy: 0.,
-            rng: 0x9E37_79B9_7F4A_7C15,
-            bayer: bayer(),
-            line: vec![],
-            grid_line: vec![],
-            painted: None,
-        }
+        Self { birds: vec![], next_group: 0, big_x: None, last: None, energy: 0., rng: 0x9E37_79B9_7F4A_7C15 }
     }
 
     fn random(&mut self) -> f64 {
@@ -113,94 +67,23 @@ impl Sky {
         lo + (hi - lo) * self.random()
     }
 
-    pub fn render(&mut self, width_px: f32, height_px: f32, scale: f32, t: f64, target: f64, dark: bool) -> Option<Frame> {
-        if !(width_px > 10. && height_px > 10. && width_px.is_finite() && height_px.is_finite()) {
-            return None;
-        }
-        let cell_pts = (width_px / scale / 460.).max(2.);
-        let k = ((cell_pts * scale).round() as usize).max(1);
-        let c = (width_px / k as f32).ceil() as usize;
-        let r = (height_px / k as f32).ceil() as usize;
-        if c != self.cols || r != self.rows {
-            self.resize(c, r);
-        }
-        let dt = self.last.map_or(1. / 30., |l| (t - l).clamp(0., 0.05));
-        self.last = Some(t);
-        self.energy += (target - self.energy) * (dt * 3.).min(1.);
-        self.fill_sky(t);
-        self.step_birds(dt, t);
-        Some(self.shade(dark, k))
-    }
-
-    fn resize(&mut self, c: usize, r: usize) {
-        self.cols = c;
-        self.rows = r;
-        self.buf = vec![0.; c * r];
-        self.stars = (0..r)
-            .flat_map(|y| {
-                (0..c).map(move |x| {
-                    let (fx, fy) = (x as f64, y as f64);
-                    (hash(fx, fy) > 0.994).then(|| ((hash(fy, fx) * 30.) as u8) & 7)
-                })
-            })
-            .collect();
-        self.birds.clear();
-        self.big_x = None;
-    }
-
-    fn fill_sky(&mut self, t: f64) {
-        let (cols, rows, e) = (self.cols, self.rows, self.energy);
-        let (mx, my) = (cols as f64 * 0.74, rows as f64 * 0.30);
-        let radius = rows as f64 * 0.17 * (1. + e * 0.06);
-        let reach = radius * 4.;
-        let pulse: Vec<f64> = (0..8).map(|i| 0.55 + 0.4 * (t * 2. + i as f64 * 3.7).sin()).collect();
-        for (y, (row, stars)) in self.buf.chunks_exact_mut(cols).zip(self.stars.chunks_exact(cols)).enumerate() {
-            let dy = y as f64 - my;
-            let sky = 0.10 * (1. - y as f64 / rows as f64);
-            for (x, (cell, star)) in row.iter_mut().zip(stars).enumerate() {
-                let mut v = sky;
-                if let Some(p) = star {
-                    v += pulse.get(*p as usize).copied().unwrap_or(0.);
-                }
-                let dx = x as f64 - mx;
-                if dx.abs() < reach && dy.abs() < reach {
-                    let d = (dx * dx + dy * dy).sqrt();
-                    if d < radius {
-                        let mut m = 0.95 - 0.35 * (d / radius).powi(3);
-                        for (cx, cy, cr) in CRATERS {
-                            let (qx, qy) = (dx / radius - cx, dy / radius - cy);
-                            let q = (qx * qx + qy * qy).sqrt() / cr;
-                            if q < 1. {
-                                m -= 0.22 * (1. - q * q);
-                            }
-                        }
-                        v = m;
-                    } else {
-                        v += 0.32 * (-(d - radius) / (radius * 0.55)).exp();
-                    }
-                }
-                *cell = v.clamp(0., 1.) as f32;
-            }
-        }
-    }
-
     fn spawn_group(&mut self, start: Option<f64>) {
         let depth = self.random();
-        let s = 5. + 7. * depth;
-        let n = 3 + (self.random() * 5.) as usize;
-        let y = self.rows as f64 * (0.08 + self.uniform(0., 0.62));
-        let v = 20. * (0.55 + depth * 0.7) * self.cols as f64 / 200.;
+        let s = 4. + 4. * depth;
+        let n = 3 + (self.random() * 4.) as usize;
+        let y = 0.08 + self.uniform(0., 0.45);
+        let v = 0.022 * (0.55 + depth * 0.7);
         let group = self.next_group;
         self.next_group += 1;
         for j in 0..n {
             let side = if j == 0 { 0. } else { (if j % 2 == 1 { 1. } else { -1. }) * (j as f64 / 2.).ceil() };
-            let jitter = self.uniform(-0.5, 0.5);
             let size = s * self.uniform(0.9, 1.1);
             let phase = self.uniform(0., std::f64::consts::TAU);
-            let flap = 5.5 + self.uniform(0., 2.) - depth * 1.5;
+            let flap = 4.5 + self.uniform(0., 1.5) - depth;
+            let jitter = self.uniform(-0.004, 0.004);
             self.birds.push(Bird {
-                x: start.unwrap_or(-s * 3.) - side.abs() * s * 2.2,
-                y: y + side * s * 1.3 + jitter * s * 0.6,
+                x: start.unwrap_or(-0.05) - side.abs() * 0.012,
+                y: y + side * 0.018 + jitter,
                 size,
                 speed: v,
                 phase,
@@ -210,28 +93,28 @@ impl Sky {
         }
     }
 
-    fn step_birds(&mut self, dt: f64, t: f64) {
+    /// Moves the birds to time `t`; `target` is how lively the sky should be (0 to 1).
+    pub fn step(&mut self, t: f64, target: f64) {
+        let dt = self.last.map_or(1. / 30., |l| (t - l).clamp(0., 0.05));
+        self.last = Some(t);
+        self.energy += (target - self.energy) * (dt * 3.).min(1.);
         let e = self.energy;
-        let cols = self.cols as f64;
         if self.birds.is_empty() {
             for _ in 0..3 {
-                let start = self.uniform(0., cols);
+                let start = self.uniform(0.05, 0.95);
                 self.spawn_group(Some(start));
             }
         }
         let sp = 1. + e * 1.6;
-        let mut cuts = Vec::with_capacity(self.birds.len() + 1);
         for b in &mut self.birds {
             b.x += b.speed * dt * sp;
-            b.y += (t * 0.9 + b.phase).sin() * b.size * 0.012;
-            cuts.push((b.x, b.y, b.size, (t * b.flap_rate * (1. + e * 0.6) + b.phase).sin()));
         }
-        for (x, y, s, flap) in cuts {
-            self.cut(x, y, s, flap);
-        }
-        let gone: HashSet<u64> = self.birds.iter().filter(|b| b.x - b.size * 4. > cols).map(|b| b.group).collect();
+        // A flock is gone once its last bird has left; then one new flock comes in.
+        // (Counting a flock per bird that leaves would multiply the flocks.)
+        let still: HashSet<u64> = self.birds.iter().filter(|b| b.x <= 1.08).map(|b| b.group).collect();
+        let gone: HashSet<u64> = self.birds.iter().map(|b| b.group).filter(|g| !still.contains(g)).collect();
         if !gone.is_empty() {
-            self.birds.retain(|b| b.x - b.size * 4. <= cols);
+            self.birds.retain(|b| still.contains(&b.group));
             for _ in &gone {
                 self.spawn_group(None);
             }
@@ -241,105 +124,228 @@ impl Sky {
         if groups.len() < want && self.random() < dt * 0.6 {
             self.spawn_group(None);
         }
-        let s = self.rows as f64 * 0.13;
-        let mut x = self.big_x.unwrap_or(cols * 0.3);
-        x += dt * cols / 36. * (1. + e * 1.4);
-        if x - s * 2. > cols {
-            x = -s * 2.;
+        let mut x = self.big_x.unwrap_or(0.3);
+        x += dt / 40. * (1. + e * 1.4);
+        if x > 1.15 {
+            x = -0.15;
         }
         self.big_x = Some(x);
-        let y = self.rows as f64 * (0.30 + 0.05 * (t * 0.4).sin());
-        self.cut(x, y, s, (t * 2.2 * (1. + e * 0.8)).sin());
     }
+}
 
-    fn cut(&mut self, cx: f64, cy: f64, s: f64, flap: f64) {
-        let (cols, rows) = (self.cols as f64, self.rows as f64);
-        let x0 = (cx - s - 1.).floor().max(0.);
-        let x1 = (cx + s + 1.).ceil().min(cols - 1.);
-        let y0 = (cy - s * 0.75).floor().max(0.);
-        let y1 = (cy + s * 0.6).ceil().min(rows - 1.);
-        if x0 > x1 || y0 > y1 {
-            return;
+/// The colors of one sky, taken from the theme so each theme gets its own tint.
+struct Palette {
+    top: Hsla,
+    bottom: Hsla,
+    glow: Hsla,
+    moon_light: Hsla,
+    moon_dark: Hsla,
+    star: Hsla,
+    bird: Hsla,
+    near_bird: Hsla,
+}
+
+fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    Rgba { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }.into()
+}
+
+fn hex(v: u32) -> Hsla {
+    rgb(v).into()
+}
+
+fn palette(t: &Theme) -> Palette {
+    if t.dark {
+        Palette {
+            top: mix(t.page, hex(0x111829), 0.65),
+            bottom: t.page,
+            glow: hsla(0.62, 0.6, 0.9, 0.16),
+            moon_light: hex(0xF4F3EE),
+            moon_dark: hex(0xC4C3BD),
+            star: hex(0xFFFFFF),
+            bird: t.text.opacity(0.32),
+            near_bird: hsla(0., 0., 0.02, 0.92),
         }
-        for y in y0 as usize..=y1 as usize {
-            for x in x0 as usize..=x1 as usize {
-                let dx = x as f64 + 0.5 - cx;
-                let dy = y as f64 + 0.5 - cy;
-                let u = dx.abs() / s;
-                let mut inside = false;
-                if u <= 1. {
-                    let yc = -flap * s * 0.42 * u.powf(1.3) - (1. - flap * flap) * s * 0.10 * (std::f64::consts::PI * u).sin() + s * 0.04;
-                    let th = s * 0.17 * (1. - u).powf(0.6) + 0.55;
-                    inside = (dy - yc).abs() < th / 2.;
-                }
-                if !inside {
-                    let (bx, by) = (dx / (s * 0.11), (dy - s * 0.06) / (s * 0.21));
-                    let (hx, hy) = (dx / (s * 0.075), (dy + s * 0.13) / (s * 0.075));
-                    inside = bx * bx + by * by < 1. || hx * hx + hy * hy < 1.;
-                }
-                if inside && let Some(v) = self.buf.get_mut(y * self.cols + x) {
-                    *v = -1.;
-                }
-            }
+    } else {
+        Palette {
+            top: mix(t.page, hex(0xE6ECF6), 0.7),
+            bottom: mix(t.page, hex(0xFBE7D4), 0.55),
+            glow: hsla(0.09, 1., 0.8, 0.45),
+            moon_light: hex(0xFFFBF2),
+            moon_dark: hex(0xFFF1DA),
+            star: hex(0xFFFFFF).opacity(0.),
+            bird: t.text.opacity(0.42),
+            near_bird: t.text.opacity(0.6),
         }
     }
+}
 
-    fn shade(&mut self, dark: bool, k: usize) -> Frame {
-        let bg: [f32; 3] = if dark { [6., 6., 8.] } else { [250., 250., 250.] };
-        let ink: [f32; 3] = if dark { [228., 228., 228.] } else { [72., 72., 78.] };
-        let grid_rgb: f32 = if dark { 0. } else { 255. };
-        let levels = 4f32;
-        let grid = k >= 4;
-        let blend = |v: f32| (v * 0.4 + grid_rgb * 0.6) as u8;
-        let palette: [([u8; 4], [u8; 4]); 5] = std::array::from_fn(|level| {
-            let shade = level as f32 / levels * 0.85;
-            let r = bg[0] + (ink[0] - bg[0]) * shade;
-            let g = bg[1] + (ink[1] - bg[1]) * shade;
-            let b = bg[2] + (ink[2] - bg[2]) * shade;
-            ([b as u8, g as u8, r as u8, 255], [blend(b), blend(g), blend(r), 255])
-        });
-        let (cols, rows) = (self.cols, self.rows);
-        let width = cols * k;
-        let stride = width * 4;
-        let Self { buf, bayer, line, grid_line, .. } = self;
-        line.resize(stride, 255);
-        grid_line.resize(stride, 255);
-        let mut pixels = Vec::with_capacity(stride * rows * k);
-        for (y, row) in buf.chunks_exact(cols).enumerate() {
-            let dither = bayer.get((y & 7) * 8..(y & 7) * 8 + 8).unwrap_or_default();
-            for (x, (v, (px, gpx))) in row.iter().zip(line.chunks_exact_mut(k * 4).zip(grid_line.chunks_exact_mut(k * 4))).enumerate() {
-                let level = if *v > 0. { (v * levels + dither.get(x & 7).copied().unwrap_or(0.5)).floor().min(levels) as usize } else { 0 };
-                let (fill, edge) = palette.get(level).copied().unwrap_or_default();
-                let cell = px.as_chunks_mut::<4>().0;
-                cell.fill(fill);
-                if grid && x + 1 < cols
-                    && let Some(last) = cell.last_mut()
-                {
-                    *last = edge;
-                }
-                gpx.as_chunks_mut::<4>().0.fill(edge);
-            }
-            let last_row = grid && y + 1 < rows;
-            for py in 0..k {
-                pixels.extend_from_slice(if last_row && py + 1 == k { grid_line } else { line });
-            }
-        }
-        Frame { pixels, width, height: rows * k }
+/// A soft round glow: the blurred shadow of a dot.
+fn glow(window: &mut Window, at: Point<Pixels>, radius: f32, color: Hsla) {
+    let dot = Bounds::centered_at(at, size(px(2.), px(2.)));
+    window.paint_drop_shadows(
+        dot,
+        Corners::all(px(1.)),
+        &[BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(radius), spread_radius: px(radius * 0.35), inset: false }],
+    );
+}
+
+/// A soft oval glow, for the color fields.
+fn blob(window: &mut Window, at: Point<Pixels>, w: f32, h: f32, color: Hsla) {
+    let shape = Bounds::centered_at(at, size(px(w), px(h)));
+    window.paint_drop_shadows(
+        shape,
+        Corners::all(px(h / 2.)),
+        &[BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(h * 0.9), spread_radius: px(0.), inset: false }],
+    );
+}
+
+fn disc(window: &mut Window, at: Point<Pixels>, r: f32, background: impl Into<Background>) {
+    window.paint_quad(quad(Bounds::centered_at(at, size(px(r * 2.), px(r * 2.))), px(r), background, px(0.), transparent_black(), BorderStyle::default()));
+}
+
+fn ring(window: &mut Window, at: Point<Pixels>, r: f32, color: Hsla) {
+    window.paint_quad(quad(Bounds::centered_at(at, size(px(r * 2.), px(r * 2.))), px(r), transparent_black(), px(1.), color, BorderStyle::default()));
+}
+
+/// A bird as two curved wing strokes. `flap` runs from -1 (wings down) to 1 (up).
+fn bird(window: &mut Window, at: Point<Pixels>, s: f32, flap: f32, color: Hsla) {
+    let (x, y) = (at.x, at.y);
+    let lift = px(flap * s * 0.42);
+    let ctrl = px(s * 0.35 * flap + s * 0.15);
+    let mut path = PathBuilder::stroke(px((s * 0.16).max(1.1)));
+    path.move_to(point(x - px(s), y - lift));
+    path.curve_to(point(x, y), point(x - px(s * 0.45), y - ctrl));
+    path.curve_to(point(x + px(s), y - lift), point(x + px(s * 0.45), y - ctrl));
+    if let Ok(p) = path.build() {
+        window.paint_path(p, color);
     }
+}
 
-    pub fn paint(&mut self, width_px: f32, height_px: f32, scale: f32, t: f64, target: f64, dark: bool) -> Option<(&Painted, Option<Arc<RenderImage>>)> {
-        let key = (width_px.to_bits(), height_px.to_bits(), scale.to_bits(), t.to_bits(), target.to_bits(), dark);
-        let mut stale = None;
-        if self.painted.as_ref().is_none_or(|p| p.key != key) {
-            let frame = self.render(width_px, height_px, scale, t, target, dark)?;
+fn at(bounds: Bounds<Pixels>, fx: f32, fy: f32) -> Point<Pixels> {
+    point(bounds.origin.x + bounds.size.width * fx, bounds.origin.y + bounds.size.height * fy)
+}
+
+fn paint_moonlight(window: &mut Window, bounds: Bounds<Pixels>, theme: &Theme, sky: &Sky, time: f64) {
+    let p = palette(theme);
+    let h = bounds.size.height.to_f64() as f32;
+    window.paint_quad(fill(bounds, linear_gradient(180., linear_color_stop(p.top, 0.), linear_color_stop(p.bottom, 1.))));
+    if theme.dark {
+        for i in 0..STARS {
+            let (fx, fy) = (hash(i as f64, 1.3), hash(2.7, i as f64));
+            let fy = fy * 0.8;
+            let twinkle = 0.35 + 0.4 * ((time * 1.4 + i as f64 * 2.1).sin() * 0.5 + 0.5);
+            let fade = 1. - fy / 0.8;
+            let r = if hash(i as f64, 9.1) > 0.9 { 1.0 } else { 0.6 };
+            disc(window, at(bounds, fx as f32, fy as f32), r, p.star.opacity((twinkle * fade) as f32));
+        }
+    }
+    let r = (h * 0.085).clamp(20., 58.);
+    let moon = at(bounds, MOON.0, MOON.1);
+    let lively = sky.energy as f32;
+    glow(window, moon, r * 4.5 * (1. + lively * 0.08), p.glow);
+    disc(window, moon, r, linear_gradient(135., linear_color_stop(p.moon_light, 0.2), linear_color_stop(p.moon_dark, 1.)));
+    if theme.dark {
+        for (cx, cy, cr) in CRATERS {
+            disc(window, point(moon.x + px(cx * r), moon.y + px(cy * r)), cr * r, hsla(0., 0., 0., 0.07));
+        }
+    }
+    paint_birds(window, bounds, sky, time, p.bird);
+    // One near bird crosses in front of the moon.
+    if let Some(x) = sky.big_x {
+        let s = (h * 0.05).clamp(12., 30.);
+        let y = MOON.1 + 0.04 * (time * 0.4).sin() as f32;
+        let flap = (time * 2.2 * (1. + sky.energy * 0.8)).sin() as f32;
+        bird(window, at(bounds, x as f32, y), s, flap, p.near_bird);
+    }
+}
+
+fn paint_birds(window: &mut Window, bounds: Bounds<Pixels>, sky: &Sky, time: f64, color: Hsla) {
+    for b in &sky.birds {
+        let y = b.y + (time * 0.9 + b.phase).sin() * 0.002;
+        let flap = (time * b.flap_rate * (1. + sky.energy * 0.6) + b.phase).sin() as f32;
+        bird(window, at(bounds, b.x as f32, y as f32), b.size as f32, flap, color);
+    }
+}
+
+/// The accent, or a cool blue and teal pair for Mono.
+fn field_colors(theme: &Theme) -> [Hsla; 3] {
+    let mono = theme.accent == theme.text || theme.accent.s < 0.1;
+    let main = if mono { hex(if theme.dark { 0x3B6FD8 } else { 0x7FA7F0 }) } else { theme.accent };
+    let second = Hsla { h: (main.h + 0.08).fract(), ..main };
+    let third = Hsla { h: (main.h + 0.92).fract(), ..main };
+    [main, second, third]
+}
+
+fn paint_aurora(window: &mut Window, bounds: Bounds<Pixels>, theme: &Theme, time: f64, strength: f32) {
+    let (w, h) = (bounds.size.width.to_f64() as f32, bounds.size.height.to_f64() as f32);
+    let [a, b, c] = field_colors(theme);
+    let alpha = if theme.dark { 0.42 } else { 0.28 } * strength;
+    let drift = |speed: f64, phase: f64| (time * speed + phase).sin() as f32;
+    blob(window, at(bounds, 0.25 + 0.05 * drift(0.05, 0.), 0.22 + 0.04 * drift(0.04, 1.)), w * 0.55, h * 0.45, a.opacity(alpha));
+    blob(window, at(bounds, 0.75 + 0.05 * drift(0.04, 2.), 0.35 + 0.05 * drift(0.05, 3.)), w * 0.5, h * 0.5, b.opacity(alpha * 0.7));
+    blob(window, at(bounds, 0.55 + 0.06 * drift(0.03, 4.), 0.95), w * 0.7, h * 0.4, c.opacity(alpha * 0.6));
+}
+
+fn paint_quiet(window: &mut Window, bounds: Bounds<Pixels>, theme: &Theme, sky: &Sky, time: f64, birds: bool) {
+    let h = bounds.size.height.to_f64() as f32;
+    let moon = at(bounds, MOON.0, MOON.1 - 0.04);
+    let r = (h * 0.07).clamp(18., 44.);
+    glow(window, moon, r * 6., theme.text.opacity(if theme.dark { 0.06 } else { 0.05 }));
+    ring(window, moon, r, theme.text.opacity(0.10));
+    if birds && let Some(x) = sky.big_x {
+        let flap = (time * 1.8).sin() as f32;
+        bird(window, at(bounds, x as f32, MOON.1 + 0.08), 10., flap, theme.text.opacity(0.26));
+        bird(window, at(bounds, x as f32 - 0.03, MOON.1 + 0.12), 7., (time * 1.8 + 1.3).sin() as f32, theme.text.opacity(0.18));
+    }
+}
+
+/// The home screen sky. `time` runs only while the sky moves; `energy` (0 to 1)
+/// makes the birds livelier while you type or the assistant works.
+pub fn background(sky: Rc<RefCell<Sky>>, time: f64, energy: f64, theme: Theme, backdrop: Backdrop) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
             #[cfg(feature = "bench")]
             crate::bench::SKY_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let buffer = image::RgbaImage::from_raw(frame.width as u32, frame.height as u32, frame.pixels)?;
-            let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
-            stale = self.painted.replace(Painted { key, image, width: frame.width, height: frame.height }).map(|p| p.image);
-        }
-        self.painted.as_ref().map(|p| (p, stale))
-    }
+            let mut sky = sky.borrow_mut();
+            sky.step(time, energy);
+            match backdrop {
+                Backdrop::Moonlight => paint_moonlight(window, bounds, &theme, &sky, time),
+                Backdrop::Aurora => paint_aurora(window, bounds, &theme, time, 1.),
+                Backdrop::Quiet => paint_quiet(window, bounds, &theme, &sky, time, true),
+                Backdrop::Off => {}
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// A still, quieter version of the backdrop for chats and assistant replies, so
+/// both views look like the home screen without pulling the eye from the text.
+pub fn ambient(theme: Theme, backdrop: Backdrop) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let h = bounds.size.height.to_f64() as f32;
+            match backdrop {
+                Backdrop::Moonlight => {
+                    let p = palette(&theme);
+                    let top = Bounds::new(bounds.origin, size(bounds.size.width, bounds.size.height * 0.45));
+                    window.paint_quad(fill(top, linear_gradient(180., linear_color_stop(p.top.opacity(0.7), 0.), linear_color_stop(p.top.opacity(0.), 1.))));
+                    glow(window, at(bounds, 0.92, 0.0), (h * 0.35).clamp(120., 320.), p.glow.opacity(p.glow.a * 0.55));
+                }
+                Backdrop::Aurora => paint_aurora(window, bounds, &theme, 0., 0.35),
+                Backdrop::Quiet => {
+                    glow(window, at(bounds, 0.92, 0.0), (h * 0.35).clamp(120., 320.), theme.text.opacity(0.04));
+                }
+                Backdrop::Off => {}
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[cfg(target_os = "macos")]
@@ -358,81 +364,44 @@ pub fn reduce_motion() -> bool {
     false
 }
 
-pub fn background(sky: Rc<RefCell<Sky>>, time: f64, energy: f64, dark: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let scale = window.scale_factor();
-            let w = bounds.size.width.to_f64() as f32 * scale;
-            let h = bounds.size.height.to_f64() as f32 * scale;
-            let mut sky = sky.borrow_mut();
-            let Some((painted, stale)) = sky.paint(w, h, scale, time, energy, dark) else { return };
-            let image_bounds = Bounds::new(bounds.origin, size(px(painted.width as f32 / scale), px(painted.height as f32 / scale)));
-            let _ = window.paint_image(bounds, image_bounds, Corners::default(), painted.image.clone(), 0, false);
-            if let Some(old) = stale {
-                let _ = window.drop_image(old);
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ::core::prelude::v1::test;
 
     #[test]
-    fn renders_device_sized_frames() {
+    fn birds_fly_across_and_are_replaced() {
         let mut sky = Sky::new();
-        let frame = sky.render(2000., 1200., 2., 14., 0., true);
-        let frame = frame.into_iter().next();
-        assert!(frame.is_some());
-        if let Some(f) = frame {
-            assert!(f.width >= 2000 && f.height >= 1200);
-            assert_eq!(f.pixels.len(), f.width * f.height * 4);
-            assert!(f.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 100));
+        sky.step(0., 0.);
+        let groups = sky.birds.iter().map(|b| b.group).collect::<HashSet<_>>().len();
+        assert_eq!(groups, 3);
+        let mut t = 0.;
+        for _ in 0..20_000 {
+            t += 0.05;
+            sky.step(t, 1.);
         }
-        assert!(sky.render(5., 5., 2., 14., 0., true).is_none());
+        let groups = sky.birds.iter().map(|b| b.group).collect::<HashSet<_>>().len();
+        assert!((3..=8).contains(&groups), "{groups} flocks");
+        assert!(sky.birds.len() < 60);
+        assert!(sky.next_group > 3, "groups that left were replaced");
+        assert!(sky.big_x.is_some_and(|x| (-0.15..=1.15).contains(&x)));
     }
 
     #[test]
-    fn a_still_sky_reuses_its_image() {
+    fn energy_eases_toward_its_target() {
         let mut sky = Sky::new();
-        let first = sky.paint(800., 600., 2., 14., 0., true).map(|(p, stale)| (p.image.clone(), stale.is_none()));
-        let again = sky.paint(800., 600., 2., 14., 0., true).map(|(p, stale)| (p.image.clone(), stale.is_none()));
-        let moved = sky.paint(800., 600., 2., 14.1, 0., true).map(|(p, stale)| (p.image.clone(), stale.is_some()));
-        assert!(matches!((&first, &again, &moved), (Some((_, true)), Some((_, true)), Some((_, true)))));
-        if let (Some((a, _)), Some((b, _)), Some((c, _))) = (first, again, moved) {
-            assert!(Arc::ptr_eq(&a, &b));
-            assert!(!Arc::ptr_eq(&a, &c));
+        let mut t = 0.;
+        for _ in 0..200 {
+            t += 0.05;
+            sky.step(t, 1.);
         }
+        assert!(sky.energy > 0.95);
     }
 
     #[test]
-    #[ignore]
-    fn bench_sky_frame() {
-        let mut sky = Sky::new();
-        let n = 120;
-        let t = std::time::Instant::now();
-        let mut bytes = 0;
-        for i in 0..n {
-            bytes += sky.paint(2880., 1800., 2., 14. + i as f64 / 15., 0., true).map_or(0, |(p, _)| p.width * p.height * 4);
-        }
-        let animated = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            bytes += sky.paint(2880., 1800., 2., 99., 0., true).map_or(0, |(p, _)| p.width);
-        }
-        let still = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-        eprintln!("sky 2880x1800: animated {animated:.2} ms/frame, still {still:.4} ms/frame ({bytes})");
-    }
-
-    #[test]
-    fn bayer_is_a_permutation() {
-        let mut v: Vec<u32> = bayer().iter().map(|b| (b * 64. - 0.5).round() as u32).collect();
-        v.sort_unstable();
-        assert_eq!(v, (0..64).collect::<Vec<_>>());
+    fn mono_gets_a_colored_field() {
+        let t = Theme::dark();
+        let [a, ..] = field_colors(&t);
+        assert!(a.s > 0.3);
     }
 }

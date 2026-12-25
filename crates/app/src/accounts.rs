@@ -17,10 +17,6 @@ use crate::theme::{Theme, hex, tint};
 
 actions!(accounts, [OpenAccounts, ShowOnboarding]);
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-,", OpenAccounts, None)]);
-}
-
 pub struct AccountBook {
     path: PathBuf,
     pub config: Configuration,
@@ -166,8 +162,11 @@ impl AccountsUi {
         let support = paths::support_dir();
         let book = AccountBook::load(paths::config());
         let snapshot = std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some();
-        let onboarding = needs_onboarding(book.accounts(), &support, snapshot).then(|| Onboarding::new(0));
+        let onboarding = needs_onboarding(book.accounts(), &support, snapshot).then(|| Onboarding::new(crate::onboarding::WELCOME));
         let subs = vec![cx.observe(&model, |_, _, cx| cx.notify())];
+        if onboarding.is_some() && !snapshot {
+            Self::watch_disk_access(cx);
+        }
         Self {
             model,
             book,
@@ -194,9 +193,38 @@ impl AccountsUi {
     }
 
     pub fn show_onboarding(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.onboarding.is_some();
         self.onboarding = Some(Onboarding::new(step));
+        if !was_open {
+            Self::watch_disk_access(cx);
+        }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Checks Full Disk Access once a second while onboarding is open, so the
+    /// access step turns green as soon as the user flips the switch.
+    fn watch_disk_access(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let granted = cx.background_executor().spawn(async { birdsong_local::disk_access::granted() }).await;
+                let open = this
+                    .update(cx, |a, cx| {
+                        let Some(o) = a.onboarding.as_mut() else { return false };
+                        if o.disk_access != granted {
+                            o.disk_access = granted;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !open {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn open_setup(&mut self, choice: Option<Choice>, window: &mut Window, cx: &mut Context<Self>) {
@@ -354,7 +382,7 @@ impl AccountsUi {
 
     pub fn set_step(&mut self, step: usize, cx: &mut Context<Self>) {
         if let Some(o) = self.onboarding.as_mut() {
-            o.step = step.min(2);
+            o.step = step.min(crate::onboarding::FINISH);
             o.refresh();
         }
         cx.notify();
@@ -580,7 +608,7 @@ pub fn button(
         .child(label.into());
     let d = match kind {
         Kind::Primary => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.primary).text_color(t.primary_fg),
-        Kind::Danger => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.destructive).text_color(gpui_kit::white()),
+        Kind::Danger => d.h(px(28.)).px(px(10.)).rounded(px(6.)).bg(t.destructive).text_color(if t.dark { t.page } else { gpui_kit::white() }),
         Kind::Ghost => d
             .h(px(28.))
             .px(px(10.))
@@ -710,9 +738,9 @@ pub async fn snapshot_scenes(
                     .map(|s| crate::setup::local_config(&s.account.id, ConfigKind::Demo, &s.account.label, &s.account.self_handle))
                     .collect();
             }
-            a.show_onboarding(1, w, cx);
+            a.show_onboarding(crate::onboarding::CONNECT, w, cx);
         })),
-        ("acct-2-onboarding-finish", Box::new(|a, _, cx| a.set_step(2, cx))),
+        ("acct-2-onboarding-finish", Box::new(|a, _, cx| a.set_step(crate::onboarding::FINISH, cx))),
         ("acct-3-accounts-error", Box::new(|a, w, cx| {
             a.onboarding = None;
             a.open_accounts(w, cx);

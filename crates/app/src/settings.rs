@@ -1,0 +1,622 @@
+//! The Settings sheet (⌘,): every preference in one place, in sections.
+
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+#[allow(unused_imports)]
+use crate::zoom::px;
+
+use crate::appearance::{Accent, Appearance, DarkTheme, LightTheme, Mode};
+use crate::model::Model;
+use crate::theme::Theme;
+use birdsong_core::ConnectorState;
+
+actions!(settings_sheet, [OpenSettings, CloseSettings]);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    General,
+    Appearance,
+    Assistant,
+    Privacy,
+    Accounts,
+    Shortcuts,
+}
+
+impl Section {
+    pub const ALL: [Section; 6] = [Section::General, Section::Appearance, Section::Assistant, Section::Privacy, Section::Accounts, Section::Shortcuts];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Appearance => "Appearance",
+            Section::Assistant => "Assistant",
+            Section::Privacy => "Privacy",
+            Section::Accounts => "Accounts",
+            Section::Shortcuts => "Shortcuts",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Slot(Option<Entity<SettingsSheet>>);
+
+impl Global for Slot {}
+
+pub struct SettingsSheet {
+    focus: FocusHandle,
+    model: Entity<Model>,
+    section: Section,
+    disk_access: Option<bool>,
+    scroll: ScrollHandle,
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", CloseSettings, Some("SettingsSheet"))]);
+}
+
+pub fn open(model: Entity<Model>, section: Section, cx: &mut App) {
+    let sheet = cx.new(|cx| SettingsSheet { focus: cx.focus_handle(), model, section, disk_access: None, scroll: ScrollHandle::new() });
+    let focus = sheet.read(cx).focus.clone();
+    let weak = sheet.downgrade();
+    cx.set_global(Slot(Some(sheet)));
+    // Full Disk Access is checked by reading protected files; do it off the main thread.
+    let task = cx.background_executor().spawn(async { birdsong_local::disk_access::granted() });
+    cx.spawn(async move |cx| {
+        let granted = task.await;
+        let _ = weak.update(cx, |s, cx| {
+            s.disk_access = Some(granted);
+            cx.notify();
+        });
+    })
+    .detach();
+    cx.defer(move |cx| {
+        if let Some(w) = cx.active_window().or_else(|| cx.windows().first().copied()) {
+            let _ = w.update(cx, |_, window, cx| window.focus(&focus, cx));
+        }
+        cx.refresh_windows();
+    });
+}
+
+pub fn close(cx: &mut App) {
+    cx.set_global(Slot(None));
+    cx.refresh_windows();
+}
+
+pub fn overlay(cx: &App) -> Option<AnyElement> {
+    let sheet = cx.try_global::<Slot>()?.0.clone()?;
+    let t = Theme::get(cx);
+    Some(
+        div()
+            .id("settings-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(t.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(|_, _, cx| close(cx))
+            .child(div().id("settings-wrap").on_click(|_, _, cx| cx.stop_propagation()).child(sheet))
+            .into_any_element(),
+    )
+}
+
+// ---------- small controls ----------
+
+fn switch(t: &Theme, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(36.))
+        .h(px(20.))
+        .rounded_full()
+        .p(px(2.))
+        .flex()
+        .when(on, |d| d.justify_end().bg(t.accent))
+        .when(!on, |d| d.justify_start().bg(t.muted).border_1().border_color(t.border))
+        .cursor_pointer()
+        .child(div().size(px(16.)).rounded_full().bg(if on { t.primary_fg } else { t.text3 }).shadow_sm())
+}
+
+fn small_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(28.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded(px(7.))
+        .text_size(px(12.5))
+        .font_weight(FontWeight::MEDIUM)
+        .when(primary, |d| d.bg(t.primary).text_color(t.primary_fg))
+        .when(!primary, |d| d.border_1().border_color(t.border).text_color(t.text).hover(|s| s.bg(t.hover)))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+/// One setting: a title and a line of help on the left, the control on the right.
+fn row(t: &Theme, title: &'static str, help: Option<&'static str>, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .py(px(12.))
+        .border_b_1()
+        .border_color(t.divider)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(div().text_size(px(13.5)).text_color(t.text).child(title))
+                .children(help.map(|h| div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.text3).child(h))),
+        )
+        .child(control)
+}
+
+fn group_title(t: &Theme, text: &'static str) -> Div {
+    div().pt(px(18.)).pb(px(6.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text3).child(text.to_uppercase())
+}
+
+/// A small picture of a theme: its page, its sidebar, two lines of text and your bubble.
+fn theme_tile(theme: &Theme, selected: bool, ring: Hsla, id: impl Into<ElementId>) -> Stateful<Div> {
+    let line = |w: f32, c: Hsla| div().h(px(4.)).w(px(w)).rounded_full().bg(c);
+    div()
+        .id(id)
+        .cursor_pointer()
+        .child(
+            div()
+                .w(px(104.))
+                .h(px(66.))
+                .rounded(px(9.))
+                .overflow_hidden()
+                .border_2()
+                .border_color(if selected { ring } else { theme.border })
+                .bg(theme.page)
+                .flex()
+                .child(div().w(px(26.)).h_full().bg(theme.sidebar).border_r_1().border_color(theme.divider))
+                .child(
+                    div()
+                        .flex_1()
+                        .p(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.))
+                        .child(line(44., theme.text))
+                        .child(line(30., theme.text3))
+                        .child(div().flex().justify_end().mt(px(4.)).child(div().h(px(10.)).w(px(32.)).rounded(px(5.)).bg(theme.bubble_out))),
+                ),
+        )
+}
+
+impl SettingsSheet {
+    fn set_section(&mut self, s: Section, cx: &mut Context<Self>) {
+        self.section = s;
+        self.scroll = ScrollHandle::new();
+        cx.notify();
+    }
+
+    fn choose(&mut self, f: impl FnOnce(&mut Appearance), cx: &mut Context<Self>) {
+        let mut a = Appearance::get(cx);
+        f(&mut a);
+        crate::appearance::choose(a, cx);
+        cx.notify();
+    }
+
+    fn render_general(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let login = crate::background::open_at_login();
+        let zoom = crate::zoom::factor();
+        vec![
+            group_title(t, "Startup").into_any_element(),
+            row(
+                t,
+                "Open at login",
+                Some("Start Birdsong in the background when you log in, so new messages keep arriving."),
+                switch(t, "s-login", login).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(e) = crate::background::set_open_at_login(!login) {
+                        tracing::warn!("open at login: {e}");
+                        let msg = format!("Couldn't change open at login: {e}");
+                        this.model.update(cx, |_, cx| cx.emit(crate::model::ModelEvent::Toast(msg)));
+                    }
+                    cx.notify();
+                })),
+            )
+            .into_any_element(),
+            group_title(t, "Text").into_any_element(),
+            row(
+                t,
+                "Text size",
+                Some("Also ⌘+ and ⌘−."),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(small_button(t, "s-zoom-out", "−", false).on_click(cx.listener(|_, _, _, cx| {
+                        crate::zoom::choose(crate::zoom::next(crate::zoom::factor(), false), cx);
+                        cx.notify();
+                    })))
+                    .child(div().w(px(52.)).text_center().text_size(px(13.)).text_color(t.text).child(format!("{}%", (zoom * 100.).round())))
+                    .child(small_button(t, "s-zoom-in", "+", false).on_click(cx.listener(|_, _, _, cx| {
+                        crate::zoom::choose(crate::zoom::next(crate::zoom::factor(), true), cx);
+                        cx.notify();
+                    })))
+                    .child(small_button(t, "s-zoom-reset", "Reset", false).on_click(cx.listener(|_, _, _, cx| {
+                        crate::zoom::choose(1.0, cx);
+                        cx.notify();
+                    }))),
+            )
+            .into_any_element(),
+            group_title(t, "Help").into_any_element(),
+            row(
+                t,
+                "Welcome tour",
+                Some("Walk through access and account setup again."),
+                small_button(t, "s-welcome", "Show again", false).on_click(|_, window, cx| {
+                    close(cx);
+                    window.dispatch_action(Box::new(crate::accounts::ShowOnboarding), cx);
+                }),
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn render_appearance(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let a = Appearance::get(cx);
+        let modes = div().flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.muted).children(Mode::ALL.into_iter().enumerate().map(|(i, m)| {
+            let on = a.mode == m;
+            div()
+                .id(("s-mode", i))
+                .px(px(14.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .when(on, |d| d.bg(t.page).text_color(t.text).shadow_sm())
+                .when(!on, |d| d.text_color(t.text2).hover(|s| s.text_color(t.text)))
+                .cursor_pointer()
+                .child(m.label())
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.mode = m, cx)))
+        }));
+        let ring = t.accent;
+        let label = |text: &'static str, on: bool| div().text_size(px(12.)).text_color(if on { t.text } else { t.text3 }).child(text);
+        let dark_tiles = div().flex().flex_wrap().gap(px(14.)).children(DarkTheme::ALL.into_iter().enumerate().map(|(i, d)| {
+            let theme = crate::appearance::with_accent(crate::appearance::dark(d), a.accent);
+            let on = a.dark == d;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(theme_tile(&theme, on, ring, ("s-dark", i)).on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.dark = d, cx))))
+                .child(label(d.label(), on))
+        }));
+        let light_tiles = div().flex().flex_wrap().gap(px(14.)).children(LightTheme::ALL.into_iter().enumerate().map(|(i, l)| {
+            let theme = crate::appearance::with_accent(crate::appearance::light(l), a.accent);
+            let on = a.light == l;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(theme_tile(&theme, on, ring, ("s-light", i)).on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.light = l, cx))))
+                .child(label(l.label(), on))
+        }));
+        let accents = div().flex().gap(px(10.)).children(Accent::ALL.into_iter().enumerate().map(|(i, ac)| {
+            let color = ac.color(t.dark).unwrap_or(if t.dark { gpui_kit::rgb(0xF5F5F5).into() } else { gpui_kit::rgb(0x0A0A0A).into() });
+            let on = a.accent == ac;
+            div()
+                .id(("s-accent", i))
+                .size(px(30.))
+                .rounded_full()
+                .p(px(3.))
+                .border_2()
+                .border_color(if on { color } else { gpui_kit::transparent_black() })
+                .cursor_pointer()
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(ac.label()).build(window, cx))
+                .child(div().size_full().rounded_full().bg(color))
+                .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.accent = ac, cx)))
+        }));
+        let backdrops = div().flex().flex_wrap().gap(px(14.)).children(crate::appearance::Backdrop::ALL.into_iter().enumerate().map(|(i, b)| {
+            let on = a.backdrop == b;
+            let sky = std::rc::Rc::new(std::cell::RefCell::new(crate::moonrise::Sky::new()));
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id(("s-backdrop", i))
+                        .w(px(128.))
+                        .h(px(80.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .relative()
+                        .bg(t.page)
+                        .border_2()
+                        .border_color(if on { ring } else { t.border })
+                        .cursor_pointer()
+                        .child(crate::moonrise::background(sky, 14., 0., *t, b))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.backdrop = b, cx))),
+                )
+                .child(label(b.label(), on))
+        }));
+        vec![
+            group_title(t, "Mode").into_any_element(),
+            row(t, "Appearance", Some("System follows macOS and switches with it."), modes).into_any_element(),
+            group_title(t, "Dark theme").into_any_element(),
+            div().py(px(10.)).child(dark_tiles).into_any_element(),
+            group_title(t, "Light theme").into_any_element(),
+            div().py(px(10.)).child(light_tiles).into_any_element(),
+            group_title(t, "Accent").into_any_element(),
+            row(t, "Accent color", Some("Used for unread marks, focus, the assistant and your own messages."), accents).into_any_element(),            group_title(t, "Background").into_any_element(),
+            div().pt(px(4.)).text_size(px(12.)).text_color(t.text3).child("Shown on the home screen. Chats and the assistant use a quieter version.").into_any_element(),
+            div().py(px(10.)).child(backdrops).into_any_element(),
+        ]
+    }
+
+    fn render_assistant(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let auto = crate::agent::enabled(cx);
+        let store = self.model.read(cx).store.clone();
+        let checkins = crate::companion::checkins_enabled(&store);
+        vec![
+            group_title(t, "Drafts").into_any_element(),
+            row(
+                t,
+                "Draft replies automatically",
+                Some("When a message arrives, Claude Code writes a reply for you to approve. The message text is sent to Anthropic."),
+                switch(t, "s-auto", auto).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::agent::set_enabled(!auto, cx);
+                    cx.notify();
+                })),
+            )
+            .into_any_element(),
+            row(
+                t,
+                "Drafts to approve",
+                Some("Nothing is sent until you approve it here. Also ⇧⌘E."),
+                small_button(t, "s-drafts", "Open", false).on_click(|_, window, cx| {
+                    close(cx);
+                    window.dispatch_action(Box::new(crate::workspace::OpenApprovals), cx);
+                }),
+            )
+            .into_any_element(),
+            group_title(t, "Check-ins").into_any_element(),
+            row(
+                t,
+                "Birdsong check-ins",
+                Some("A morning brief and nudges in the Birdsong chat, between 8:00 and 23:00."),
+                switch(t, "s-checkins", checkins).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::companion::set_checkins(&store, !checkins);
+                    cx.notify();
+                })),
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn render_privacy(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let previews = crate::embeds::enabled();
+        let (status, color) = match self.disk_access {
+            None => ("Checking…", t.text3),
+            Some(true) => ("On", t.live),
+            Some(false) => ("Off", t.destructive),
+        };
+        vec![
+            group_title(t, "Your data").into_any_element(),
+            div()
+                .py(px(12.))
+                .text_size(px(12.5))
+                .line_height(relative(1.5))
+                .text_color(t.text2)
+                .child("Birdsong has no server. Your messages are stored on this Mac and go straight between it and each service.")
+                .into_any_element(),
+            group_title(t, "Access").into_any_element(),
+            row(
+                t,
+                "Full Disk Access",
+                Some("Needed to read iMessage, WhatsApp and Apple Mail on this Mac."),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(color).child(div().size(px(7.)).rounded_full().bg(color)).child(status))
+                    .child(small_button(t, "s-fda", "Open System Settings", false).on_click(|_, _, cx| cx.open_url(birdsong_local::disk_access::SETTINGS_URL))),
+            )
+            .into_any_element(),
+            group_title(t, "Links").into_any_element(),
+            row(
+                t,
+                "Link previews",
+                Some("Fetch a preview for links you receive. The link's site sees your IP address."),
+                switch(t, "s-previews", previews).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::embeds::choose(!previews, cx);
+                    cx.notify();
+                })),
+            )
+            .into_any_element(),
+        ]
+    }
+
+    fn render_accounts(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let statuses = self.model.read(cx).statuses.clone();
+        let mut out = vec![group_title(t, "Connected").into_any_element()];
+        if statuses.is_empty() {
+            out.push(div().py(px(12.)).text_size(px(13.)).text_color(t.text3).child("No accounts yet.").into_any_element());
+        }
+        for (i, s) in statuses.iter().enumerate() {
+            let (state, color) = match s.state {
+                ConnectorState::Live => ("Connected", t.live),
+                ConnectorState::Connecting => ("Connecting…", t.amber),
+                ConnectorState::Error => ("Needs attention", t.destructive),
+                ConnectorState::Idle => ("Paused", t.text3),
+            };
+            out.push(
+                div()
+                    .id(("s-acct", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(t.divider)
+                    .child(div().size(px(10.)).rounded(px(3.)).bg(crate::theme::hex(&s.account.color_hex)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).text_color(t.text).child(s.account.label.clone()))
+                    .child(div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.text3).child(div().size(px(6.)).rounded_full().bg(color)).child(state))
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .pt(px(16.))
+                .flex()
+                .gap(px(8.))
+                .child(small_button(t, "s-manage", "Manage accounts…", true).on_click(|_, window, cx| {
+                    close(cx);
+                    window.dispatch_action(Box::new(crate::accounts::OpenAccounts), cx);
+                }))
+                .into_any_element(),
+        );
+        out
+    }
+
+    fn render_shortcuts(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::keymap::{KeyBindings, ShortcutAction as S};
+        let keys = cx.try_global::<KeyBindings>();
+        let common = [S::Palette, S::ChatSwitcher, S::Search, S::Approvals, S::Archive, S::ToggleRead, S::Settings];
+        let mut out = vec![group_title(t, "Common").into_any_element()];
+        for a in common {
+            let hint = keys.and_then(|k| k.hint(a)).unwrap_or_else(|| "—".into());
+            out.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(t.divider)
+                    .child(div().flex_1().text_size(px(13.5)).text_color(t.text).child(a.title()))
+                    .child(div().px(px(8.)).py(px(2.)).rounded(px(6.)).bg(t.muted).text_size(px(12.5)).text_color(t.text2).child(hint))
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .pt(px(16.))
+                .child(small_button(t, "s-keys", "Customize shortcuts…", true).on_click(|_, _, cx| {
+                    close(cx);
+                    crate::shortcuts::open(cx);
+                }))
+                .into_any_element(),
+        );
+        out
+    }
+}
+
+impl Render for SettingsSheet {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = Theme::get(cx);
+        let section = self.section;
+        let body = match section {
+            Section::General => self.render_general(&t, cx),
+            Section::Appearance => self.render_appearance(&t, cx),
+            Section::Assistant => self.render_assistant(&t, cx),
+            Section::Privacy => self.render_privacy(&t, cx),
+            Section::Accounts => self.render_accounts(&t, cx),
+            Section::Shortcuts => self.render_shortcuts(&t, cx),
+        };
+        let nav = div()
+            .w(px(184.))
+            .flex_none()
+            .h_full()
+            .bg(t.sidebar)
+            .border_r_1()
+            .border_color(t.divider)
+            .p(px(10.))
+            .pt(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().px(px(10.)).pb(px(12.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Settings"))
+            .children(Section::ALL.into_iter().enumerate().map(|(i, s)| {
+                let on = s == section;
+                div()
+                    .id(("s-nav", i))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .when(on, |d| d.bg(t.selected).text_color(t.text).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.text_color(t.text2).hover(|st| st.bg(t.hover).text_color(t.text)))
+                    .cursor_pointer()
+                    .child(s.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_section(s, cx)))
+            }));
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(52.))
+                    .px(px(26.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(t.divider)
+                    .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(section.label()))
+                    .child(
+                        div()
+                            .id("s-close")
+                            .size(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .text_color(t.text3)
+                            .hover(|s| s.bg(t.hover).text_color(t.text))
+                            .cursor_pointer()
+                            .child("✕")
+                            .on_click(|_, _, cx| close(cx)),
+                    ),
+            )
+            .child(div().id("s-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).px(px(26.)).pb(px(24.)).children(body));
+        div()
+            .id("settings-sheet")
+            .key_context("SettingsSheet")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &CloseSettings, _, cx| close(cx)))
+            .w(px(780.))
+            .h(px(560.))
+            .max_h(relative(0.92))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .bg(t.page)
+            .border_1()
+            .border_color(t.border)
+            .shadow_2xl()
+            .flex()
+            .child(nav)
+            .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Section;
+
+    #[test]
+    fn every_section_has_a_distinct_label() {
+        let mut labels: Vec<_> = Section::ALL.iter().map(|s| s.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), Section::ALL.len());
+    }
+}

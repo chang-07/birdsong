@@ -17,11 +17,15 @@
      },
      "source": {
       "default": "all",
-      "description": "Limit to chats or mail.",
+      "description": "Limit to chats or mail, or to one built-in chat platform.",
       "enum": [
        "all",
        "chats",
-       "mail"
+       "mail",
+       "telegram",
+       "slack",
+       "teams",
+       "googlechat"
       ],
       "type": "string"
      }
@@ -34,7 +38,7 @@
    "name": "search"
   },
   {
-   "description": "Recent chats, newest first: iMessage/SMS plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
+   "description": "Recent chats, newest first: iMessage/SMS, Telegram, Slack, Teams and Google Chat accounts set up in Birdsong, plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
    "inputSchema": {
     "properties": {
      "limit": {
@@ -45,7 +49,7 @@
       "type": "integer"
      },
      "network": {
-      "description": "Only this network, e.g. whatsapp, instagram, imessage, sms, discord, linkedin.",
+      "description": "Only this network, e.g. whatsapp, instagram, imessage, sms, discord, linkedin, telegram, slack, teams, googlechat.",
       "type": "string"
      },
      "query": {
@@ -54,11 +58,15 @@
      },
      "source": {
       "default": "all",
-      "description": "Only Beeper-bridged chats or only the Messages app.",
+      "description": "Only Beeper-bridged chats, only the Messages app, or only one platform (built-in and Beeper-bridged chats of it).",
       "enum": [
        "all",
        "beeper",
-       "imessage"
+       "imessage",
+       "telegram",
+       "slack",
+       "teams",
+       "googlechat"
       ],
       "type": "string"
      },
@@ -78,7 +86,7 @@
    "inputSchema": {
     "properties": {
      "chat": {
-      "description": "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com), or a chat/person name.",
+      "description": "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com, Telegram/Slack/Teams/Google Chat ids like telegram:3f2a…), or a chat/person name.",
       "type": "string"
      },
      "limit": {
@@ -153,7 +161,7 @@
       "type": "string"
      },
      "chat": {
-      "description": "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com), or a chat/person name.",
+      "description": "Chat id from list_chats/search (iMessage ids look like iMessage;-;+15550100, Beeper ids like !abc:beeper.com, Telegram/Slack/Teams/Google Chat ids like telegram:3f2a…), or a chat/person name.",
       "type": "string"
      }
     },

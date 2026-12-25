@@ -7,6 +7,7 @@ use chrono::Days;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::beeper::BeeperClient;
+use crate::builtin::{self, ChatAccount, is_builtin_chat};
 use crate::calendar::{self, Access};
 use crate::error::{CliError, Res, fail};
 use crate::format::{self, describe, parse_iso, snippet, when};
@@ -98,6 +99,9 @@ impl Commands {
             lines.push("chat  iMessage/SMS  (Messages app)".into());
         }
         if let Ok(cfg) = Self::config() {
+            for a in cfg.accounts.iter().filter(|a| builtin::is_builtin(a.kind)) {
+                lines.push(format!("chat  {}  {}  (Birdsong)", builtin::name(a.kind).unwrap_or("Chat"), a.label));
+            }
             for a in cfg.accounts.iter().filter(|a| a.kind == ConfigKind::Imap) {
                 let ro = if a.smtp.is_none() { "  (read-only, cannot send)" } else { "" };
                 lines.push(format!("mail  account={}  {}{ro}", a.id, a.address));
@@ -130,8 +134,21 @@ impl Commands {
                 src = "imessage".into();
                 net = if n == "sms" || n == "rcs" { Some(n) } else { None };
             }
+        if let Some(n) = net.as_mut()
+            && let Some(name) = builtin::platform_of(n).and_then(builtin::name) {
+                *n = name.to_lowercase();
+            }
         let mut rows = vec![];
         let mut errors = vec![];
+        if src == "all" || src.is_empty() {
+            let accounts = builtin::accounts();
+            if !accounts.is_empty() {
+                match self.builtin_rows(&accounts, limit) {
+                    Ok(found) => rows.extend(found),
+                    Err(e) => errors.push(format!("(Birdsong store unavailable: {e})")),
+                }
+            }
+        }
         if src != "imessage" {
             match self.beeper_chats(limit) {
                 Ok(chats) => {
@@ -178,10 +195,91 @@ impl Commands {
             }
         }
         if let Some(n) = net.filter(|n| !n.is_empty()) {
-            rows.retain(|r| r.candidate.network.to_lowercase().contains(&n));
+            let squash = |s: &str| s.to_lowercase().replace(' ', "");
+            let n = squash(&n);
+            rows.retain(|r| squash(&r.candidate.network).contains(&n));
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.candidate.last_activity));
         (rows, errors)
+    }
+
+    /// Conversations of the built-in chat accounts, from the store.
+    fn builtin_rows(&self, accounts: &HashMap<String, ChatAccount>, limit: i64) -> Res<Vec<ChatRow>> {
+        let ids: Vec<String> = accounts.keys().cloned().collect();
+        let feed = self.store()?.feed(&FeedQuery { account_ids: Some(ids), limit: limit.max(1), ..FeedQuery::default() })?;
+        Ok(feed
+            .into_iter()
+            .filter_map(|f| {
+                let a = accounts.get(&f.conversation.account_id)?;
+                let conv = &f.conversation;
+                let who = if f.last_outbound { "me".to_string() } else { f.preview_sender.clone() };
+                let snippet = match (f.preview.is_empty(), who.is_empty()) {
+                    (true, _) => None,
+                    (false, true) => Some(f.preview.clone()),
+                    (false, false) => Some(format!("{who}: {}", f.preview)),
+                };
+                let mut aliases: Vec<String> = f.faces.iter().map(|(_, name)| name.clone()).filter(|n| !n.is_empty() && *n != conv.title).collect();
+                aliases.dedup();
+                Some(ChatRow {
+                    candidate: ChatCandidate {
+                        id: builtin::chat_id(a.kind, &conv.id),
+                        title: if conv.title.is_empty() { "(untitled)".into() } else { conv.title.clone() },
+                        network: a.network.clone(),
+                        last_activity: conv.last_activity,
+                        unread: conv.unread_count,
+                        aliases,
+                    },
+                    snippet,
+                })
+            })
+            .collect())
+    }
+
+    /// One built-in chat by its `<platform>:<conversation id>` id. Only chats of a
+    /// configured account of that platform count.
+    fn builtin_chat(&self, id: &str) -> Res<(ChatCandidate, birdsong_core::Conversation)> {
+        let Some((kind, conv_id)) = builtin::parse_chat_id(id) else { return fail(format!("not a Birdsong chat id: {id}")) };
+        let platform = builtin::name(kind).unwrap_or("chat");
+        let accounts = builtin::accounts();
+        let Some(conv) = self.store()?.conversation_meta(conv_id)? else {
+            return fail(format!("no {platform} chat {id}; use list_chats to find it"));
+        };
+        let Some(a) = accounts.get(&conv.account_id).filter(|a| a.kind == kind) else {
+            return fail(format!("chat {id} is not from a {platform} account set up in Birdsong"));
+        };
+        let mut cand = ChatCandidate::new(builtin::chat_id(kind, &conv.id), conv.title.clone(), a.network.clone(), conv.last_activity);
+        cand.unread = conv.unread_count;
+        Ok((cand, conv))
+    }
+
+    /// The newest `limit` messages of a built-in chat, oldest first, as `read` lines.
+    fn builtin_messages(&self, id: &str, limit: i64) -> Res<Vec<String>> {
+        let conv_id = builtin::parse_chat_id(id).map(|(_, c)| c).unwrap_or(id);
+        let Some((_, msgs)) = self.store()?.conversation_tail(conv_id, limit.max(1))? else {
+            return fail(format!("no chat {id}"));
+        };
+        let mut lines: Vec<String> = msgs
+            .iter()
+            .map(|m| {
+                let who = if m.outbound {
+                    "me"
+                } else if m.sender_name.is_empty() {
+                    m.sender_handle.as_str()
+                } else {
+                    m.sender_name.as_str()
+                };
+                let files: String = m
+                    .attachments
+                    .iter()
+                    .map(|a| format!(" [{}: {}]", if a.mime_type.is_empty() { "file" } else { &a.mime_type }, a.filename))
+                    .collect();
+                format!("{}  {who}: {}{files}", when(m.sent_at), m.body)
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push("(no messages)".into());
+        }
+        Ok(lines)
     }
 
     fn add_snippets(&self, rows: Vec<ChatRow>) -> Vec<ChatRow> {
@@ -199,7 +297,7 @@ impl Commands {
             .map(|mut r| {
                 if is_imessage_chat(&r.candidate.id) {
                     r.snippet = latest.get(&r.candidate.id).cloned();
-                } else {
+                } else if !is_builtin_chat(&r.candidate.id) {
                     r.snippet = previews.get(&r.candidate.id).cloned();
                 }
                 r
@@ -270,6 +368,9 @@ impl Commands {
                 cand.unread = c.unread;
                 return Ok((cand, vec![]));
             }
+        if is_builtin_chat(q) {
+            return self.builtin_chat(q).map(|(cand, _)| (cand, vec![]));
+        }
         if q.contains(':') && !q.contains(' ')
             && let Ok(c) = self.client().and_then(|cl| cl.chat(q)) {
                 let mut cand = ChatCandidate::new(
@@ -323,6 +424,10 @@ impl Commands {
             }
             return Ok(lines.join("\n"));
         }
+        if is_builtin_chat(&c.id) {
+            lines.extend(self.builtin_messages(&c.id, limit)?);
+            return Ok(lines.join("\n"));
+        }
         let mut items = self.client()?.messages(&c.id)?.items;
         items.sort_by_key(|m| parse_iso(m.timestamp.as_deref()).unwrap_or(DISTANT_PAST));
         let empty = items.is_empty();
@@ -363,6 +468,23 @@ impl Commands {
             })?;
             return Ok(format!("Queued draft {} [pending] to iMessage · {}. Not sent: Chang approves it in Birdsong's Drafts.", item.id, c.title));
         }
+        if is_builtin_chat(&chat_id) {
+            let (cand, conv) = self.builtin_chat(&chat_id)?;
+            let platform = builtin::parse_chat_id(&chat_id).and_then(|(k, _)| builtin::name(k)).unwrap_or("chat");
+            // The same ids the app's own drafts use, so its approve path finds the
+            // conversation and hands it to this account's connector.
+            let item = self.store()?.enqueue_draft(&Draft {
+                account_id: conv.account_id.clone(),
+                conversation_id: conv.id.clone(),
+                conversation_external_id: conv.external_id.clone(),
+                conversation_title: conv.title.clone(),
+                network: Some(platform.into()),
+                body: body.into(),
+                created_by: created_by.into(),
+                envelope: None,
+            })?;
+            return Ok(format!("Queued draft {} [pending] to {} · {}. Not sent: Chang approves it in Birdsong's Drafts.", item.id, cand.network, cand.title));
+        }
         let c = self.client()?.chat(&chat_id)?;
         let net = c.network.clone().unwrap_or_else(|| "?".into());
         let title = c.title.clone().unwrap_or_else(|| chat_id.clone());
@@ -383,6 +505,9 @@ impl Commands {
         let acct = self.sending_account(account)?;
         if to.is_empty() {
             return fail("to is empty: pass at least one recipient address");
+        }
+        if subject.chars().any(char::is_control) {
+            return fail("subject must be one line, with no control characters");
         }
         let bad: Vec<String> = to.iter().chain(cc).filter(|a| !valid_address(a)).cloned().collect();
         if !bad.is_empty() {
@@ -473,13 +598,25 @@ impl Commands {
         if !all && targets.is_empty() {
             return fail("pass chats (ids or names from list_chats), or all: true");
         }
-        let kind = match source.map(str::to_lowercase).as_deref() {
+        let source = source.map(str::to_lowercase);
+        let platform = source.as_deref().and_then(builtin::platform_of);
+        let kind = match source.as_deref() {
+            None | Some("" | "all") => None,
             Some("mail" | "email") => Some(AccountKind::Email),
             Some("chats" | "chat") => Some(AccountKind::Matrix),
-            _ => None,
+            Some(_) if platform.is_some() => Some(AccountKind::Matrix),
+            Some(other) => return fail(format!("source must be all, chats, mail or a platform name, not {other}")),
         };
         let s = self.store()?;
-        let unread = s.unread_conversations(kind, None)?;
+        // Marking read sends receipts to other people: never widen a narrow request.
+        let accounts = builtin::accounts();
+        let on_platform = |id: &str, want: ConfigKind| {
+            s.conversation_meta(id).ok().flatten().is_some_and(|c| accounts.get(&c.account_id).is_some_and(|a| a.kind == want))
+        };
+        let mut unread = s.unread_conversations(kind, None)?;
+        if let Some(p) = platform {
+            unread.retain(|u| on_platform(&u.id, p));
+        }
         let mut found: Vec<birdsong_core::UnreadConversation> = vec![];
         let mut missed: Vec<String> = vec![];
         if all {
@@ -494,7 +631,12 @@ impl Commands {
                 })
                 .collect();
             for t in targets {
-                let mut matched = s.unread_conversations(kind, Some(std::slice::from_ref(t)))?;
+                let parsed = builtin::parse_chat_id(t);
+                let lookup = parsed.map_or_else(|| t.clone(), |(_, id)| id.to_string());
+                let mut matched = s.unread_conversations(kind, Some(std::slice::from_ref(&lookup)))?;
+                if let Some(p) = platform.or(parsed.map(|(k, _)| k)) {
+                    matched.retain(|u| on_platform(&u.id, p));
+                }
                 if matched.is_empty()
                     && let ChatMatch::Found(c, _) = matcher::resolve(t, &cands, true)
                         && let Some(u) = unread.iter().find(|u| u.id == c.id) {
@@ -921,17 +1063,26 @@ impl Commands {
             return fail("query is empty: pass words, a sender name, or an email address");
         }
         let want = source.unwrap_or("all").to_lowercase();
-        let want_mail = want != "chats" && want != "chat";
+        let want_platform = builtin::platform_of(&want);
+        let want_mail = want != "chats" && want != "chat" && want_platform.is_none();
         let want_chats = want != "mail" && want != "email";
+        let accounts = builtin::accounts();
         let terms = format::search_terms(q);
         let mut hits: Vec<(i64, String)> = vec![];
         let mut errors = vec![];
-        match self.store().and_then(|s| Ok(s.search(q, limit.saturating_mul(3))?)) {
+        // A filter runs after the ranked search, so a narrow one reads more hits.
+        let narrow = want_platform.is_some() || !want_mail || !want_chats;
+        let fetch = if narrow { limit.saturating_mul(3).max(300) } else { limit.saturating_mul(3) };
+        match self.store().and_then(|s| Ok(s.search(q, fetch)?)) {
             Ok(found) => {
                 for h in found {
                     let m = &h.message;
                     let is_mail = h.conversation_kind == AccountKind::Email;
                     if if is_mail { !want_mail } else { !want_chats } {
+                        continue;
+                    }
+                    let own = accounts.get(&m.account_id).filter(|_| !is_mail);
+                    if want_platform.is_some_and(|k| own.is_none_or(|a| a.kind != k)) {
                         continue;
                     }
                     let who = if m.outbound {
@@ -964,6 +1115,17 @@ impl Commands {
                                 m.external_id
                             ),
                         ));
+                    } else if let Some(a) = own {
+                        hits.push((
+                            m.sent_at,
+                            format!(
+                                "chat · [{}] {} · {} · {who}\n    {body}\n    → read_chat chat={}",
+                                a.network,
+                                h.conversation_title,
+                                when(m.sent_at),
+                                builtin::chat_id(a.kind, &m.conversation_id)
+                            ),
+                        ));
                     } else {
                         hits.push((
                             m.sent_at,
@@ -979,7 +1141,7 @@ impl Commands {
             }
             Err(e) => errors.push(format!("(Birdsong store unavailable: {e})")),
         }
-        if want_chats {
+        if want_chats && want_platform.is_none() {
             match self.imessage.search(q, limit) {
                 Ok(found) => {
                     if !found.is_empty() {

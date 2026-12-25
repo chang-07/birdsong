@@ -75,6 +75,9 @@ pub struct Workspace {
     search_open: bool,
     composer: Entity<TextareaState>,
     pub(crate) outbox_edit: Option<(String, Entity<TextareaState>)>,
+    /// Send ignores clicks until then: Save and Send sit in the same place,
+    /// so the second click of a double-click on Save must not send.
+    send_blocked_until: Option<std::time::Instant>,
     keyboard_nav: bool,
     drafts: HashMap<String, String>,
     composer_conv: Option<String>,
@@ -216,8 +219,8 @@ impl Workspace {
                 this.booting = false;
                 this.auto_select = false;
             }
-            if !outbox_open {
-                this.outbox_edit = None;
+            if !outbox_open && this.outbox_edit.take().is_some() {
+                this.model.update(cx, |m, _| m.outbox_editing = None);
             }
             this.sync_thread(window, cx);
             if this.focus.is_focused(window) && this.palette.is_none() && this.model.read(cx).mode == Mode::Inbox {
@@ -262,6 +265,7 @@ impl Workspace {
             search_open: false,
             composer,
             outbox_edit: None,
+            send_blocked_until: None,
             keyboard_nav: false,
             drafts: HashMap::new(),
             composer_conv: None,
@@ -716,7 +720,7 @@ impl Workspace {
                 cx.notify();
             }
             Command::Accounts => self.accounts.update(cx, |a, cx| a.open_accounts(window, cx)),
-            Command::Connect => self.accounts.update(cx, |a, cx| a.show_onboarding(1, window, cx)),
+            Command::Connect => self.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::CONNECT, window, cx)),
             Command::Shortcuts => crate::shortcuts::open(cx),
             Command::Summarize => crate::assistant::toggle_summary(&self.model, cx),
             Command::SuggestReply => crate::assistant::suggest_reply(&self.model, cx),
@@ -861,7 +865,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &crate::keymap::PrevSection, w, cx| this.cycle_section(-1, w, cx)))
             .map(|d| crate::assistant::on_actions(d, self.model.clone()))
             .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
-            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(0, w, cx))))
+            .on_action(cx.listener(|this, _: &crate::settings::OpenSettings, _, cx| crate::settings::open(this.model.clone(), crate::settings::Section::General, cx)))
+            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::WELCOME, w, cx))))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             // The content sits on one inset panel; the window around it is the sidebar color.
             .child(
@@ -873,7 +878,10 @@ impl Render for Workspace {
                         .border_color(t.border)
                         .bg(t.page)
                         .overflow_hidden()
-                        .child(body),
+                        .flex()
+                        .flex_col()
+                        .children(self.disk_access_banner(&t, cx))
+                        .child(div().flex_1().min_h_0().child(body)),
                 ),
             )
             .when(outbox_open, |d| d.child(self.render_outbox(&t, window, cx)))
@@ -894,6 +902,7 @@ impl Render for Workspace {
             .child(self.accounts.clone())
             .children(crate::media::viewer_overlay(cx))
             .children(crate::shortcuts::overlay(cx))
+            .children(crate::settings::overlay(cx))
             .when(error.is_some() || self.toast.is_some(), |d| {
                 d.child(
                     div()
@@ -953,6 +962,45 @@ impl Workspace {
         .size_0()
     }
 
+    /// Stays until Full Disk Access is back on; `Model::watch_disk_access` clears it.
+    fn disk_access_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let missing = &self.model.read(cx).disk_access_missing;
+        if missing.is_empty() {
+            return None;
+        }
+        let text = format!("{} can't update: Full Disk Access is off for Birdsong.", missing.join(" and "));
+        Some(
+            div()
+                .id("disk-access-banner")
+                .flex_none()
+                .px(px(14.))
+                .py(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .bg(t.destructive.opacity(0.12))
+                .border_b_1()
+                .border_color(t.destructive.opacity(0.3))
+                .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text).child(text))
+                .child(
+                    div()
+                        .id("disk-access-open")
+                        .px(px(10.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(t.primary)
+                        .text_color(t.primary_fg)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .cursor_pointer()
+                        .child("Open Settings")
+                        .on_click(|_, _, cx| cx.open_url(birdsong_local::disk_access::SETTINGS_URL)),
+                ),
+        )
+    }
+
     fn render_banner(&self, t: &Theme, text: String, error: bool, cx: &mut Context<Self>) -> impl IntoElement {
         div().flex().justify_center().child(
             div()
@@ -961,7 +1009,8 @@ impl Workspace {
                 .py(px(8.))
                 .rounded(px(8.))
                 .bg(if error { t.destructive } else { t.primary })
-                .text_color(t.primary_fg)
+                // The dark destructive red is light, so it takes dark text.
+                .text_color(if !error { t.primary_fg } else if t.dark { t.page } else { gpui_kit::white() })
                 .text_size(px(12.5))
                 .shadow_lg()
                 .max_w(px(520.))
@@ -1494,6 +1543,7 @@ impl Workspace {
                 })
                 .into_any_element();
         }
+        let email = m.thread.as_ref().is_some_and(|(c, _)| c.kind == AccountKind::Email);
         let model = self.model.clone();
         let theme = *t;
         let thread_cache = self.thread_cache.clone();
@@ -1559,6 +1609,7 @@ impl Workspace {
                 this.model.update(cx, |m, cx| m.attach(paths, cx));
             }))
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(gpui_kit::hsla(0., 0., 0.5, 0.06)))
+            .when(!email, |d| d.child(crate::moonrise::ambient(*t, crate::appearance::Appearance::get(cx).backdrop)))
             .children(self.render_thread_header(t, width, cx))
             .child(crate::assistant::summary_card(&self.model, t, cx))
             .child(thread)
@@ -1858,6 +1909,13 @@ impl Workspace {
     }
 
     fn begin_edit(&mut self, id: String, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep the text of a draft that is already open.
+        self.save_edit(cx);
+        if self.outbox_edit.is_some() {
+            return;
+        }
+        let editing = id.clone();
+        self.model.update(cx, |m, _| m.outbox_editing = Some(editing));
         let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(3, 10));
         state.update(cx, |s, cx| {
             s.set_value(body, window, cx);
@@ -1894,20 +1952,295 @@ impl Workspace {
     fn save_edit(&mut self, cx: &mut Context<Self>) {
         let Some((id, state)) = self.outbox_edit.take() else { return };
         let body = state.read(cx).value().trim().to_string();
-        let unchanged = self.model.read(cx).pending_outbox().any(|i| i.id == id && i.body == body);
-        if !body.is_empty() && !unchanged {
-            self.model.update(cx, |m, cx| m.edit_draft(&id, &body, cx));
+        if body.is_empty() {
+            // An empty draft cannot be sent: keep the editor open.
+            self.outbox_edit = Some((id, state));
+            self.model.update(cx, |_, cx| cx.emit(crate::model::ModelEvent::Toast("The draft is empty. Type a message or discard it.".into())));
+            return;
         }
+        let unchanged = self.model.read(cx).pending_outbox().any(|i| i.id == id && i.body == body);
+        self.model.update(cx, |m, cx| {
+            m.outbox_editing = None;
+            if !unchanged {
+                m.edit_draft(&id, &body, cx);
+            }
+        });
+        self.send_blocked_until = Some(std::time::Instant::now() + Duration::from_millis(600));
         cx.notify();
     }
 
     fn render_outbox(&self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let (vw, vh) = (crate::zoom::unscale(viewport.width.to_f64() as f32), crate::zoom::unscale(viewport.height.to_f64() as f32));
-        let top = (vh * 0.08).clamp(16., 70.);
+        let top = (vh * 0.07).clamp(16., 64.);
         let editing = self.outbox_edit.clone();
         let m = self.model.read(cx);
         let items: Vec<_> = m.pending_outbox().cloned().collect();
+        let now = birdsong_core::now_millis();
+        let count = items.len();
+        let close = cx.listener(|this, _, _, cx| {
+            this.model.update(cx, |m, cx| {
+                m.outbox_open = false;
+                cx.notify();
+            })
+        });
+        let header = div()
+            .flex_none()
+            .px(px(22.))
+            .pt(px(18.))
+            .pb(px(14.))
+            .flex()
+            .items_start()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(t.divider)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Drafts to approve"))
+                            .when(count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(7.))
+                                        .h(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded_full()
+                                        .bg(t.primary)
+                                        .text_color(t.primary_fg)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(count.to_string()),
+                                )
+                            }),
+                    )
+                    .child(div().text_size(px(12.5)).text_color(t.text3).child("Nothing is sent until you approve it.")),
+            )
+            .child(
+                div()
+                    .id("outbox-close")
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(7.))
+                    .text_color(t.text3)
+                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                    .cursor_pointer()
+                    .child("✕")
+                    .on_click(close),
+            );
+        let empty = div()
+            .py(px(56.))
+            .px(px(30.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .size(px(44.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(t.live.opacity(0.14))
+                    .text_color(t.live)
+                    .text_size(px(20.))
+                    .child("✓"),
+            )
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("You're all caught up"))
+            .child(
+                div()
+                    .max_w(px(340.))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .line_height(relative(1.5))
+                    .text_color(t.text3)
+                    .child("Replies drafted by auto-draft, the assistant or Claude Code wait here until you send or discard them."),
+            );
+        let cards = items.into_iter().map(|item| {
+            let (approve_id, reject_id) = (item.id.clone(), item.id.clone());
+            let (edit_id, edit_body) = (item.id.clone(), item.body.clone());
+            let editor = editing.as_ref().filter(|(id, _)| *id == item.id).map(|(_, s)| s.clone());
+            let is_editing = editor.is_some();
+            let is_sending = m.sending.contains(&item.id);
+            let to = crate::drafts_ui::recipient(&item);
+            let network = item.network.clone().unwrap_or_else(|| if item.envelope.is_some() { "Email".into() } else { "Message".into() });
+            let meta = format!("{network} · {} · {}", crate::drafts_ui::origin(&item.created_by), crate::drafts_ui::age(item.created_at, now));
+            let warning = crate::assistant::draft_warning(&item);
+            let is_mail = item.envelope.is_some();
+            // Which account sends it matters when there are two mail accounts.
+            let from = m.statuses.iter().find(|s| s.account.id == item.account_id).map(|s| {
+                if s.account.self_handle.is_empty() || s.account.self_handle == s.account.label { s.account.label.clone() } else { format!("{} · {}", s.account.label, s.account.self_handle) }
+            });
+            let mail_rows = item.envelope.clone().map(|e| {
+                let line = |label: &'static str, value: String, strong: bool| {
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .text_size(px(12.5))
+                        .child(div().w(px(54.)).flex_none().text_color(t.text3).child(label))
+                        .child(div().flex_1().min_w_0().text_color(t.text).when(strong, |d| d.font_weight(FontWeight::SEMIBOLD)).child(value))
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(line("To", e.to.join(", "), false))
+                    .when(!e.cc.is_empty(), |d| d.child(line("Cc", e.cc.join(", "), false)))
+                    .child(line("Subject", e.subject.clone(), true))
+                    .children(from.clone().map(|f| line("From", f, false)))
+            });
+            let body = match editor {
+                Some(state) => div()
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .border_1()
+                    .border_color(t.accent.opacity(0.6))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(Textarea::new(&state).appearance(false))
+                    .into_any_element(),
+                None if is_mail => div()
+                    .rounded(px(12.))
+                    .bg(t.field)
+                    .px(px(14.))
+                    .py(px(12.))
+                    .text_size(px(13.5))
+                    .line_height(relative(1.5))
+                    .text_color(t.text)
+                    .child(item.body.clone())
+                    .into_any_element(),
+                None => div()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .max_w(relative(0.86))
+                            .px(px(14.))
+                            .py(px(9.))
+                            .rounded(px(18.))
+                            .rounded_br(px(6.))
+                            .bg(t.bubble_out)
+                            .text_color(t.bubble_out_text)
+                            .text_size(px(14.))
+                            .line_height(relative(1.45))
+                            .child(item.body.clone()),
+                    )
+                    .into_any_element(),
+            };
+            let send_label: &'static str = if is_mail { "Send email" } else { "Send" };
+            div()
+                .p(px(16.))
+                .rounded(px(14.))
+                .bg(t.raised)
+                .border_1()
+                .border_color(t.divider)
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .size(px(32.))
+                                .flex_none()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(t.muted)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text2)
+                                .child(crate::drafts_ui::initials(&to)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(to.clone()))
+                                .child(div().truncate().text_size(px(12.)).text_color(t.text3).child(meta)),
+                        ),
+                )
+                .children(mail_rows)
+                .child(body)
+                .children(warning.map(|w| {
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .bg(t.amber.opacity(0.12))
+                        .text_size(px(12.))
+                        .text_color(t.amber)
+                        .child(w)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(is_editing, |d| {
+                            d.child(div().flex_1())
+                                .child(pill_button(t, SharedString::from(format!("cancel-{}", item.id)), "Cancel", false, cx.listener(|this, _, _, cx| {
+                                    this.outbox_edit = None;
+                                    this.model.update(cx, |m, _| m.outbox_editing = None);
+                                    cx.notify();
+                                })))
+                                .child(pill_button(t, SharedString::from(format!("save-{}", item.id)), "Save", true, cx.listener(|this, _, _, cx| this.save_edit(cx))))
+                        })
+                        .when(!is_editing && is_sending, |d| {
+                            d.child(div().flex_1()).child(div().h(px(30.)).flex().items_center().px(px(6.)).text_size(px(12.5)).text_color(t.text3).child("Sending…"))
+                        })
+                        .when(!is_editing && !is_sending, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("rej-{}", item.id)))
+                                    .px(px(10.))
+                                    .h(px(30.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(8.))
+                                    .text_size(px(12.5))
+                                    .text_color(t.text3)
+                                    .hover(|s| s.bg(t.destructive.opacity(0.1)).text_color(t.destructive))
+                                    .cursor_pointer()
+                                    .child("Discard")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = reject_id.clone();
+                                        this.model.update(cx, |m, cx| m.reject(&id, cx))
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(pill_button(t, SharedString::from(format!("edit-{}", item.id)), "Edit", false, cx.listener(move |this, _, w, cx| {
+                                this.begin_edit(edit_id.clone(), edit_body.clone(), w, cx)
+                            })))
+                            .child(pill_button(t, SharedString::from(format!("ok-{}", item.id)), send_label, true, cx.listener(move |this, _, _, cx| {
+                                if this.send_blocked_until.is_some_and(|until| std::time::Instant::now() < until) {
+                                    return;
+                                }
+                                let id = approve_id.clone();
+                                this.model.update(cx, |m, cx| m.approve(id, cx))
+                            })))
+                        }),
+                )
+        });
         div()
             .id("outbox-scrim")
             .absolute()
@@ -1927,141 +2260,29 @@ impl Workspace {
                 div()
                     .id("outbox")
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .w(px(620f32.min(vw - 32.).max(0.)))
-                    .max_h(px(640f32.min(vh - top - 16.).max(0.)))
-                    .overflow_y_scroll()
-                    .rounded(px(12.))
+                    .w(px(600f32.min(vw - 32.).max(0.)))
+                    .max_h(px(680f32.min(vh - top - 16.).max(0.)))
+                    .rounded(px(16.))
                     .bg(t.page)
                     .border_1()
                     .border_color(t.border)
-                    .when(!t.dark, |d| d.shadow_2xl())
+                    .shadow_2xl()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .child(header)
                     .child(
                         div()
-                            .h(px(HEADER_HEIGHT))
-                            .flex_none()
-                            .px(px(18.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .border_b_1()
-                            .border_color(t.divider)
-                            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Drafts to approve"))
-                            .when(!items.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(items.len().to_string())))
-                            .child(div().flex_1())
-                            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text3).child("Nothing is sent until you approve it.")),
-                    )
-                    .child(
-                        div()
-                            .p(px(16.))
+                            .id("outbox-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p(px(14.))
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .when(items.is_empty(), |d| {
-                                d.child(div().py(px(24.)).text_center().text_color(t.text3).child("Nothing waiting. Drafts the assistant writes land here."))
-                            })
-                            .children(items.into_iter().map(|item| {
-                        let (approve_id, reject_id) = (item.id.clone(), item.id.clone());
-                        let (edit_id, edit_body) = (item.id.clone(), item.body.clone());
-                        let editor = editing.as_ref().filter(|(id, _)| *id == item.id).map(|(_, s)| s.clone());
-                        let is_editing = editor.is_some();
-                        let to = item.envelope.as_ref().map_or_else(|| item.conversation_title.clone(), |e| e.to.join(", "));
-                        div()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(t.border)
-                            .bg(t.raised)
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .h(px(44.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.))
-                                    .child(avatar(t, &to, &item.conversation_external_id, 24., None))
-                                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(to.clone()))
-                                    .child(div().flex_none().text_size(px(12.)).text_color(t.text3).child(item.network.clone().unwrap_or_else(|| "Message".into()))),
-                            )
-                            .child(
-                                div()
-                                    .px(px(14.))
-                                    .pb(px(14.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(crate::assistant::draft_details_view(t, &item))
-                                    .map(|d| match editor {
-                                        Some(state) => d.child(
-                                            div()
-                                                .rounded(px(10.))
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .bg(t.field)
-                                                .px(px(10.))
-                                                .py(px(7.))
-                                                .child(Textarea::new(&state).appearance(false)),
-                                        ),
-                                        None => d.child(
-                                            div().flex().justify_end().child(
-                                                div()
-                                                    .max_w(relative(0.8))
-                                                    .px(px(12.))
-                                                    .py(px(7.))
-                                                    .rounded(px(16.))
-                                                    .border_1()
-                                                    .border_dashed()
-                                                    .border_color(t.text4)
-                                                    .bg(t.muted)
-                                                    .text_size(px(13.5))
-                                                    .line_height(px(19.5))
-                                                    .child(item.body.clone()),
-                                            ),
-                                        ),
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .h(px(44.))
-                                    .px(px(10.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(6.))
-                                    .border_t_1()
-                                    .border_color(t.divider)
-                                    .when(is_editing, |d| {
-                                        d.child(pill_button(t, SharedString::from(format!("cancel-{}", item.id)), "Cancel", false, cx.listener(
-                                            |this, _, _, cx| {
-                                                this.outbox_edit = None;
-                                                cx.notify();
-                                            },
-                                        )))
-                                        .child(pill_button(t, SharedString::from(format!("save-{}", item.id)), "Save", true, cx.listener(
-                                            |this, _, _, cx| this.save_edit(cx),
-                                        )))
-                                    })
-                                    .when(!is_editing, |d| d.child(pill_button(t, SharedString::from(format!("rej-{}", item.id)), "Discard", false, cx.listener(
-                                        move |this, _, _, cx| {
-                                            let id = reject_id.clone();
-                                            this.model.update(cx, |m, cx| m.reject(&id, cx))
-                                        },
-                                    ))))
-                                    .when(!is_editing, |d| d.child(pill_button(t, SharedString::from(format!("edit-{}", item.id)), "Edit", false, cx.listener(
-                                        move |this, _, w, cx| this.begin_edit(edit_id.clone(), edit_body.clone(), w, cx),
-                                    ))))
-                                    .when(!is_editing, |d| {
-                                        d.child(pill_button(t, SharedString::from(format!("ok-{}", item.id)), "Approve & send", true, cx.listener(
-                                            move |this, _, _, cx| {
-                                                let id = approve_id.clone();
-                                                this.model.update(cx, |m, cx| m.approve(id, cx))
-                                            },
-                                        )))
-                                    }),
-                            )
-                    })),
+                            .when(count == 0, |d| d.child(empty))
+                            .children(cards),
                     ),
             )
     }
@@ -2405,14 +2626,8 @@ fn pending_bubble(t: &Theme, p: &PendingSend, model: Entity<Model>) -> impl Into
         }
     });
     let bubble = (!p.body.is_empty()).then(|| {
-        div()
-            .px(px(12.))
-            .py(px(7.))
-            .rounded(px(16.))
-            .bg(if grey { t.muted } else { t.bubble_out })
-            .text_color(if grey { t.text3 } else { t.bubble_out_text })
-            .text_size(px(13.5))
-            .line_height(px(19.5))
+        crate::components::chat::bubble(t, true, true)
+            .when(grey, |d| d.bg(t.muted).text_color(t.text3))
             .child(p.body.clone())
     });
     div()
@@ -2496,15 +2711,8 @@ fn chat_bubble(
     let inset = if face.is_some() { 32. } else { 0. };
     let copy = rest.clone();
     let bubble = (show_body || quote.is_some()).then(|| {
-        div()
-            .px(px(12.))
-            .py(px(7.))
-            .rounded(px(16.))
-            .bg(if out { t.bubble_out } else { t.bubble_in })
+        crate::components::chat::bubble(t, out, last_of_run)
             .when(replying, |d| d.border_2().border_color(t.accent))
-            .text_color(if out { t.bubble_out_text } else { t.text })
-            .text_size(px(13.5))
-            .line_height(px(19.5))
             .flex()
             .flex_col()
             .gap(px(4.))
@@ -2627,7 +2835,7 @@ fn chat_bubble(
                             .flex()
                             .items_center()
                             .text_size(px(16.))
-                            .text_color(if armed { t.primary } else { t.text4 })
+                            .text_color(if armed { t.accent } else { t.text4 })
                             .opacity((shift / crate::model::SWIPE_TRIGGER).min(1.))
                             .child("↩"),
                     )

@@ -91,7 +91,14 @@ pub struct Model {
     pub search: String,
     pub hits: Vec<SearchHit>,
     pub statuses: Vec<AccountStatus>,
+    /// Accounts that cannot read their data because Full Disk Access is off.
+    /// Empty when access is on or no account needs it.
+    pub disk_access_missing: Vec<&'static str>,
     pub outbox: Vec<OutboxItem>,
+    /// The draft open in the editor of the drafts sheet, kept from cleanup.
+    pub outbox_editing: Option<String>,
+    /// Drafts whose send is running, so a second click does nothing.
+    pub sending: HashSet<String>,
     pub sidebar_hidden: bool,
     pub outbox_open: bool,
     pub error: Option<String>,
@@ -167,6 +174,8 @@ impl Model {
             search: String::new(),
             hits: vec![],
             outbox: vec![],
+            outbox_editing: None,
+            sending: HashSet::new(),
             sidebar_hidden: false,
             outbox_open: false,
             error: None,
@@ -186,10 +195,61 @@ impl Model {
             view_selection: std::collections::HashMap::new(),
             inbox_keep: None,
             reselect: false,
+            disk_access_missing: Vec::new(),
         };
         m.reload(cx);
         m.load_outbox(cx);
+        if std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_none() {
+            Self::watch_disk_access(cx);
+        }
         m
+    }
+
+    /// Checks Full Disk Access at launch and every 15 seconds after. macOS can
+    /// turn it off without telling anyone (a new bundle id or signature does),
+    /// and then iMessage and Apple Mail stop silently. When access comes back,
+    /// their connectors restart at once instead of waiting out their backoff.
+    fn watch_disk_access(cx: &mut Context<Self>) {
+        use birdsong_local::disk_access;
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (missing, ids) = cx
+                    .background_executor()
+                    .spawn(async {
+                        let accounts = birdsong_core::Configuration::load(&birdsong_core::paths::config())
+                            .map(|c| c.accounts)
+                            .unwrap_or_default();
+                        let missing =
+                            if disk_access::needed(&accounts) && !disk_access::granted() { disk_access::affected(&accounts) } else { Vec::new() };
+                        let ids: Vec<String> = accounts
+                            .iter()
+                            .filter(|a| matches!(a.kind, birdsong_core::ConfigKind::Imessage | birdsong_core::ConfigKind::Applemail | birdsong_core::ConfigKind::Whatsapp))
+                            .map(|a| a.id.clone())
+                            .collect();
+                        (missing, ids)
+                    })
+                    .await;
+                if this.update(cx, |m, cx| m.set_disk_access(missing, &ids, cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(15)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn set_disk_access(&mut self, missing: Vec<&'static str>, ids: &[String], cx: &mut Context<Self>) {
+        if missing == self.disk_access_missing {
+            return;
+        }
+        let restored = !self.disk_access_missing.is_empty() && missing.is_empty();
+        self.disk_access_missing = missing;
+        if restored {
+            for id in ids {
+                self.engine.restart(id);
+            }
+        }
+        cx.notify();
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -829,8 +889,9 @@ impl Model {
 
     pub fn load_outbox(&mut self, cx: &mut Context<Self>) {
         let store = self.store.clone();
+        let keep = self.outbox_editing.clone();
         let task = cx.background_executor().spawn(async move {
-            let _ = store.delete_stale_auto_drafts();
+            let _ = store.delete_stale_auto_drafts(keep.as_deref());
             store.outbox(Some(OutboxStatus::Pending))
         });
         cx.spawn(async move |this, cx| {
@@ -850,12 +911,18 @@ impl Model {
     }
 
     pub fn approve(&mut self, id: String, cx: &mut Context<Self>) {
+        if !self.sending.insert(id.clone()) {
+            return;
+        }
+        cx.notify();
+        let done = id.clone();
         let engine = self.engine.clone();
         let rt = engine.runtime().clone();
         let task = cx.background_executor().spawn(async move { rt.spawn(async move { engine.approve(&id, "user").await }).await });
         cx.spawn(async move |this, cx| {
             let r = task.await;
             let _ = this.update(cx, |m, cx| {
+                m.sending.remove(&done);
                 match r {
                     Ok(Ok(_)) => cx.emit(ModelEvent::Toast("Sent".into())),
                     Ok(Err(e)) => m.error = Some(e.to_string()),
@@ -874,6 +941,10 @@ impl Model {
     }
 
     pub fn edit_draft(&mut self, id: &str, body: &str, cx: &mut Context<Self>) {
+        // Show the new text at once, so a Send right after Save sends it.
+        if let Some(item) = self.outbox.iter_mut().find(|o| o.id == id) {
+            item.body = body.to_string();
+        }
         let (store, id, body) = (self.store.clone(), id.to_string(), body.to_string());
         self.run_draft_change(cx, move || store.edit_draft(&id, &body, "user"));
     }

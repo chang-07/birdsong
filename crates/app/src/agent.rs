@@ -96,15 +96,8 @@ pub fn install(model: &Entity<Model>, cx: &mut App) {
     cx.set_global(AgentState { enabled: load().unwrap_or(DEFAULT_ENABLED), ..Default::default() });
     let m = model.clone();
     cx.on_action(move |_: &ToggleAutoDraft, cx| {
-        let on = cx.try_global::<AgentState>().is_some_and(|s| !s.enabled);
-        cx.update_global::<AgentState, _>(|s, _| {
-            s.enabled = on;
-            if !on {
-                s.due.clear();
-                s.queue.clear();
-            }
-        });
-        save(on);
+        let on = !enabled(cx);
+        set_enabled(on, cx);
         toast(&m, if on { "Auto-drafting is on" } else { "Auto-drafting is off" }, cx);
     });
     let m = model.clone();
@@ -117,6 +110,21 @@ pub fn install(model: &Entity<Model>, cx: &mut App) {
         };
         toast(&m, &msg, cx);
     });
+}
+
+/// Turns auto-draft on or off and saves the choice.
+pub fn set_enabled(on: bool, cx: &mut App) {
+    if !cx.has_global::<AgentState>() {
+        return;
+    }
+    cx.update_global::<AgentState, _>(|s, _| {
+        s.enabled = on;
+        if !on {
+            s.due.clear();
+            s.queue.clear();
+        }
+    });
+    save(on);
 }
 
 pub fn enabled(cx: &App) -> bool {
@@ -228,7 +236,7 @@ fn run(store: &Store, id: &str, title: Option<String>, network: String) -> Optio
     if last.outbound || last.read {
         return None;
     }
-    let _ = store.delete_stale_auto_drafts();
+    let _ = store.delete_stale_auto_drafts(None);
     let has_pending = store
         .outbox(Some(OutboxStatus::Pending))
         .ok()

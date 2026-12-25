@@ -618,7 +618,8 @@ impl Assistant {
         let owner_name = Configuration::load(&paths::config())
             .ok()
             .and_then(|c| c.accounts.into_iter().find_map(|a| a.display_name))
-            .and_then(|n| n.split_whitespace().last().map(str::to_string));
+            // The given name: the first word, as in "Good morning, Chang".
+            .and_then(|n| n.split_whitespace().next().map(str::to_string));
         Self {
             turns: vec![],
             running: false,
@@ -1242,8 +1243,8 @@ pub fn group_label(d: DateTime<Utc>, now: DateTime<Local>) -> &'static str {
     }
 }
 
-fn agent_backdrop(t: &Theme) -> impl IntoElement {
-    crate::pixels::backdrop(crate::pixels::Pattern::Agent, t.page, t.text, if t.dark { 0.12 } else { 0.08 })
+fn agent_backdrop(t: &Theme, cx: &App) -> impl IntoElement {
+    moonrise::ambient(*t, crate::appearance::Appearance::get(cx).backdrop)
 }
 
 pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
@@ -1632,7 +1633,7 @@ impl AssistantView {
             .size_full()
             .relative()
             .bg(t.page)
-            .child(moonrise::background(self.sky.clone(), time, energy, t.dark))
+            .child(moonrise::background(self.sky.clone(), time, energy, *t, crate::appearance::Appearance::get(cx).backdrop))
             .child(
                 div()
                     .absolute()
@@ -1668,7 +1669,7 @@ impl AssistantView {
                 .flex()
                 .justify_end()
                 .pl(px(120.))
-                .child(div().px(px(12.)).py(px(7.)).rounded(px(16.)).bg(t.bubble_out).text_color(t.bubble_out_text).text_size(px(13.5)).line_height(px(19.5)).child(turn.text.clone()))
+                .child(crate::components::chat::bubble(t, true, true).child(turn.text.clone()))
                 .into_any_element();
         }
         let expanded = self.expanded.contains(&turn.id);
@@ -1712,11 +1713,16 @@ impl AssistantView {
                 )
             })
             .when(!turn.text.is_empty(), |d| {
+                // The reply sits in an incoming bubble, as a message from a person does.
                 d.child(
-                    TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone())
-                        .text_size(px(15.))
-                        .text_color(color)
-                        .selectable(true),
+                    div().w_full().pr(px(48.)).flex().child(
+                        crate::components::chat::bubble(t, false, true).px(px(14.)).py(px(10.)).min_w_0().child(
+                            TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone())
+                                .text_size(px(crate::components::chat::TEXT))
+                                .text_color(color)
+                                .selectable(true),
+                        ),
+                    ),
                 )
             })
             .when(!running && !turn.text.is_empty(), |d| {
@@ -1738,6 +1744,13 @@ impl AssistantView {
     /// Approve the confirmed drafts one at a time, stopping at the first failure.
     fn send_all(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
         let model = self.model.clone();
+        // Mark them as sending, so the drafts sheet does not offer Send for them.
+        let ids: Vec<String> = model.update(cx, |m, cx| {
+            let fresh: Vec<String> = ids.into_iter().filter(|id| m.sending.insert(id.clone())).collect();
+            cx.notify();
+            fresh
+        });
+        let sent_ids = ids.clone();
         let engine = model.read(cx).engine.clone();
         let rt = engine.runtime().clone();
         let task = cx.background_executor().spawn(async move {
@@ -1753,6 +1766,9 @@ impl AssistantView {
         cx.spawn(async move |_, cx| {
             let result = task.await;
             model.update(cx, |m, cx| {
+                for id in &sent_ids {
+                    m.sending.remove(id);
+                }
                 match result {
                     Ok((sent, None)) => cx.emit(crate::model::ModelEvent::Toast(format!("Sent {sent}"))),
                     Ok((sent, Some((_, e)))) => m.error = Some(format!("Sent {sent}, then stopped: {e}")),
@@ -1950,7 +1966,7 @@ impl AssistantView {
             .flex()
             .flex_col()
             .bg(t.page)
-            .child(agent_backdrop(t))
+            .child(agent_backdrop(t, cx))
             .child(
                 div().id("assistant-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
                     div().w_full().flex().justify_center().child(
@@ -1971,7 +1987,7 @@ impl AssistantView {
             )
             .child(
                 div().w_full().flex().justify_center().px(px(24.)).pt(px(8.)).pb(px(22.)).child(
-                    div()
+                    crate::components::chat::composer(t)
                         .w_full()
                         .max_w(px(720.))
                         .pl(px(14.))

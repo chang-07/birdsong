@@ -26,18 +26,28 @@ pub enum Choice {
     Beeper,
     Imessage,
     Matrix,
+    WhatsApp,
+    Telegram,
+    Slack,
+    Teams,
+    GoogleChat,
 }
 
 impl Choice {
-    pub const ALL: [Choice; 9] = [
+    pub const ALL: [Choice; 14] = [
         Choice::Gmail,
         Choice::Outlook,
         Choice::Icloud,
         Choice::Fastmail,
         Choice::OtherEmail,
         Choice::AppleMail,
-        Choice::Beeper,
         Choice::Imessage,
+        Choice::WhatsApp,
+        Choice::Telegram,
+        Choice::Slack,
+        Choice::Teams,
+        Choice::GoogleChat,
+        Choice::Beeper,
         Choice::Matrix,
     ];
 
@@ -52,6 +62,11 @@ impl Choice {
             Self::Beeper => "beeper",
             Self::Imessage => "imessage",
             Self::Matrix => "matrix",
+            Self::WhatsApp => "whatsapp",
+            Self::Telegram => "telegram",
+            Self::Slack => "slack",
+            Self::Teams => "teams",
+            Self::GoogleChat => "googlechat",
         }
     }
 
@@ -66,6 +81,11 @@ impl Choice {
             Self::Matrix => "Matrix",
             Self::Beeper => "Beeper",
             Self::Imessage => "iMessage",
+            Self::WhatsApp => "WhatsApp",
+            Self::Telegram => "Telegram",
+            Self::Slack => "Slack",
+            Self::Teams => "Microsoft Teams",
+            Self::GoogleChat => "Google Chat",
         }
     }
 
@@ -78,8 +98,13 @@ impl Choice {
             Self::OtherEmail => "Any IMAP provider, found automatically",
             Self::AppleMail => "Every account in Mail on this Mac, no sign-in",
             Self::Matrix => "matrix.org or your own homeserver",
-            Self::Beeper => "WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal…",
+            Self::Beeper => "More apps: Instagram, Messenger, Discord, Signal, LinkedIn…",
             Self::Imessage => "Messages on this Mac",
+            Self::WhatsApp => "WhatsApp for Mac on this Mac, no sign-in",
+            Self::Telegram => "Sign in with your phone number",
+            Self::Slack => "Your workspaces, DMs and channels",
+            Self::Teams => "Work or school Microsoft account",
+            Self::GoogleChat => "Google Workspace accounts",
         }
     }
 
@@ -91,6 +116,11 @@ impl Choice {
             Self::Beeper => "B",
             Self::Imessage => "i",
             Self::AppleMail => "✉",
+            Self::WhatsApp => "W",
+            Self::Telegram => "T",
+            Self::Slack => "#",
+            Self::Teams => "T",
+            Self::GoogleChat => "G",
         }
     }
 
@@ -105,6 +135,11 @@ impl Choice {
             Self::Beeper => "#7B61FF",
             Self::Imessage => "#34C759",
             Self::AppleMail => "#3B82F6",
+            Self::WhatsApp => "#25D366",
+            Self::Telegram => "#2AABEE",
+            Self::Slack => "#611F69",
+            Self::Teams => "#5059C9",
+            Self::GoogleChat => "#00897B",
         }
     }
 
@@ -116,7 +151,7 @@ impl Choice {
             Self::Outlook => "you@outlook.com",
             Self::OtherEmail => "you@example.com",
             Self::Matrix => "@you:matrix.org",
-            Self::Beeper | Self::Imessage | Self::AppleMail => "",
+            Self::Beeper | Self::Imessage | Self::AppleMail | Self::WhatsApp | Self::Telegram | Self::Slack | Self::Teams | Self::GoogleChat => "",
         }
     }
 
@@ -126,7 +161,16 @@ impl Choice {
             Self::Icloud => Some("https://account.apple.com"),
             Self::Fastmail => Some("https://app.fastmail.com/settings/security/apppasswords"),
             Self::Outlook => Some("https://account.microsoft.com/security"),
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => None,
+            Self::OtherEmail
+            | Self::Matrix
+            | Self::Beeper
+            | Self::Imessage
+            | Self::AppleMail
+            | Self::WhatsApp
+            | Self::Telegram
+            | Self::Slack
+            | Self::Teams
+            | Self::GoogleChat => None,
         }
     }
 
@@ -140,7 +184,16 @@ impl Choice {
             Self::Icloud => "icloud.com",
             Self::Fastmail => "fastmail.com",
             Self::Outlook => "outlook.com",
-            Self::OtherEmail | Self::Matrix | Self::Beeper | Self::Imessage | Self::AppleMail => "example.com",
+            Self::OtherEmail
+            | Self::Matrix
+            | Self::Beeper
+            | Self::Imessage
+            | Self::AppleMail
+            | Self::WhatsApp
+            | Self::Telegram
+            | Self::Slack
+            | Self::Teams
+            | Self::GoogleChat => "example.com",
         }
     }
 }
@@ -160,6 +213,9 @@ pub enum Flow {
     Beeper,
     Imessage,
     AppleMail,
+    WhatsApp,
+    /// A chat platform with its own setup panel in `chat_setup`.
+    Chat,
 }
 
 pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
@@ -169,6 +225,8 @@ pub fn flow(choice: Choice, use_app_password: bool) -> Flow {
         Choice::Beeper => Flow::Beeper,
         Choice::Imessage => Flow::Imessage,
         Choice::AppleMail => Flow::AppleMail,
+        Choice::WhatsApp => Flow::WhatsApp,
+        Choice::Telegram | Choice::Slack | Choice::Teams | Choice::GoogleChat => Flow::Chat,
         _ => Flow::Password,
     }
 }
@@ -266,6 +324,12 @@ pub fn beeper_config() -> AccountConfig {
 
 pub fn imessage_config() -> AccountConfig {
     local_config("imessage", ConfigKind::Imessage, "iMessage", "me")
+}
+
+pub fn whatsapp_config() -> AccountConfig {
+    let mut c = local_config("whatsapp", ConfigKind::Whatsapp, "WhatsApp", "me");
+    c.color = Some(Choice::WhatsApp.color_hex().into());
+    c
 }
 
 pub fn applemail_config() -> AccountConfig {
@@ -369,10 +433,13 @@ pub struct Setup {
     editing_google: bool,
     editing_microsoft: bool,
     imessage_access: bool,
+    whatsapp_access: bool,
     mail_access: bool,
     connecting: bool,
     job: u64,
     status: Option<Status>,
+    chat_panel: Option<crate::chat_setup::Panel>,
+    _chat_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -427,10 +494,13 @@ impl Setup {
             show_server_fields: false,
             use_app_password: false,
             imessage_access: false,
+            whatsapp_access: false,
             mail_access: false,
             connecting: false,
             job: 0,
             status: None,
+            chat_panel: None,
+            _chat_sub: None,
             _subs: subs,
         };
         if let Some(c) = initial {
@@ -470,6 +540,26 @@ impl Setup {
         if choice == Choice::AppleMail {
             self.mail_access = applemail_access();
         }
+        if choice == Choice::WhatsApp {
+            self.whatsapp_access = birdsong_local::whatsapp::has_access();
+        }
+        if matches!(choice, Choice::Imessage | Choice::AppleMail | Choice::WhatsApp) {
+            self.watch_access(choice, cx);
+        }
+        self.chat_panel = None;
+        self._chat_sub = None;
+        if let Some(panel) = crate::chat_setup::Panel::new(choice, self.rt.clone(), window, cx) {
+            self._chat_sub = Some(panel.subscribe(window, cx, move |this, ev, cx| match ev {
+                crate::chat_setup::ChatSetupEvent::Connected(config, message) => {
+                    let mut config = (**config).clone();
+                    if config.color.is_none() {
+                        config.color = Some(choice.color_hex().into());
+                    }
+                    this.succeed(config, message.clone(), cx);
+                }
+            }));
+            self.chat_panel = Some(panel);
+        }
         let focus = match flow(choice, false) {
             Flow::Password => Some(self.f.address.clone()),
             Flow::Microsoft if !self.editing_microsoft => Some(self.f.ms_address.clone()),
@@ -480,6 +570,48 @@ impl Setup {
             i.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
+    }
+
+    /// Re-checks access once a second while the iMessage or Apple Mail form is
+    /// open, so it turns green as soon as Full Disk Access is on.
+    fn watch_access(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        let job = self.job;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ok = cx
+                    .background_executor()
+                    .spawn(async move {
+                        match choice {
+                            Choice::Imessage => birdsong_local::imessage::has_access(),
+                            Choice::WhatsApp => birdsong_local::whatsapp::has_access(),
+                            _ => applemail_access(),
+                        }
+                    })
+                    .await;
+                let live = this
+                    .update(cx, |this, cx| {
+                        if this.job != job {
+                            return false;
+                        }
+                        let slot = match choice {
+                            Choice::Imessage => &mut this.imessage_access,
+                            Choice::WhatsApp => &mut this.whatsapp_access,
+                            _ => &mut this.mail_access,
+                        };
+                        if *slot != ok {
+                            *slot = ok;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !live {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
@@ -744,6 +876,16 @@ impl Setup {
         self.succeed(imessage_config(), "Connected. Your recent conversations are loading.".into(), cx);
         cx.notify();
     }
+
+    fn connect_whatsapp(&mut self, cx: &mut Context<Self>) {
+        self.whatsapp_access = birdsong_local::whatsapp::has_access();
+        if !self.whatsapp_access {
+            cx.notify();
+            return;
+        }
+        self.succeed(whatsapp_config(), "Connected. Your recent WhatsApp chats are loading.".into(), cx);
+        cx.notify();
+    }
 }
 
 impl Render for Setup {
@@ -819,7 +961,7 @@ impl Setup {
         div().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(3.)).children(Choice::ALL.into_iter().flat_map(|c| {
             let heading = match c {
                 Choice::Gmail => Some("Email"),
-                Choice::Beeper => Some("Chats"),
+                Choice::Imessage => Some("Chats"),
                 _ => None,
             };
             let head = heading.map(|h| {
@@ -875,7 +1017,9 @@ impl Setup {
             Flow::Beeper => self.render_beeper(t, cx),
             Flow::Imessage => self.render_imessage(t, cx),
             Flow::AppleMail => self.render_applemail(t, cx),
+            Flow::WhatsApp => self.render_whatsapp(t, cx),
             Flow::Password => self.render_password(t, choice, cx),
+            Flow::Chat => self.chat_panel.clone().map_or_else(|| div().into_any_element(), |p| p.view().into_any_element()),
         };
         div()
             .p(px(18.))
@@ -1172,22 +1316,63 @@ impl Setup {
                     .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(if access {
                         "Birdsong can read Apple Mail"
                     } else {
-                        "Can't read Mail yet: Full Disk Access is off or Mail has no accounts"
+                        "Waiting: Full Disk Access is off, or Mail has no accounts yet"
                     }))
                     .when(!access, |d| {
                         d.child(button(t, "mail-fda-open", "Open Settings", Kind::Ghost, false, |_, _, cx| {
-                            cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
                         }))
-                        .child(button(t, "mail-fda-check", "Check again", Kind::Ghost, false, cx.listener(|this, _, _, cx| {
-                            this.mail_access = applemail_access();
-                            cx.notify();
-                        })))
                     }),
             )
             .child(wide(button(t, "mail-connect", "Connect Apple Mail", Kind::Primary, !access, cx.listener(|this, _, _, cx| {
                 this.connect_applemail(cx)
             }))))
             .child(note(t, "Mail from the last 45 days loads first. Nothing is sent until you approve it."))
+            .into_any_element()
+    }
+
+    fn render_whatsapp(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let access = self.whatsapp_access;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(div().text_size(px(13.)).text_color(t.text2).child(
+                "Birdsong reads the chats that WhatsApp for Mac keeps on this Mac. It never connects to WhatsApp's servers itself. To send, Birdsong opens the chat in WhatsApp with your text, and you press Send there.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(step_row(t, 1, "Install WhatsApp for Mac and link it to your phone."))
+                    .child(step_row(t, 2, "Give Birdsong Full Disk Access so it can read WhatsApp's chats."))
+                    .child(step_row(t, 3, "Come back here. This form checks by itself and turns green.")),
+            )
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(t.field)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_color(if access { t.live } else { t.text3 }).child(if access { "✓" } else { "•" }))
+                    .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(if access {
+                        "Birdsong can read WhatsApp"
+                    } else {
+                        "Waiting: WhatsApp for Mac is not set up, or Full Disk Access is off"
+                    }))
+                    .when(!access, |d| {
+                        d.child(button(t, "wa-fda-open", "Open Settings", Kind::Ghost, false, |_, _, cx| {
+                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
+                        }))
+                    }),
+            )
+            .child(wide(button(t, "wa-connect", "Connect WhatsApp", Kind::Primary, !access, cx.listener(|this, _, _, cx| {
+                this.connect_whatsapp(cx)
+            }))))
+            .child(note(t, "Only what WhatsApp for Mac has synced from your phone shows up, usually recent chats."))
             .into_any_element()
     }
 
@@ -1207,7 +1392,7 @@ impl Setup {
                     .gap(px(8.))
                     .child(step_row(t, 1, "Sign in to Messages with your Apple ID on this Mac."))
                     .child(step_row(t, 2, "Give Birdsong Full Disk Access so it can read the Messages database."))
-                    .child(step_row(t, 3, "Come back here and press Check again.")),
+                    .child(step_row(t, 3, "Come back here. This form checks by itself and turns green.")),
             )
             .child(
                 div()
@@ -1223,16 +1408,12 @@ impl Setup {
                             .flex_1()
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(if access { "Birdsong can read Messages" } else { "Full Disk Access is off" }),
+                            .child(if access { "Birdsong can read Messages" } else { "Waiting for Full Disk Access…" }),
                     )
                     .when(!access, |d| {
                         d.child(button(t, "fda-open", "Open Settings", Kind::Ghost, false, |_, _, cx| {
-                            cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
                         }))
-                        .child(button(t, "fda-check", "Check again", Kind::Ghost, false, cx.listener(|this, _, _, cx| {
-                            this.imessage_access = birdsong_local::imessage::has_access();
-                            cx.notify();
-                        })))
                     }),
             )
             .child(wide(button(t, "imsg-connect", "Connect iMessage", Kind::Primary, !access, cx.listener(|this, _, _, cx| {

@@ -14,6 +14,7 @@ birdsong-core.workspace = true
 birdsong-mail = { path = "../mail" }
 birdsong-local = { path = "../local" }
 birdsong-matrix = { path = "../matrix" }
+birdsong-chats = { path = "../chats" }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 gpui-kit = "0.9.1"
 anyhow.workspace = true

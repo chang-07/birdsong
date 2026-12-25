@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The hardened runtime blocks these unless the app asks for them. -->
+	<!-- Send approved replies through Messages and Mail, and mark Mail read. -->
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+	<!-- Calendar view and the assistant's list_events. -->
+	<key>com.apple.security.personal-information.calendars</key>
+	<true/>
+	<!-- Names for iMessage and WhatsApp handles. -->
+	<key>com.apple.security.personal-information.addressbook</key>
+	<true/>
+</dict>
+</plist>

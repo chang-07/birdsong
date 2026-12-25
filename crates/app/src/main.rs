@@ -1,4 +1,5 @@
 mod accounts;
+mod appearance;
 mod assistant;
 mod agent;
 mod avatar;
@@ -9,6 +10,7 @@ mod bench;
 mod calendar;
 mod companion;
 mod components;
+mod drafts_ui;
 mod embeds;
 #[cfg(feature = "snapshot")]
 mod fixtures;
@@ -24,11 +26,12 @@ mod migrate;
 mod model;
 mod moonrise;
 mod notify;
+mod chat_setup;
 mod onboarding;
 mod palette;
-mod pixels;
 mod prefs;
 mod quill;
+mod settings;
 mod setup;
 mod shortcuts;
 #[cfg(feature = "snapshot")]
@@ -55,8 +58,9 @@ fn factory(config: &AccountConfig) -> anyhow::Result<Arc<dyn Connector>> {
     match config.kind {
         ConfigKind::Imap => birdsong_mail::connector(config),
         ConfigKind::Applemail => birdsong_mail::apple_mail(config),
-        ConfigKind::Imessage | ConfigKind::Demo => birdsong_local::connector(config),
+        ConfigKind::Imessage | ConfigKind::Whatsapp | ConfigKind::Demo => birdsong_local::connector(config),
         ConfigKind::Matrix | ConfigKind::Beeper => birdsong_matrix::connector(config),
+        ConfigKind::Telegram | ConfigKind::Slack | ConfigKind::Teams | ConfigKind::Googlechat => birdsong_chats::connector(config),
     }
 }
 
@@ -199,7 +203,6 @@ fn main() {
         gpui_kit::init(cx);
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
-        accounts::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
@@ -207,17 +210,14 @@ fn main() {
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         shortcuts::bind_keys(cx);
+        settings::bind_keys(cx);
         cx.set_menus(vec![Menu {
             name: "Birdsong".into(),
             items: vec![
+                MenuItem::action("Settings…", settings::OpenSettings),
                 MenuItem::action("Accounts…", accounts::OpenAccounts),
-                MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding),
                 MenuItem::action("Keyboard Shortcuts…", keymap::ShowShortcuts),
-                MenuItem::separator(),
-                MenuItem::action("Auto-Draft Replies On/Off", agent::ToggleAutoDraft),
-                MenuItem::action("Open at Login On/Off", agent::ToggleOpenAtLogin),
-                MenuItem::action("Birdsong Check-ins On/Off", companion::ToggleCheckIns),
-                MenuItem::action("Link Previews On/Off", embeds::ToggleLinkPreviews),
+                MenuItem::action("Welcome to Birdsong…", accounts::ShowOnboarding),
                 MenuItem::separator(),
                 MenuItem::action("Close Window", CloseWindow),
                 MenuItem::action("Quit Birdsong", Quit),
@@ -248,6 +248,7 @@ fn main() {
         media::install(app_engine.runtime().clone(), cx);
         keymap::install(model.clone(), cx);
         zoom::install(cx);
+        appearance::install(cx);
         notify::install(&model, cx);
         background::keep(&model, cx);
         agent::install(&model, cx);
@@ -274,9 +275,9 @@ fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
-        apply_theme(Theme::for_appearance(window.appearance()), window, cx);
+        appearance::apply(window, cx);
         window.observe_window_appearance(|window, cx| {
-            apply_theme(Theme::for_appearance(window.appearance()), window, cx);
+            appearance::apply(window, cx);
             window.refresh();
         })
         .detach();
@@ -300,10 +301,8 @@ fn open_main_window(model: Entity<Model>, first: bool, cx: &mut App) {
     }
 }
 
-pub fn apply_theme(theme: Theme, window: &mut Window, cx: &mut App) {
-    use gpui_kit::component::theme::{Theme as Kit, ThemeMode};
-    Kit::change(if theme.dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
-    cx.set_global(theme);
+pub fn apply_theme(theme: Theme, _window: &mut Window, cx: &mut App) {
+    appearance::set(theme, cx);
 }
 
 #[cfg(test)]
