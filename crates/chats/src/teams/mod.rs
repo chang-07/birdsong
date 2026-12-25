@@ -44,6 +44,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(20);
 /// Wait after an error only the user can fix (sign-in, consent).
 const USER_FIX_WAIT: Duration = Duration::from_secs(10 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// Longest wait honoured from a `Retry-After`, so a bad header cannot stall the account.
+const MAX_THROTTLE_WAIT: Duration = Duration::from_secs(60 * 60);
 
 pub fn connector(config: &AccountConfig) -> anyhow::Result<Arc<dyn birdsong_core::Connector>> {
     connector_with_secrets(config, birdsong_mail::credentials::core_secrets())
@@ -64,6 +66,23 @@ pub fn connector_with_secrets(
 /// The cursor key for one chat: the newest `lastModifiedDateTime` stored.
 pub fn cursor_key(chat_id: &str) -> String {
     format!("teams.modified.{chat_id}")
+}
+
+/// A stretch of a chat not read yet, stored as "after before" times, after a
+/// poll ran out of pages. Empty means none.
+pub fn gap_key(chat_id: &str) -> String {
+    format!("teams.gap.{chat_id}")
+}
+
+/// Each message's `lastModifiedDateTime`, parsed and raw.
+fn modified_times(messages: &[ChatMessage]) -> Vec<(Millis, String)> {
+    messages
+        .iter()
+        .filter_map(|m| {
+            let raw = m.last_modified_date_time.as_deref()?;
+            Some((map::parse_time(Some(raw))?, raw.to_string()))
+        })
+        .collect()
 }
 
 /// A chat id as one URL path segment (ids look like `19:abc@thread.v2`).
@@ -148,7 +167,8 @@ impl TeamsConnector {
                 // Without a message preview (the fallback list), `activity`
                 // does not move on new messages, so it cannot skip a chat.
                 let comparable = chat.last_message_preview.is_some();
-                (comparable && s.synced.get(&chat.id) == Some(&activity), old)
+                let gap_open = ctx.cursor(&gap_key(&chat.id)).is_some_and(|g| !g.is_empty());
+                (comparable && !gap_open && s.synced.get(&chat.id) == Some(&activity), old)
             };
             let title = chat.title(&me.id);
             if old_title.is_some_and(|t| t != title) {
@@ -167,7 +187,7 @@ impl TeamsConnector {
                     tracing::warn!(chat = %chat.id, "Teams: skipping a chat: {e:#}");
                     self.state.lock().synced.insert(chat.id.clone(), activity);
                 }
-                Err(e) if needs_user(&e) => return Err(e),
+                Err(e) if needs_user(&e) || e.downcast_ref::<graph::Throttled>().is_some() => return Err(e),
                 Err(e) => tracing::warn!(chat = %chat.id, "Teams: chat sync failed, will retry: {e:#}"),
             }
         }
@@ -177,29 +197,67 @@ impl TeamsConnector {
     async fn sync_chat(&self, ctx: &Context, chat: &Chat, me: &Me) -> anyhow::Result<()> {
         let key = cursor_key(&chat.id);
         let cursor = ctx.cursor(&key);
+        let path = format!("chats/{}/messages", segment(&chat.id));
+        // Finish an older gap first, so a long absence fills over several rounds.
+        let old_gap = self.fill_gap(ctx, chat, me, &path).await?;
         let filter = cursor.as_ref().map(|c| format!("lastModifiedDateTime gt {c}"));
         let mut query = vec![("$top", MESSAGE_PAGE), ("$orderby", "lastModifiedDateTime desc")];
         if let Some(f) = &filter {
             query.push(("$filter", f.as_str()));
         }
         let pages = if cursor.is_some() { POLL_PAGES } else { BACKFILL_PAGES };
-        let path = format!("chats/{}/messages", segment(&chat.id));
-        let (messages, _more) = self.graph.pages::<ChatMessage>(&path, &query, pages).await?;
+        let (messages, more) = self.graph.pages::<ChatMessage>(&path, &query, pages).await?;
         self.store(ctx, chat, me, &messages, cursor.is_some())?;
-        let newest = messages
-            .iter()
-            .filter_map(|m| {
-                let raw = m.last_modified_date_time.as_deref()?;
-                Some((map::parse_time(Some(raw))?, raw))
-            })
-            .max_by_key(|(t, _)| *t);
+        let times = modified_times(&messages);
+        if more
+            && let Some(c) = &cursor
+            && let Some((_, oldest)) = times.iter().min_by_key(|(t, _)| *t)
+        {
+            // Pages remain between the cursor and the oldest change read: keep
+            // that stretch as a gap for the next rounds.
+            let low = old_gap.map_or_else(|| c.clone(), |(low, _)| low);
+            ctx.set_cursor(&gap_key(&chat.id), &format!("{low} {oldest}"));
+        }
         let saved: Option<Millis> = cursor.as_deref().and_then(|c| map::parse_time(Some(c)));
-        if let Some((t, raw)) = newest
-            && saved.is_none_or(|s| t > s)
+        if let Some((t, raw)) = times.iter().max_by_key(|(t, _)| *t)
+            && saved.is_none_or(|s| *t > s)
         {
             ctx.set_cursor(&key, raw);
         }
         Ok(())
+    }
+
+    /// Reads up to `POLL_PAGES` pages of a stored gap and returns the gap
+    /// still open afterwards.
+    async fn fill_gap(&self, ctx: &Context, chat: &Chat, me: &Me, path: &str) -> anyhow::Result<Option<(String, String)>> {
+        let gkey = gap_key(&chat.id);
+        let Some(stored) = ctx.cursor(&gkey).filter(|g| !g.is_empty()) else { return Ok(None) };
+        let Some((low, high)) = stored.split_once(' ').map(|(l, h)| (l.to_string(), h.to_string())) else {
+            ctx.set_cursor(&gkey, "");
+            return Ok(None);
+        };
+        // Graph's filter has only `gt` and `lt`: one millisecond past the
+        // bound keeps changes that share its time.
+        let Some(until) = map::parse_time(Some(&high)).and_then(|t| chrono::DateTime::from_timestamp_millis(t + 1)) else {
+            ctx.set_cursor(&gkey, "");
+            return Ok(None);
+        };
+        let until = until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let filter = format!("lastModifiedDateTime gt {low} and lastModifiedDateTime lt {until}");
+        let query = [("$top", MESSAGE_PAGE), ("$orderby", "lastModifiedDateTime desc"), ("$filter", filter.as_str())];
+        let (messages, more) = self.graph.pages::<ChatMessage>(path, &query, POLL_PAGES).await?;
+        self.store(ctx, chat, me, &messages, true)?;
+        let oldest = modified_times(&messages).into_iter().min_by_key(|(t, _)| *t).map(|(_, raw)| raw);
+        match oldest {
+            Some(o) if more && o != high => {
+                ctx.set_cursor(&gkey, &format!("{low} {o}"));
+                Ok(Some((low, o)))
+            }
+            _ => {
+                ctx.set_cursor(&gkey, "");
+                Ok(None)
+            }
+        }
     }
 
     /// Maps and stores one batch. `changes` is set for polls, where a listed
@@ -271,6 +329,9 @@ impl birdsong_core::Connector for TeamsConnector {
                         // A new sign-in may have been saved meanwhile; ask again later.
                         self.state.lock().me = None;
                         USER_FIX_WAIT
+                    } else if let Some(t) = e.downcast_ref::<graph::Throttled>() {
+                        // Graph said how long to stay away; asking sooner only extends it.
+                        t.wait.clamp(backoff, MAX_THROTTLE_WAIT)
                     } else {
                         let w = backoff;
                         backoff = (backoff * 2).min(MAX_BACKOFF);

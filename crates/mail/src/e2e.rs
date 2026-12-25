@@ -243,18 +243,28 @@ async fn fake_imap(state: Arc<Mutex<Mailbox>>, push: Arc<Notify>) -> u16 {
                                 out.extend(b")\r\n");
                             } else if let (Some((i, m)), true) = (found, upper.contains("HEADER.FIELDS")) {
                                 let text = String::from_utf8_lossy(&m.raw).into_owned();
+                                let fields: Vec<String> = upper
+                                    .split("HEADER.FIELDS (")
+                                    .nth(1)
+                                    .and_then(|r| r.split(')').next())
+                                    .unwrap_or("MESSAGE-ID")
+                                    .split(' ')
+                                    .map(|f| format!("{}:", f.to_lowercase()))
+                                    .collect();
                                 let mut header: String = text
                                     .split("\r\n")
-                                    .filter(|l| l.to_lowercase().starts_with("message-id:"))
+                                    .take_while(|l| !l.is_empty())
+                                    .filter(|l| fields.iter().any(|f| l.to_lowercase().starts_with(f.as_str())))
                                     .map(|l| format!("{l}\r\n"))
                                     .collect();
                                 header.push_str("\r\n");
                                 out.extend(
                                     format!(
-                                        "* {} FETCH (UID {} FLAGS ({}) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n{header})\r\n",
+                                        "* {} FETCH (UID {} FLAGS ({}) BODY[HEADER.FIELDS ({})] {{{}}}\r\n{header})\r\n",
                                         i + 1,
                                         m.uid,
                                         m.flags.join(" "),
+                                        fields.iter().map(|f| f.trim_end_matches(':').to_uppercase()).collect::<Vec<_>>().join(" "),
                                         header.len()
                                     )
                                     .bytes(),
@@ -547,7 +557,8 @@ async fn sync_idle_mark_read_send_and_resume() {
         let log = smtp_log.lock();
         assert!(log.commands.contains(&"MAIL FROM:<me@example.test>".to_string()));
         assert!(log.commands.contains(&"RCPT TO:<ada@example.test>".to_string()));
-        assert!(log.commands.contains(&"RCPT TO:<bob@example.test>".to_string()));
+        // Only the newest message's sender, not everyone who was ever on the thread.
+        assert!(!log.commands.contains(&"RCPT TO:<bob@example.test>".to_string()));
         assert!(!log.commands.iter().any(|c| c.contains("RCPT TO:<me@example.test>")));
         assert!(log.data.contains("Subject: Re: Lunch plans\n"));
         assert!(log.data.contains("In-Reply-To: <r2@x.test>\n"));

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use birdsong_core::{
-    Account, AccountConfig, Connector, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, ServerConfig,
-    now_millis,
+    Account, AccountConfig, Connector, ConnectorState, Context, Conversation, IncomingMessage, MailEnvelope, Message,
+    ServerConfig, now_millis,
 };
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -66,11 +66,37 @@ pub struct ImapConnector {
     ctx: Mutex<Option<Context>>,
     seen_queue: Mutex<Vec<String>>,
     uids: Mutex<UidIndex>,
+    misses: Mutex<FetchMisses>,
     wake: Notify,
     security: Option<Security>,
 }
 
 const MAX_INDEXED_UIDS: usize = 20_000;
+/// Drains that may fail to read one UID before it is skipped, so one broken message can't stall the mailbox.
+const MAX_FETCH_MISSES: u8 = 3;
+
+/// UIDs a FETCH asked for but got no parsable reply for, with how often that happened.
+#[derive(Default)]
+struct FetchMisses(HashMap<u32, u8>);
+
+impl FetchMisses {
+    /// The first UID of `asked` missing from `got` that has not yet used up its retries.
+    fn first_stuck(&mut self, asked: &[u32], got: &HashSet<u32>) -> Option<u32> {
+        for uid in asked {
+            if got.contains(uid) {
+                self.0.remove(uid);
+                continue;
+            }
+            let n = self.0.entry(*uid).or_insert(0);
+            *n = n.saturating_add(1);
+            if *n < MAX_FETCH_MISSES {
+                return Some(*uid);
+            }
+            self.0.remove(uid);
+        }
+        None
+    }
+}
 
 #[derive(Default)]
 struct UidIndex {
@@ -115,6 +141,7 @@ impl ImapConnector {
             ctx: Mutex::new(None),
             seen_queue: Mutex::new(Vec::new()),
             uids: Mutex::new(UidIndex::default()),
+            misses: Mutex::new(FetchMisses::default()),
             wake: Notify::new(),
             security: None,
         })
@@ -258,7 +285,7 @@ impl ImapConnector {
             let end = start.saturating_add(FETCH_CHUNK - 1);
             let range = if end >= total { format!("{start}:*") } else { format!("{start}:{end}") };
             let fetched = client.fetch_lean(&range, false).await?;
-            self.deliver(ctx, fetched).await?;
+            self.deliver(ctx, fetched, u32::MAX).await?;
             if end >= total {
                 break;
             }
@@ -274,7 +301,14 @@ impl ImapConnector {
         uids.dedup();
         for chunk in uids.chunks(FETCH_CHUNK as usize) {
             let fetched = client.fetch_lean(&uid_set(chunk), true).await?;
-            self.deliver(ctx, fetched).await?;
+            let got: HashSet<u32> = fetched.iter().map(|f| f.uid).collect();
+            let stuck = self.misses.lock().first_stuck(chunk, &got);
+            // Hold the cursor below a UID whose reply did not parse, so the next drain asks again.
+            self.deliver(ctx, fetched, stuck.map_or(u32::MAX, |u| u.saturating_sub(1))).await?;
+            if let Some(uid) = stuck {
+                tracing::warn!(account = %self.account.id, uid, "imap: a FETCH reply did not parse; will retry");
+                break;
+            }
         }
         Ok(())
     }
@@ -284,7 +318,8 @@ impl ImapConnector {
         self.fetch_after(client, ctx, last).await
     }
 
-    async fn deliver(&self, ctx: &Context, fetched: Vec<FetchedMessage>) -> anyhow::Result<()> {
+    /// Stores `fetched` and moves the UID cursor to the highest UID seen, but never past `cap`.
+    async fn deliver(&self, ctx: &Context, fetched: Vec<FetchedMessage>, cap: u32) -> anyhow::Result<()> {
         if fetched.is_empty() {
             return Ok(());
         }
@@ -297,7 +332,7 @@ impl ImapConnector {
             let batch: Vec<IncomingMessage> = fetched.iter().map(|f| convert(f, &account, &v)).collect();
             worker.try_deliver_batch(&batch)?;
             let seen: Vec<(String, u32)> = batch.into_iter().zip(&fetched).map(|(m, f)| (m.external_id, f.uid)).collect();
-            anyhow::Ok((fetched.iter().map(|f| f.uid).fold(base, u32::max), seen))
+            anyhow::Ok((fetched.iter().map(|f| f.uid).filter(|u| *u <= cap).fold(base, u32::max), seen))
         })
         .await??;
         {
@@ -306,7 +341,7 @@ impl ImapConnector {
                 index.note(&validity, id, uid);
             }
         }
-        if highest > 0 {
+        if highest > base {
             ctx.set_cursor(CURSOR_LASTUID, &highest.to_string());
         }
         Ok(())
@@ -426,13 +461,86 @@ impl ImapConnector {
     }
 }
 
+impl ImapConnector {
+    /// Who a reply to the thread goes to: the newest message's Reply-To (or From) plus its Cc,
+    /// read from the server. Falls back to the newest inbound sender, then to the thread's
+    /// participants, when the headers can't be read.
+    async fn reply_recipients(&self, conversation: &Conversation, messages: &[Message]) -> (Vec<String>, Vec<String>) {
+        let me = self.account.self_handle.to_lowercase();
+        let last_inbound = messages.iter().rev().find(|m| !m.outbound);
+        let candidates: Vec<&Message> = messages.last().into_iter().chain(last_inbound).collect();
+        match self.headers_of(&candidates).await {
+            Ok(Some(found)) => return found,
+            Ok(None) => {}
+            Err(e) => tracing::warn!(account = %self.account.id, "imap: could not read reply headers: {e:#}"),
+        }
+        if let Some(m) = last_inbound.filter(|m| m.sender_handle.to_lowercase() != me && m.sender_handle.contains('@')) {
+            return (vec![m.sender_handle.clone()], vec![]);
+        }
+        (dedupe_without(conversation.participants.iter().cloned(), &me, &[]), vec![])
+    }
+
+    async fn headers_of(&self, candidates: &[&Message]) -> anyhow::Result<Option<(Vec<String>, Vec<String>)>> {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let me = self.account.self_handle.to_lowercase();
+        let mut client = self.open_client().await?;
+        let result = async {
+            client.select(&self.mailbox).await?;
+            let validity = client.uid_validity.clone();
+            for m in candidates {
+                let known = synthetic_uid(&m.external_id, &validity).or_else(|| self.uids.lock().get(&validity, &m.external_id));
+                let uid = match known {
+                    Some(uid) => Some(uid),
+                    None if m.external_id.starts_with("imap:") => None,
+                    None => client.search_message_id(&m.external_id).await?.into_iter().max(),
+                };
+                let Some(uid) = uid else { continue };
+                if let Some(found) = client.fetch_address_headers(uid).await?.and_then(|h| reply_targets(&h, &me)) {
+                    return anyhow::Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+        .await;
+        client.logout().await;
+        result
+    }
+}
+
+/// Addresses with `me` and anything in `skip` removed, compared without case, each kept once.
+fn dedupe_without(addresses: impl IntoIterator<Item = String>, me: &str, skip: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = skip.iter().map(|a| a.to_lowercase()).collect();
+    seen.insert(me.to_lowercase());
+    addresses.into_iter().filter(|a| seen.insert(a.to_lowercase())).collect()
+}
+
+/// To and Cc for a reply to the message whose headers are `headers`: its Reply-To or From
+/// (its To when that is only the user), plus its Cc, never the user's own address.
+fn reply_targets(headers: &[u8], me: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let e = mime::parse(headers);
+    let addrs = |h: &str| e.addresses(h).into_iter().map(|a| a.address).collect::<Vec<_>>();
+    let reply_to = addrs("reply-to");
+    let primary = if reply_to.is_empty() { e.from().into_iter().map(|a| a.address).collect() } else { reply_to };
+    let mut to = dedupe_without(primary, me, &[]);
+    if to.is_empty() {
+        to = dedupe_without(addrs("to"), me, &[]);
+    }
+    if to.is_empty() {
+        return None;
+    }
+    let cc = dedupe_without(addrs("cc"), me, &to);
+    Some((to, cc))
+}
+
 pub fn convert(item: &FetchedMessage, account: &Account, uid_validity: &str) -> IncomingMessage {
     let email = if item.lean { mime::parse_lean(&item.source) } else { mime::parse(&item.source) };
     let message_id = email.message_id().unwrap_or_else(|| synthetic_id(uid_validity, item.uid));
     let sender = email.from();
     let sender_handle = sender.as_ref().map(|s| s.address.to_lowercase()).unwrap_or_else(|| "unknown".into());
     let participants: BTreeSet<String> =
-        ["from", "to", "cc"].iter().flat_map(|h| email.addresses(h)).map(|a| a.address).collect();
+        ["from", "to", "cc"].iter().flat_map(|h| email.addresses(h)).map(|a| a.address.to_lowercase()).collect();
     let subject = email.subject().unwrap_or_default();
     let normalized = mime::normalize_subject(&subject);
     let thread_key = mime::thread_key(&email);
@@ -528,13 +636,13 @@ impl Connector for ImapConnector {
                 let thread = tokio::task::spawn_blocking(move || store.conversation(&id))
                     .await??
                     .ok_or_else(|| anyhow::anyhow!("that conversation no longer exists"))?;
-                let me = self.account.self_handle.to_lowercase();
-                let recipients: Vec<String> = conversation.participants.iter().filter(|p| **p != me).cloned().collect();
-                if recipients.is_empty() {
-                    anyhow::bail!("this thread has no other recipients");
-                }
                 let messages = &thread.1;
                 let last = messages.last();
+                let (to, cc) = self.reply_recipients(conversation, messages).await;
+                if to.is_empty() {
+                    anyhow::bail!("this thread has no other recipients");
+                }
+                let recipients: Vec<String> = to.iter().chain(&cc).cloned().collect();
                 let subject = reply_subject(last.and_then(|m| m.subject.as_deref()), &conversation.title);
                 let references: Vec<String> = messages
                     .iter()
@@ -546,8 +654,8 @@ impl Connector for ImapConnector {
                     &OutgoingMessage {
                         from_name: &self.display_name,
                         from_address: &self.account.self_handle,
-                        to: &recipients,
-                        cc: &[],
+                        to: &to,
+                        cc: &cc,
                         subject: &subject,
                         body,
                         in_reply_to: last.map(|m| m.external_id.as_str()).filter(|id| !id.starts_with("imap:")),
@@ -632,6 +740,29 @@ mod tests {
         assert!(server_saves_sent_copy("outlook.office365.com"));
         assert!(!server_saves_sent_copy("imap.fastmail.com"));
         assert!(!server_saves_sent_copy("mail.notgmail.com"));
+    }
+
+    #[test]
+    fn replies_go_to_reply_to_or_from_plus_cc() {
+        let h = b"From: Bob <bob@x.test>\r\nReply-To: billing@x.test\r\nTo: ME@Example.test, ann@y.test\r\nCc: Carol@x.test, me@example.test, BILLING@x.test\r\n\r\n";
+        let (to, cc) = reply_targets(h, "me@example.test").unwrap();
+        assert_eq!(to, vec!["billing@x.test".to_string()]);
+        assert_eq!(cc, vec!["carol@x.test".to_string()]);
+        let mine = b"From: Me <Me@Example.test>\r\nTo: sam@x.test\r\nCc: ann@y.test\r\n\r\n";
+        let (to, cc) = reply_targets(mine, "me@example.test").unwrap();
+        assert_eq!((to, cc), (vec!["sam@x.test".to_string()], vec!["ann@y.test".to_string()]));
+        assert!(reply_targets(b"From: me@example.test\r\n\r\n", "ME@example.test").is_none());
+    }
+
+    #[test]
+    fn an_unparsed_uid_holds_the_cursor_for_a_few_tries() {
+        let mut misses = FetchMisses::default();
+        let got: HashSet<u32> = [5, 7].into_iter().collect();
+        for _ in 1..MAX_FETCH_MISSES {
+            assert_eq!(misses.first_stuck(&[5, 6, 7], &got), Some(6));
+        }
+        assert_eq!(misses.first_stuck(&[5, 6, 7], &got), None, "skipped after the last try");
+        assert_eq!(misses.first_stuck(&[5, 7], &got), None);
     }
 
     #[test]

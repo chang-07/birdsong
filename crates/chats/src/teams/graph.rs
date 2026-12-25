@@ -13,7 +13,7 @@ pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0/";
 
 /// Retries after a throttled or unavailable reply before giving up.
 const MAX_RETRIES: u32 = 3;
-/// Longest `Retry-After` we honour; a longer one fails this call and the next poll tries again.
+/// Longest `Retry-After` one call sleeps through; a longer one returns `Throttled`.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Supplies access tokens. `invalidate` drops a cached token after Graph said 401.
@@ -94,6 +94,21 @@ impl std::fmt::Display for GraphError {
 }
 
 impl std::error::Error for GraphError {}
+
+/// Graph asked to wait longer than one call may sleep. The round stops and
+/// the connector waits `wait` before the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Throttled {
+    pub wait: Duration,
+}
+
+impl std::fmt::Display for Throttled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Microsoft Graph is limiting requests; Birdsong tries again in {} s.", self.wait.as_secs())
+    }
+}
+
+impl std::error::Error for Throttled {}
 
 #[derive(Debug, serde::Deserialize)]
 pub struct Page<T> {
@@ -219,6 +234,9 @@ impl GraphClient {
                     attempt += 1;
                     continue;
                 }
+            }
+            if throttled && let Some(wait) = retry_after.filter(|w| *w > MAX_RETRY_AFTER) {
+                return Err(Throttled { wait }.into());
             }
             return Err(GraphError::from_body(status.as_u16(), &bytes).into());
         }

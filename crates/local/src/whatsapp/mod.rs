@@ -196,7 +196,17 @@ pub fn chat_title(jid: &str, partner: Option<&str>, kind: ChatKind, people: &Peo
 /// Messages of one chat after `after_pk`, oldest first, at most `limit`, taken
 /// from the newest end when there are more.
 pub fn messages(db: &Connection, chat_pk: i64, after_pk: i64, limit: i64) -> rusqlite::Result<Vec<Row>> {
-    let mut st = db.prepare_cached(
+    select_messages(db, chat_pk, after_pk, limit, "DESC")
+}
+
+/// Messages of one chat after `after_pk`, oldest first, at most `limit`, taken
+/// from the oldest end, so a long gap can be read page by page.
+pub fn messages_after(db: &Connection, chat_pk: i64, after_pk: i64, limit: i64) -> rusqlite::Result<Vec<Row>> {
+    select_messages(db, chat_pk, after_pk, limit, "ASC")
+}
+
+fn select_messages(db: &Connection, chat_pk: i64, after_pk: i64, limit: i64, end: &str) -> rusqlite::Result<Vec<Row>> {
+    let mut st = db.prepare_cached(&format!(
         "SELECT * FROM (
            SELECT m.Z_PK, m.ZSTANZAID, m.ZISFROMME, m.ZMESSAGETYPE, m.ZTEXT, m.ZMESSAGEDATE, m.ZFROMJID, m.ZPUSHNAME,
                   g.ZMEMBERJID, COALESCE(g.ZCONTACTNAME, g.ZFIRSTNAME), i.ZTITLE
@@ -204,9 +214,9 @@ pub fn messages(db: &Connection, chat_pk: i64, after_pk: i64, limit: i64) -> rus
            LEFT JOIN ZWAGROUPMEMBER g ON g.Z_PK = m.ZGROUPMEMBER
            LEFT JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM
            WHERE m.ZCHATSESSION = ?1 AND m.Z_PK > ?2
-           ORDER BY m.Z_PK DESC LIMIT ?3
-         ) ORDER BY Z_PK ASC",
-    )?;
+           ORDER BY m.Z_PK {end} LIMIT ?3
+         ) ORDER BY Z_PK ASC"
+    ))?;
     let rows = st.query_map(params![chat_pk, after_pk, limit], |r| {
         Ok(Row {
             pk: r.get(0)?,

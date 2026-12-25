@@ -636,3 +636,41 @@ async fn polling_pages_back_to_the_cursor_after_a_gap() {
     assert_eq!(f.calls_to("conversations.history").len(), 3);
     assert_eq!(ctx.cursor("slack.ts.C1").as_deref(), Some("30.000000"));
 }
+
+/// A channel with messages at ts 2..=1200 and a cursor at 1: more than one
+/// poll can page through, so the rest is kept as a gap for the next poll.
+#[tokio::test]
+async fn a_long_gap_fills_over_several_polls() {
+    let f = fake(|method, p| match method {
+        "auth.test" => (200, vec![("x-oauth-scopes".into(), all_scopes())], json!({ "ok": true, "team": "Acme", "team_id": "T1", "user": "me", "user_id": "UME" })),
+        "users.conversations" => ok(json!({ "ok": true, "channels": [{ "id": "C1", "is_channel": true, "name": "busy" }] })),
+        "users.info" => ok(json!({ "ok": true, "user": { "id": "U1", "profile": { "display_name": "Ann" } } })),
+        "conversations.history" => {
+            let num = |k: &str| p.get(k).and_then(|v| v.parse::<f64>().ok());
+            let oldest = num("oldest").unwrap_or(0.0);
+            let latest = num("latest").unwrap_or(f64::MAX);
+            let limit = p.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+            let inside: Vec<u32> = (2..=1200u32).rev().filter(|t| f64::from(*t) > oldest && f64::from(*t) < latest).collect();
+            let msgs: Vec<Value> = inside.iter().take(limit).map(|t| json!({ "user": "U1", "ts": format!("{t}.000000"), "text": format!("m{t}") })).collect();
+            ok(json!({ "ok": true, "has_more": inside.len() > limit, "messages": msgs }))
+        }
+        _ => ok(json!({ "ok": false, "error": "unknown_method" })),
+    })
+    .await;
+    let (ctx, store) = context();
+    ctx.set_cursor("slack.ts.C1", "1.000000");
+    let c = slack(&f);
+    c.run(ctx.clone()).await.unwrap();
+    assert_eq!(ctx.cursor("slack.ts.C1").as_deref(), Some("1200.000000"));
+    assert!(stored(&store, "C1:1200.000000").is_some());
+    assert!(stored(&store, "C1:351.000000").is_some());
+    assert!(stored(&store, "C1:350.000000").is_none(), "the first poll stops after its page budget");
+    assert_eq!(ctx.cursor("slack.gap.C1").as_deref(), Some("1.000000 351.000000"));
+
+    c.run(ctx.clone()).await.unwrap();
+    for t in [2, 100, 350] {
+        let m = stored(&store, &format!("C1:{t}.000000")).unwrap_or_else(|| panic!("{t} missing"));
+        assert!(!m.read, "gap messages are newer than the old cursor, so unread");
+    }
+    assert_eq!(ctx.cursor("slack.gap.C1").as_deref(), Some(""));
+}

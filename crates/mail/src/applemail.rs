@@ -109,6 +109,10 @@ fn select(db: &Connection, tail: &str, params: &[&dyn rusqlite::ToSql]) -> anyho
     Ok(rows.filter_map(Result::ok).collect())
 }
 
+fn max_rowid(db: &Connection) -> anyhow::Result<i64> {
+    Ok(db.query_row("SELECT COALESCE(MAX(ROWID), 0) FROM messages", [], |r| r.get(0))?)
+}
+
 pub fn mailbox_dir(root: &Path, url: &str) -> Option<PathBuf> {
     let parsed = url::Url::parse(url).ok()?;
     let mut dir = root.join(parsed.host_str().filter(|h| !h.is_empty())?);
@@ -190,7 +194,11 @@ impl Reader {
 
     pub fn open(&self) -> anyhow::Result<Connection> {
         let path = self.index_path();
-        if !path.exists() {
+        if let Err(e) = std::fs::metadata(&path) {
+            // Without Full Disk Access macOS refuses even to stat the index, which is not the same as no mail.
+            if e.kind() == std::io::ErrorKind::PermissionDenied || root_refused(&self.root) {
+                bail!("Birdsong cannot read Apple Mail: grant it Full Disk Access in System Settings > Privacy & Security");
+            }
             bail!("Apple Mail has no mail on this Mac yet (no {})", path.display());
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -303,6 +311,10 @@ impl Reader {
         found > 0
     }
 
+    fn has_file(&self, rowid: i64) -> bool {
+        self.files.lock().contains_key(&rowid)
+    }
+
     fn read(&self, rowid: i64) -> Option<Vec<u8>> {
         let path = self.files.lock().get(&rowid).cloned()?;
         match std::fs::read(&path) {
@@ -412,12 +424,18 @@ impl AppleMailConnector {
         let recipients = reader.recipients(db, &rowids)?;
         let mut batch: Vec<IncomingMessage> = Vec::with_capacity(rows.len());
         let mut cursor = after;
-        for r in &rows {
+        for (i, r) in rows.iter().enumerate() {
             let Some(folder) = folders.get(&r.mailbox).copied() else { continue };
             let source = reader.source_in(r.rowid, r.mailbox);
             if source.is_none() && after.is_some() {
                 let first = *state.missing_since.entry(r.rowid).or_insert_with(Instant::now);
                 if first.elapsed() < HOLD_MISSING {
+                    // Start the hold for every later row still without a file now, so N missing
+                    // rows wait one hold in all rather than one each in turn.
+                    let now = Instant::now();
+                    for later in rows.iter().skip(i + 1).filter(|l| !reader.has_file(l.rowid)) {
+                        state.missing_since.entry(later.rowid).or_insert(now);
+                    }
                     break;
                 }
             }
@@ -426,7 +444,10 @@ impl AppleMailConnector {
             cursor = Some(r.rowid);
         }
         let delivered = ctx.try_deliver_batch(&batch)?;
-        if let Some(max) = cursor.or(after.is_none().then_some(0)) {
+        // With nothing inside the first window, start after the newest row rather than at 0,
+        // which would walk the whole history in on later passes.
+        let start = || after.is_none().then(|| max_rowid(db)).transpose();
+        if let Some(max) = cursor.map_or_else(start, |c| Ok(Some(c)))? {
             ctx.set_cursor(CURSOR, &max.to_string());
             state.missing_since.retain(|id, _| *id > max);
         }
@@ -530,6 +551,14 @@ impl Connector for AppleMailConnector {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Whether macOS refuses to list the mail folder (or its parent), the sign that Full Disk Access is off.
+fn root_refused(root: &Path) -> bool {
+    [Some(root), root.parent()]
+        .into_iter()
+        .flatten()
+        .any(|dir| std::fs::read_dir(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied))
 }
 
 pub fn exists_at(root: &Path) -> bool {
@@ -813,6 +842,7 @@ mod tests {
         assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0);
         assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("11"));
         assert!(state.missing_since.contains_key(&13));
+        assert!(state.missing_since.contains_key(&14), "later missing rows start their hold in the same pass");
 
         let msgs = dir.path().join("A/INBOX.mbox/U/Data/Messages");
         let mime = "Message-ID: <m4@example.com>\r\nFrom: sam@example.com\r\nSubject: Full\r\n\r\nthe full body\r\n";
@@ -829,6 +859,34 @@ mod tests {
         assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 1);
         assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("14"));
         assert!(state.missing_since.is_empty());
+    }
+
+    #[test]
+    fn no_recent_rows_starts_after_the_newest_row() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture(dir.path());
+        let index = Connection::open(dir.path().join("MailData/Envelope Index")).unwrap();
+        index.execute_batch("UPDATE messages SET date_received = 1000;").unwrap();
+        let (_store, ctx, _rx) = harness(dir.path());
+        let reader = Reader::new(dir.path().to_path_buf());
+        let mut state = SyncState::default();
+        assert_eq!(AppleMailConnector::sync_once(&reader, &ctx, &mut state).unwrap(), 0);
+        assert_eq!(ctx.cursor(CURSOR).as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn a_refused_mail_folder_reports_full_disk_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("V10");
+        std::fs::create_dir_all(root.join("MailData")).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = Reader::new(root.clone()).open().unwrap_err().to_string();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.contains("Full Disk Access"), "{err}");
+        let empty = dir.path().join("none");
+        let err = Reader::new(empty).open().unwrap_err().to_string();
+        assert!(err.contains("no mail"), "{err}");
     }
 
     thread_local! {
