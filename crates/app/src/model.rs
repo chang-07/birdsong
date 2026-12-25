@@ -1106,6 +1106,11 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
         }
         let ok = this.update(cx, |m, cx| {
             for (id, state, detail) in statuses.drain(..) {
+                // An account that just came up (Beeper Desktop started, a token was
+                // saved) can serve the images that failed while it was down.
+                if state == ConnectorState::Live && !m.engine.statuses().iter().any(|s| s.account.id == id && s.state == ConnectorState::Live) {
+                    crate::media::forget_failures();
+                }
                 m.engine.apply_status(&id, state, detail);
             }
             let ids = std::mem::take(&mut delivered);
