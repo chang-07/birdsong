@@ -45,12 +45,24 @@ pub enum Accent {
     Pink,
 }
 
+/// The picture behind the home screen. Chats and assistant replies show a
+/// quiet version of the same picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Backdrop {
+    #[default]
+    Moonlight,
+    Aurora,
+    Quiet,
+    Off,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Appearance {
     pub mode: Mode,
     pub dark: DarkTheme,
     pub light: LightTheme,
     pub accent: Accent,
+    pub backdrop: Backdrop,
 }
 
 impl Global for Appearance {}
@@ -119,6 +131,28 @@ impl LightTheme {
     }
 }
 
+impl Backdrop {
+    pub const ALL: [Backdrop; 4] = [Backdrop::Moonlight, Backdrop::Aurora, Backdrop::Quiet, Backdrop::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Backdrop::Moonlight => "Moonlight",
+            Backdrop::Aurora => "Aurora",
+            Backdrop::Quiet => "Quiet",
+            Backdrop::Off => "None",
+        }
+    }
+
+    fn raw(self) -> &'static str {
+        match self {
+            Backdrop::Moonlight => "moonlight",
+            Backdrop::Aurora => "aurora",
+            Backdrop::Quiet => "quiet",
+            Backdrop::Off => "off",
+        }
+    }
+}
+
 impl Accent {
     pub const ALL: [Accent; 6] = [Accent::Mono, Accent::Blue, Accent::Teal, Accent::Green, Accent::Orange, Accent::Pink];
 
@@ -152,11 +186,11 @@ impl Accent {
             (Accent::Blue, true) => 0x3B8EFF,
             (Accent::Blue, false) => 0x0A6CF0,
             (Accent::Teal, true) => 0x2DC2B4,
-            (Accent::Teal, false) => 0x0E9384,
+            (Accent::Teal, false) => 0x0D8577,
             (Accent::Green, true) => 0x3CCB7F,
-            (Accent::Green, false) => 0x16A34A,
+            (Accent::Green, false) => 0x12883E,
             (Accent::Orange, true) => 0xFF8A3D,
-            (Accent::Orange, false) => 0xE8590C,
+            (Accent::Orange, false) => 0xCB4E0A,
             (Accent::Pink, true) => 0xF0679A,
             (Accent::Pink, false) => 0xD6336C,
         };
@@ -166,7 +200,7 @@ impl Accent {
 
 impl Appearance {
     pub fn encode(self) -> String {
-        format!("{};{};{};{}", self.mode.raw(), self.dark.raw(), self.light.raw(), self.accent.raw())
+        format!("{};{};{};{};{}", self.mode.raw(), self.dark.raw(), self.light.raw(), self.accent.raw(), self.backdrop.raw())
     }
 
     /// Reads a saved choice. Parts it does not know keep their defaults.
@@ -184,6 +218,9 @@ impl Appearance {
         }
         if let Some(c) = parts.next().and_then(|p| Accent::ALL.into_iter().find(|v| v.raw() == p)) {
             a.accent = c;
+        }
+        if let Some(b) = parts.next().and_then(|p| Backdrop::ALL.into_iter().find(|v| v.raw() == p)) {
+            a.backdrop = b;
         }
         a
     }
@@ -260,7 +297,7 @@ pub fn dark(which: DarkTheme) -> Theme {
             muted: 0x2C2C2F,
             text: 0xECECEE,
             text2: 0xA8A8AD,
-            text3: 0x7E7E84,
+            text3: 0x84848A,
             text4: 0x55555A,
             divider: 0x2B2B2E,
             border: 0x38383C,
@@ -372,9 +409,10 @@ pub fn with_accent(mut t: Theme, accent: Accent) -> Theme {
         }
         Some(color) => {
             t.primary = color;
-            t.primary_fg = c(0xFFFFFF);
+            // The dark-mode accents are bright: white text on them fails contrast.
+            t.primary_fg = if t.dark { c(0x0A0A0A) } else { c(0xFFFFFF) };
             t.bubble_out = color;
-            t.bubble_out_text = c(0xFFFFFF);
+            t.bubble_out_text = t.primary_fg;
             let mut sel = color;
             sel.a = if t.dark { 0.18 } else { 0.12 };
             t.selected = sel;
@@ -387,7 +425,9 @@ pub fn with_accent(mut t: Theme, accent: Accent) -> Theme {
 fn sync_kit(theme: &Theme, cx: &mut App) {
     use gpui_kit::component::theme::{Theme as Kit, ThemeMode};
     Kit::change(if theme.dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-    let k = Kit::global_mut(cx);
+    // `update` (not `global_mut` + `sync_base`) also moves the tokens that
+    // tooltips, switches and notifications read.
+    Kit::update(cx, |k| {
     k.background = theme.page;
     k.foreground = theme.text;
     k.border = theme.border;
@@ -409,7 +449,7 @@ fn sync_kit(theme: &Theme, cx: &mut App) {
     k.selection = sel;
     k.overlay = theme.scrim;
     k.window_border = theme.border;
-    Kit::sync_base(cx);
+    });
 }
 
 /// Sets the theme for this window's appearance and refreshes every window.
@@ -429,8 +469,9 @@ pub fn set(theme: Theme, cx: &mut App) {
 pub fn choose(choice: Appearance, cx: &mut App) {
     cx.set_global(choice);
     save(choice);
-    let system = cx.active_window().or_else(|| cx.windows().first().copied()).and_then(|w| w.update(cx, |_, window, _| window.appearance()).ok());
-    let theme = choice.theme(system.unwrap_or(WindowAppearance::Dark));
+    // Not a window's appearance: inside a click handler gpui has taken that
+    // window out, so a lookup fails and System mode used to fall back to Dark.
+    let theme = choice.theme(cx.window_appearance());
     set(theme, cx);
 }
 
@@ -472,7 +513,7 @@ mod tests {
 
     #[test]
     fn round_trips_and_tolerates_unknown_parts() {
-        let a = Appearance { mode: Mode::Dark, dark: DarkTheme::Slate, light: LightTheme::Paper, accent: Accent::Teal };
+        let a = Appearance { mode: Mode::Dark, dark: DarkTheme::Slate, light: LightTheme::Paper, accent: Accent::Teal, backdrop: Backdrop::Aurora };
         assert_eq!(Appearance::decode(&a.encode()), a);
         assert_eq!(Appearance::decode(""), Appearance::default());
         let partial = Appearance::decode("light;nope;mist");
@@ -480,6 +521,8 @@ mod tests {
         assert_eq!(partial.dark, DarkTheme::Black);
         assert_eq!(partial.light, LightTheme::Mist);
         assert_eq!(partial.accent, Accent::Mono);
+        // A choice saved before backdrops existed keeps the default backdrop.
+        assert_eq!(Appearance::decode("dark;slate;paper;teal").backdrop, Backdrop::Moonlight);
     }
 
     #[test]

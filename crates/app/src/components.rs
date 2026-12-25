@@ -37,7 +37,7 @@ pub fn button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString
         Variant::Secondary => (t.text, t.muted, t.selected),
         Variant::Outline => (t.text, t.page, t.hover),
         Variant::Ghost => (t.text2, gpui_kit::transparent_black(), t.hover),
-        Variant::Destructive => (gpui_kit::white(), t.destructive, t.destructive.opacity(0.9)),
+        Variant::Destructive => (if t.dark { t.page } else { gpui_kit::white() }, t.destructive, t.destructive.opacity(0.9)),
     };
     div()
         .id(id)
@@ -81,4 +81,59 @@ pub fn badge(t: &Theme, text: impl Into<SharedString>, dot: Option<Hsla>) -> Div
 
 pub fn separator(t: &Theme) -> Div {
     div().h(px(1.)).w_full().flex_none().bg(t.divider)
+}
+
+/// One look for every conversation: chats with people and with the assistant use
+/// the same text size, bubble shape and composer.
+pub mod chat {
+    use gpui_kit::prelude::*;
+    use gpui_kit::*;
+
+    use crate::theme::Theme;
+    use crate::zoom::px;
+
+    pub const TEXT: f32 = 14.;
+    pub const LINE: f32 = 20.;
+    pub const RADIUS: f32 = 18.;
+    /// The corner of the last bubble in a run, on the sender's side.
+    pub const TAIL: f32 = 6.;
+    pub const COMPOSER_RADIUS: f32 = 20.;
+    pub const SEND: f32 = 30.;
+
+    /// A message bubble. `out` is your own message; `tail` marks the last one of a run.
+    pub fn bubble(t: &Theme, out: bool, tail: bool) -> Div {
+        div()
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(RADIUS))
+            .when(tail && out, |d| d.rounded_br(px(TAIL)))
+            .when(tail && !out, |d| d.rounded_bl(px(TAIL)))
+            .bg(if out { t.bubble_out } else { t.bubble_in })
+            .text_color(if out { t.bubble_out_text } else { t.text })
+            .text_size(px(TEXT))
+            .line_height(px(LINE))
+    }
+
+    /// The box around a message field.
+    pub fn composer(t: &Theme) -> Div {
+        div().rounded(px(COMPOSER_RADIUS)).bg(t.field).border_1().border_color(t.border).flex().items_end().gap(px(4.))
+    }
+
+    /// The round send button. `active` when there is text to send.
+    pub fn send_button(t: &Theme, id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(SEND))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .text_size(px(15.))
+            .font_weight(FontWeight::BOLD)
+            .bg(if active { t.primary } else { t.text.opacity(0.08) })
+            .text_color(if active { t.primary_fg } else { t.text3 })
+            .when(active, |d| d.cursor_pointer())
+            .child("↑")
+    }
 }

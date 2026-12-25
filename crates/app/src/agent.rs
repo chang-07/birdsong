@@ -236,7 +236,7 @@ fn run(store: &Store, id: &str, title: Option<String>, network: String) -> Optio
     if last.outbound || last.read {
         return None;
     }
-    let _ = store.delete_stale_auto_drafts();
+    let _ = store.delete_stale_auto_drafts(None);
     let has_pending = store
         .outbox(Some(OutboxStatus::Pending))
         .ok()

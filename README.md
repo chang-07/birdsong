@@ -58,7 +58,7 @@ Set `BIRDSONG_HOME` to use a different folder. The tests and the snapshot script
 
 ## Drafts, approval and the MCP server
 
-Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘⇧E) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The `birdsong approve <id>` command exists for a person at a terminal.
+Anything the assistant writes goes into an outbox as a pending draft. Open **Drafts to approve** (⌘⇧E) to read, edit, approve or reject each one. Approval is enforced in code: the draft tools only queue, and the MCP server has no approve tool. The CLI cannot approve either: `birdsong approve` refuses, and only the app sends. `birdsong reject <id>` works.
 
 `birdsong mcp` is a stdio MCP server for Claude Code or any other MCP client. Its tools:
 

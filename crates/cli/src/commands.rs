@@ -506,6 +506,9 @@ impl Commands {
         if to.is_empty() {
             return fail("to is empty: pass at least one recipient address");
         }
+        if subject.chars().any(char::is_control) {
+            return fail("subject must be one line, with no control characters");
+        }
         let bad: Vec<String> = to.iter().chain(cc).filter(|a| !valid_address(a)).cloned().collect();
         if !bad.is_empty() {
             return fail(format!("not email addresses: {}. Look the address up with search first.", bad.join(", ")));
@@ -595,13 +598,25 @@ impl Commands {
         if !all && targets.is_empty() {
             return fail("pass chats (ids or names from list_chats), or all: true");
         }
-        let kind = match source.map(str::to_lowercase).as_deref() {
+        let source = source.map(str::to_lowercase);
+        let platform = source.as_deref().and_then(builtin::platform_of);
+        let kind = match source.as_deref() {
+            None | Some("" | "all") => None,
             Some("mail" | "email") => Some(AccountKind::Email),
             Some("chats" | "chat") => Some(AccountKind::Matrix),
-            _ => None,
+            Some(_) if platform.is_some() => Some(AccountKind::Matrix),
+            Some(other) => return fail(format!("source must be all, chats, mail or a platform name, not {other}")),
         };
         let s = self.store()?;
-        let unread = s.unread_conversations(kind, None)?;
+        // Marking read sends receipts to other people: never widen a narrow request.
+        let accounts = builtin::accounts();
+        let on_platform = |id: &str, want: ConfigKind| {
+            s.conversation_meta(id).ok().flatten().is_some_and(|c| accounts.get(&c.account_id).is_some_and(|a| a.kind == want))
+        };
+        let mut unread = s.unread_conversations(kind, None)?;
+        if let Some(p) = platform {
+            unread.retain(|u| on_platform(&u.id, p));
+        }
         let mut found: Vec<birdsong_core::UnreadConversation> = vec![];
         let mut missed: Vec<String> = vec![];
         if all {
@@ -616,8 +631,12 @@ impl Commands {
                 })
                 .collect();
             for t in targets {
-                let lookup = builtin::parse_chat_id(t).map_or_else(|| t.clone(), |(_, id)| id.to_string());
+                let parsed = builtin::parse_chat_id(t);
+                let lookup = parsed.map_or_else(|| t.clone(), |(_, id)| id.to_string());
                 let mut matched = s.unread_conversations(kind, Some(std::slice::from_ref(&lookup)))?;
+                if let Some(p) = platform.or(parsed.map(|(k, _)| k)) {
+                    matched.retain(|u| on_platform(&u.id, p));
+                }
                 if matched.is_empty()
                     && let ChatMatch::Found(c, _) = matcher::resolve(t, &cands, true)
                         && let Some(u) = unread.iter().find(|u| u.id == c.id) {
@@ -1051,7 +1070,10 @@ impl Commands {
         let terms = format::search_terms(q);
         let mut hits: Vec<(i64, String)> = vec![];
         let mut errors = vec![];
-        match self.store().and_then(|s| Ok(s.search(q, limit.saturating_mul(3))?)) {
+        // A filter runs after the ranked search, so a narrow one reads more hits.
+        let narrow = want_platform.is_some() || !want_mail || !want_chats;
+        let fetch = if narrow { limit.saturating_mul(3).max(300) } else { limit.saturating_mul(3) };
+        match self.store().and_then(|s| Ok(s.search(q, fetch)?)) {
             Ok(found) => {
                 for h in found {
                     let m = &h.message;

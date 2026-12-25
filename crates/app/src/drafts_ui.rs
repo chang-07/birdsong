@@ -35,11 +35,14 @@ pub fn recipient(item: &OutboxItem) -> String {
 pub fn initials(name: &str) -> String {
     let words: Vec<&str> = name.split(|c: char| c.is_whitespace() || c == '@' || c == '.' || c == ',').filter(|w| !w.is_empty()).collect();
     let pick = |w: &str| w.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    match words.as_slice() {
-        [] => "?".into(),
+    let picked = match words.as_slice() {
+        [] => String::new(),
         [one] => pick(one),
         [first, second, ..] => format!("{}{}", pick(first), pick(second)),
-    }
+    };
+    // Uppercase can grow a letter (ß → SS): keep two characters at most.
+    let picked: String = picked.chars().take(2).collect();
+    if picked.is_empty() { "?".into() } else { picked }
 }
 
 #[cfg(test)]
@@ -71,5 +74,8 @@ mod tests {
         assert_eq!(initials("ana.ruiz@example.com"), "AR");
         assert_eq!(initials("#design-crit"), "D");
         assert_eq!(initials(""), "?");
+        assert_eq!(initials("!!!"), "?");
+        assert_eq!(initials("🎉🎉"), "?");
+        assert_eq!(initials("ß straße"), "SS");
     }
 }

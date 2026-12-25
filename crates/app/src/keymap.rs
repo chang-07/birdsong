@@ -507,7 +507,16 @@ impl KeyBindings {
 pub fn install(model: Entity<Model>, cx: &mut App) {
     let persist = std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_none();
     let overrides = load().unwrap_or_default();
-    cx.set_global(KeyBindings { overrides, bound: BTreeSet::new(), persist });
+    let mut keys = KeyBindings { overrides, bound: BTreeSet::new(), persist };
+    // ⌘, opens Settings now. A binding saved before that keeps ⌘, for its own
+    // action, and Settings gives way instead of firing both.
+    if let Some(d) = S::Settings.default_binding()
+        && !keys.is_custom(S::Settings)
+        && keys.conflict(&d, S::Settings).is_some()
+    {
+        keys.overrides.insert(S::Settings.raw().into(), None);
+    }
+    cx.set_global(keys);
     apply(cx);
     let set_mode = |model: &Entity<Model>, mode: Mode, cx: &mut App| {
         model.update(cx, |m, cx| {

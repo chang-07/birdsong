@@ -145,7 +145,10 @@ impl TeamsConnector {
             let (known, old_title) = {
                 let mut s = self.state.lock();
                 let old = s.chats.insert(chat.id.clone(), chat.clone()).map(|c| c.title(&me.id));
-                (s.synced.get(&chat.id) == Some(&activity), old)
+                // Without a message preview (the fallback list), `activity`
+                // does not move on new messages, so it cannot skip a chat.
+                let comparable = chat.last_message_preview.is_some();
+                (comparable && s.synced.get(&chat.id) == Some(&activity), old)
             };
             let title = chat.title(&me.id);
             if old_title.is_some_and(|t| t != title) {

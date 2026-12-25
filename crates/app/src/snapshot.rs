@@ -43,21 +43,21 @@ pub fn run(dir: PathBuf, window: AnyWindowHandle, ws: Entity<Workspace>, model: 
                 model.update(cx, |m, cx| m.select(&id, cx));
             }
             wait(600).await;
-            for v in crate::pixels::VARIANTS {
-                crate::pixels::set_variant(v);
+            for b in crate::appearance::Backdrop::ALL {
+                cx.update(|cx| cx.set_global(crate::appearance::Appearance { backdrop: b, ..crate::appearance::Appearance::get(cx) }));
                 refresh(cx);
                 wait(250).await;
-                shot(&format!("v-{}-chat", v.name()), cx);
+                shot(&format!("v-{}-chat", b.label().to_lowercase()), cx);
             }
             cx.update(|cx| crate::assistant::new_ask(&model, cx));
             wait(400).await;
             cx.update(|cx| crate::assistant::seed_preview(&model, cx));
             wait(500).await;
-            for v in crate::pixels::VARIANTS {
-                crate::pixels::set_variant(v);
+            for b in crate::appearance::Backdrop::ALL {
+                cx.update(|cx| cx.set_global(crate::appearance::Appearance { backdrop: b, ..crate::appearance::Appearance::get(cx) }));
                 refresh(cx);
                 wait(250).await;
-                shot(&format!("v-{}-agent", v.name()), cx);
+                shot(&format!("v-{}-agent", b.label().to_lowercase()), cx);
             }
             cx.update(|cx| cx.quit());
             return;

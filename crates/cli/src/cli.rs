@@ -17,7 +17,6 @@ pub const USAGE: &str = "usage: birdsong <command>
   mail-reply <account> <uid> [--all] <body...>
   calendar [--days N]
   outbox [--pending]
-  approve <id>
   reject <id>
   mcp                      stdio MCP server (read + draft only; no approve)";
 
@@ -30,7 +29,14 @@ pub fn parse(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
     while let Some(a) = it.next() {
         if let Some(key) = a.strip_prefix("--") {
             let takes = !BOOLEAN_FLAGS.contains(&key) && it.peek().is_some_and(|n| !n.starts_with("--"));
-            let value = if takes { it.next().cloned().unwrap_or_default() } else { "true".to_string() };
+            // A value flag with no value stays empty, not "true" (no subject "true").
+            let value = if takes {
+                it.next().cloned().unwrap_or_default()
+            } else if BOOLEAN_FLAGS.contains(&key) {
+                "true".to_string()
+            } else {
+                String::new()
+            };
             flags.insert(key.to_string(), value);
         } else {
             pos.push(a.clone());
@@ -93,7 +99,7 @@ pub fn dispatch(cmd: &Commands, command: &str, rest: &[String]) -> Res<Outcome> 
             cmd.draft(chat, &joined(1), "cli")?
         }
         "mail-draft" => {
-            let (Some(account), Some(to), Some(subject)) = (pos.first().filter(|_| pos.len() >= 2), flags.get("to"), flags.get("subject")) else {
+            let (Some(account), Some(to), Some(subject)) = (pos.first().filter(|_| pos.len() >= 2), flags.get("to").filter(|v| !v.is_empty()), flags.get("subject").filter(|v| !v.trim().is_empty())) else {
                 return fail("mail-draft needs <account> --to … --subject … <body>");
             };
             cmd.draft_email(Some(account), &list(Some(to)), &list(flags.get("cc")), subject, &joined(1), "cli")?
@@ -149,5 +155,21 @@ pub fn run(argv: &[String]) -> i32 {
             let _ = writeln!(std::io::stderr(), "error: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn a_value_flag_with_no_value_is_empty() {
+        let args: Vec<String> = ["work", "--to", "a@b.co", "body", "--subject"].iter().map(|s| s.to_string()).collect();
+        let (pos, flags) = parse(&args);
+        assert_eq!(pos, ["work", "body"]);
+        assert_eq!(flags.get("to").map(String::as_str), Some("a@b.co"));
+        assert_eq!(flags.get("subject").map(String::as_str), Some(""));
+        let (_, flags) = parse(&["--all".to_string()]);
+        assert_eq!(flags.get("all").map(String::as_str), Some("true"));
     }
 }

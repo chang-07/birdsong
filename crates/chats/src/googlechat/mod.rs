@@ -31,7 +31,7 @@ pub const DEFAULT_BACKFILL: usize = 50;
 const BACKFILL_SPACES: usize = 60;
 const SPACE_PAGES: usize = 5;
 const MESSAGE_PAGE: usize = 200;
-/// Pages read per space per poll; a longer gap finishes on the next polls.
+/// Pages read per space per poll. A longer gap leaves the space unmarked, so the next poll reads on.
 const MESSAGE_PAGES: usize = 5;
 const MEMBER_PAGES: usize = 3;
 const DEFAULT_POLL: Duration = Duration::from_secs(30);
@@ -118,9 +118,11 @@ impl GoogleChatConnector {
             }
             tried += 1;
             match self.sync_space(ctx, space, &self_id).await {
-                Ok(()) => {
+                Ok(true) => {
                     self.state.lock().activity.insert(space.name.clone(), space.last_active_time.clone());
                 }
+                // More is left: leave the space unmarked so the next poll reads on.
+                Ok(false) => {}
                 Err(e) => {
                     let rate_limited = e.downcast_ref::<api::ApiError>().is_some_and(api::ApiError::is_rate_limit);
                     tracing::warn!(space = %space.name, "Google Chat skipped a space: {e:#}");
@@ -162,12 +164,16 @@ impl GoogleChatConnector {
         members
     }
 
-    async fn sync_space(&self, ctx: &Context, space: &Space, self_id: &str) -> anyhow::Result<()> {
+    /// `Ok(false)` when the page cap stopped the read and more messages are left.
+    async fn sync_space(&self, ctx: &Context, space: &Space, self_id: &str) -> anyhow::Result<bool> {
         let key = cursor_key(&space.name);
         let members = self.members(space).await;
-        let messages: Vec<ChatMessage> = match ctx.cursor(&key) {
-            Some(after) => self.api.messages_after(&space.name, &after, MESSAGE_PAGE, MESSAGE_PAGES).await?.items,
-            None => self.api.latest_messages(&space.name, self.backfill).await?,
+        let (messages, complete): (Vec<ChatMessage>, bool) = match ctx.cursor(&key) {
+            Some(after) => {
+                let page = self.api.messages_after(&space.name, &after, MESSAGE_PAGE, MESSAGE_PAGES).await?;
+                (page.items, page.complete)
+            }
+            None => (self.api.latest_messages(&space.name, self.backfill).await?, true),
         };
         let last_read = if messages.is_empty() {
             None
@@ -200,7 +206,7 @@ impl GoogleChatConnector {
         if let Some(newest) = map::newest_time(&messages) {
             ctx.set_cursor(&key, &newest);
         }
-        Ok(())
+        Ok(complete)
     }
 
     /// Stores a message we just sent, so it shows before the next poll.

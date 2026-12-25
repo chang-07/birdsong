@@ -216,9 +216,11 @@ impl SettingsSheet {
                 t,
                 "Open at login",
                 Some("Start Birdsong in the background when you log in, so new messages keep arriving."),
-                switch(t, "s-login", login).on_click(cx.listener(move |_, _, _, cx| {
+                switch(t, "s-login", login).on_click(cx.listener(move |this, _, _, cx| {
                     if let Err(e) = crate::background::set_open_at_login(!login) {
                         tracing::warn!("open at login: {e}");
+                        let msg = format!("Couldn't change open at login: {e}");
+                        this.model.update(cx, |_, cx| cx.emit(crate::model::ModelEvent::Toast(msg)));
                     }
                     cx.notify();
                 })),
@@ -318,6 +320,30 @@ impl SettingsSheet {
                 .child(div().size_full().rounded_full().bg(color))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.accent = ac, cx)))
         }));
+        let backdrops = div().flex().flex_wrap().gap(px(14.)).children(crate::appearance::Backdrop::ALL.into_iter().enumerate().map(|(i, b)| {
+            let on = a.backdrop == b;
+            let sky = std::rc::Rc::new(std::cell::RefCell::new(crate::moonrise::Sky::new()));
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id(("s-backdrop", i))
+                        .w(px(128.))
+                        .h(px(80.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .relative()
+                        .bg(t.page)
+                        .border_2()
+                        .border_color(if on { ring } else { t.border })
+                        .cursor_pointer()
+                        .child(crate::moonrise::background(sky, 14., 0., *t, b))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.backdrop = b, cx))),
+                )
+                .child(label(b.label(), on))
+        }));
         vec![
             group_title(t, "Mode").into_any_element(),
             row(t, "Appearance", Some("System follows macOS and switches with it."), modes).into_any_element(),
@@ -326,7 +352,9 @@ impl SettingsSheet {
             group_title(t, "Light theme").into_any_element(),
             div().py(px(10.)).child(light_tiles).into_any_element(),
             group_title(t, "Accent").into_any_element(),
-            row(t, "Accent color", Some("Used for buttons, the selected conversation and your own messages."), accents).into_any_element(),
+            row(t, "Accent color", Some("Used for buttons, the selected conversation and your own messages."), accents).into_any_element(),            group_title(t, "Background").into_any_element(),
+            div().pt(px(4.)).text_size(px(12.)).text_color(t.text3).child("Shown on the home screen. Chats and the assistant use a quieter version.").into_any_element(),
+            div().py(px(10.)).child(backdrops).into_any_element(),
         ]
     }
 

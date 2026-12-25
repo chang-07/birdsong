@@ -147,17 +147,19 @@ impl Store {
         })
     }
 
-    pub fn delete_stale_auto_drafts(&self) -> Result<usize> {
+    /// Deletes auto-drafts that a newer message made stale. `keep` names a
+    /// draft that is open in an editor: it stays, so typed text is not lost.
+    pub fn delete_stale_auto_drafts(&self, keep: Option<&str>) -> Result<usize> {
         let n = self.write(|c| {
             Ok(c.execute(
                 "DELETE FROM outbox
-                 WHERE created_by = 'auto-draft'
+                 WHERE created_by = 'auto-draft' AND id IS NOT ?1
                    AND (status = 'rejected'
                         OR (status = 'pending'
                             AND EXISTS (SELECT 1 FROM messages m
                                         WHERE m.conversation_id = outbox.conversation_id AND m.sent_at > outbox.created_at
                                           AND (m.outbound = 1 OR outbox.edited_at IS NULL))))",
-                [],
+                [keep],
             )?)
         })?;
         if n > 0 {

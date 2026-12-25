@@ -29,7 +29,6 @@ mod notify;
 mod chat_setup;
 mod onboarding;
 mod palette;
-mod pixels;
 mod prefs;
 mod quill;
 mod settings;

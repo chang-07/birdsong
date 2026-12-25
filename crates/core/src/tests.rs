@@ -230,14 +230,16 @@ fn stale_auto_drafts_are_deleted() {
     let stale = draft(&c1, "auto-draft");
     let fresh = draft(&c2, "auto-draft");
     let manual = draft(&c1, "agent");
-    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 0);
+    assert_eq!(s.delete_stale_auto_drafts(None).unwrap(), 0);
     s.ingest("a", AccountKind::Email, &msg("m3", "t1", now_millis() + 1_000, "nvm")).unwrap();
-    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 1);
+    // A draft open in the editor stays, even when it is stale.
+    assert_eq!(s.delete_stale_auto_drafts(Some(&stale.id)).unwrap(), 0);
+    assert_eq!(s.delete_stale_auto_drafts(None).unwrap(), 1);
     assert!(s.outbox_item(&stale.id).unwrap().is_none());
     assert_eq!(s.outbox_item(&fresh.id).unwrap().unwrap().status, OutboxStatus::Pending);
     assert_eq!(s.outbox_item(&manual.id).unwrap().unwrap().status, OutboxStatus::Pending);
     s.reject_draft(&fresh.id, "user").unwrap();
-    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 1);
+    assert_eq!(s.delete_stale_auto_drafts(None).unwrap(), 1);
     assert!(s.outbox_item(&fresh.id).unwrap().is_none());
 }
 
@@ -264,11 +266,11 @@ fn edited_auto_drafts_survive_new_inbound_but_not_a_reply() {
         .unwrap();
     s.edit_draft(&d.id, "ya friday works", "user").unwrap();
     s.ingest("a", AccountKind::Email, &msg("m2", "t1", now_millis() + 1_000, "also bring snacks")).unwrap();
-    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 0);
+    assert_eq!(s.delete_stale_auto_drafts(None).unwrap(), 0);
     let mut mine = msg("m3", "t1", now_millis() + 2_000, "sent it myself");
     mine.outbound = true;
     s.ingest("a", AccountKind::Email, &mine).unwrap();
-    assert_eq!(s.delete_stale_auto_drafts().unwrap(), 1);
+    assert_eq!(s.delete_stale_auto_drafts(None).unwrap(), 1);
 }
 
 #[test]

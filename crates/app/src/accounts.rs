@@ -606,7 +606,7 @@ pub fn button(
         .child(label.into());
     let d = match kind {
         Kind::Primary => d.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(t.primary).text_color(t.primary_fg),
-        Kind::Danger => d.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(t.destructive).text_color(gpui_kit::white()),
+        Kind::Danger => d.h(px(30.)).px(px(14.)).rounded(px(8.)).bg(t.destructive).text_color(if t.dark { t.page } else { gpui_kit::white() }),
         Kind::Ghost => d
             .h(px(28.))
             .px(px(10.))

@@ -618,7 +618,8 @@ impl Assistant {
         let owner_name = Configuration::load(&paths::config())
             .ok()
             .and_then(|c| c.accounts.into_iter().find_map(|a| a.display_name))
-            .and_then(|n| n.split_whitespace().last().map(str::to_string));
+            // The given name: the first word, as in "Good morning, Chang".
+            .and_then(|n| n.split_whitespace().next().map(str::to_string));
         Self {
             turns: vec![],
             running: false,
@@ -1234,8 +1235,8 @@ pub fn group_label(d: DateTime<Utc>, now: DateTime<Local>) -> &'static str {
     }
 }
 
-fn agent_backdrop(t: &Theme) -> impl IntoElement {
-    crate::pixels::backdrop(crate::pixels::Pattern::Agent, t.page, t.text, if t.dark { 0.12 } else { 0.08 })
+fn agent_backdrop(t: &Theme, cx: &App) -> impl IntoElement {
+    moonrise::ambient(*t, crate::appearance::Appearance::get(cx).backdrop)
 }
 
 pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement {
@@ -1621,7 +1622,7 @@ impl AssistantView {
             .size_full()
             .relative()
             .bg(t.page)
-            .child(moonrise::background(self.sky.clone(), time, energy, t.dark))
+            .child(moonrise::background(self.sky.clone(), time, energy, *t, crate::appearance::Appearance::get(cx).backdrop))
             .child(
                 div()
                     .absolute()
@@ -1656,8 +1657,8 @@ impl AssistantView {
                 .w_full()
                 .flex()
                 .justify_end()
-                .pl(px(120.))
-                .child(div().px(px(18.)).py(px(11.)).rounded(px(22.)).bg(t.muted).text_size(px(15.)).child(turn.text.clone()))
+                .pl(px(96.))
+                .child(crate::components::chat::bubble(t, true, true).child(turn.text.clone()))
                 .into_any_element();
         }
         let expanded = self.expanded.contains(&turn.id);
@@ -1701,11 +1702,16 @@ impl AssistantView {
                 )
             })
             .when(!turn.text.is_empty(), |d| {
+                // The reply sits in an incoming bubble, as a message from a person does.
                 d.child(
-                    TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone())
-                        .text_size(px(15.))
-                        .text_color(color)
-                        .selectable(true),
+                    div().w_full().pr(px(48.)).flex().child(
+                        crate::components::chat::bubble(t, false, true).px(px(14.)).py(px(10.)).min_w_0().child(
+                            TextView::markdown(SharedString::from(format!("turn-{}", turn.id)), turn.text.clone())
+                                .text_size(px(crate::components::chat::TEXT))
+                                .text_color(color)
+                                .selectable(true),
+                        ),
+                    ),
                 )
             })
             .when(!running && !turn.text.is_empty(), |d| {
@@ -1923,7 +1929,7 @@ impl AssistantView {
             .flex()
             .flex_col()
             .bg(t.page)
-            .child(agent_backdrop(t))
+            .child(agent_backdrop(t, cx))
             .child(
                 div().id("assistant-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(
                     div().w_full().flex().justify_center().child(
@@ -1944,22 +1950,15 @@ impl AssistantView {
             )
             .child(
                 div().w_full().flex().justify_center().px(px(24.)).pt(px(8.)).pb(px(22.)).child(
-                    div()
+                    crate::components::chat::composer(t)
                         .w_full()
                         .max_w(px(780.))
-                        .pl(px(20.))
-                        .pr(px(8.))
-                        .py(px(8.))
-                        .rounded(px(28.))
-                        .bg(t.field)
-                        .border_1()
-                        .border_color(t.border)
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(div().flex_1().min_w_0().text_size(px(15.)).child(Textarea::new(&self.followup).appearance(false)))
+                        .pl(px(14.))
+                        .pr(px(5.))
+                        .py(px(4.))
+                        .child(div().flex_1().min_w_0().py(px(5.)).text_size(px(crate::components::chat::TEXT)).child(Textarea::new(&self.followup).appearance(false)))
                         .children(send_all)
-                        .child(self.send_button(t, "followup-send", 38., self.followup.clone(), cx)),
+                        .child(self.send_button(t, "followup-send", crate::components::chat::SEND, self.followup.clone(), cx)),
                 ),
             )
             .into_any_element()
