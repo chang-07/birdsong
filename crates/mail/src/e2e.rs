@@ -569,7 +569,7 @@ async fn sync_idle_mark_read_send_and_resume() {
     let (_, msgs) = store.conversation(&lunch.id).unwrap().unwrap();
     let echo = msgs.iter().find(|m| m.outbound).expect("local echo");
     assert_eq!(echo.body, "See you there.\n.\nBye");
-    assert!(echo.external_id.ends_with("@birdsong.local>"));
+    assert!(echo.external_id.ends_with("@example.test>"), "message id uses the sender domain");
 
     let env = MailEnvelope {
         to: vec!["new@example.test".into()],

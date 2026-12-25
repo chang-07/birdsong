@@ -17,7 +17,7 @@ tracing.workspace = true
 regex.workspace = true
 uuid.workspace = true
 parking_lot.workspace = true
-mail-parser = "0.11"
+mail-parser = { version = "0.11", features = ["full_encoding"] }
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
 tokio-rustls = "0.26"
