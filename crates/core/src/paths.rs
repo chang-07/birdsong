@@ -8,6 +8,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use rusqlite::{Connection, OpenFlags};
 
@@ -28,11 +29,28 @@ fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
-fn override_dir() -> Option<PathBuf> {
-    std::env::var("BIRDSONG_HOME").ok().map(PathBuf::from)
+/// A support folder set by the embedding app at run time. The iPhone app passes
+/// a folder inside its own container here, because iOS apps have no
+/// `~/Library/Application Support/Birdsong` of their own to share.
+static SUPPORT_DIR_OVERRIDE: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+/// Use `dir` as the support folder for the rest of the process. It wins over
+/// `BIRDSONG_HOME` and the platform default. The macOS app and the CLI never
+/// call it; the iPhone app (through `birdsong-mobile`) does, before it opens the store.
+pub fn set_support_dir(dir: PathBuf) {
+    if let Ok(mut slot) = SUPPORT_DIR_OVERRIDE.write() {
+        *slot = Some(dir);
+    }
 }
 
-/// `~/Library/Application Support/Birdsong`, or `BIRDSONG_HOME` when set.
+fn override_dir() -> Option<PathBuf> {
+    let set = SUPPORT_DIR_OVERRIDE.read().ok().and_then(|slot| slot.clone());
+    set.or_else(|| std::env::var("BIRDSONG_HOME").ok().map(PathBuf::from))
+}
+
+/// `~/Library/Application Support/Birdsong`, or `BIRDSONG_HOME` when set, or
+/// the folder given to `set_support_dir`. On iOS the default is the app
+/// container's `Library/Application Support/Birdsong`.
 ///
 /// If the folder has not been moved yet (the first launch after an upgrade has
 /// not run, or the move failed), this is still the old `Omnibox` folder, so a
@@ -126,9 +144,10 @@ pub fn migrate_support_dir(root: &Path) -> DirMigration {
     DirMigration::Moved
 }
 
-/// `migrate_support_dir` on the real data folder. Does nothing under `BIRDSONG_HOME`.
+/// `migrate_support_dir` on the real data folder. Does nothing under `BIRDSONG_HOME`,
+/// after `set_support_dir`, and on iOS (no Omnibox build ever ran there).
 pub fn ensure_migrated() -> DirMigration {
-    if override_dir().is_some() {
+    if cfg!(target_os = "ios") || override_dir().is_some() {
         return DirMigration::Nothing;
     }
     migrate_support_dir(&data_root())

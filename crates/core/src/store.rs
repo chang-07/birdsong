@@ -268,7 +268,9 @@ impl Store {
         Ok(free.saturating_mul(size) >= 8 << 20 && free.saturating_mul(4) >= total)
     }
 
-    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    /// Runs `f` on a reader connection. Public for crates that keep their own
+    /// tables in the same database file (`birdsong-mobile`'s command queue).
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         for r in &self.readers {
             if let Some(c) = r.try_lock() {
                 return f(&c);
@@ -281,7 +283,8 @@ impl Store {
         }
     }
 
-    pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    /// Runs `f` on the single writer connection. Same audience as `read`.
+    pub fn write<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         f(&mut self.writer.lock())
     }
 

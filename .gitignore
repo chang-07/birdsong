@@ -19,3 +19,7 @@ bench-results/
 
 # Release output (scripts/release.sh).
 /dist/
+
+# iPhone FFI build output from scripts/build-ios-ffi.sh. The generated Swift
+# bindings (mobile/ios/Sources/BirdsongCore/) are committed; see crates/mobile/README.md.
+/mobile/ios/Frameworks/
