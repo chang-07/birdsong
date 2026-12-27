@@ -103,6 +103,24 @@ struct CachedResult {
     outcome: CommandOutcome,
 }
 
+/// A command the hub started. It is saved before the command runs and removed when
+/// its result is saved, so after a crash the hub knows which commands may have run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InProgress {
+    device: DeviceId,
+    id: String,
+    /// The command sends something. Running it again could send it twice.
+    sends: bool,
+}
+
+/// The result a phone gets for a send that was running when the Mac stopped.
+pub fn interrupted_send_outcome() -> CommandOutcome {
+    CommandOutcome::Failed {
+        code: CommandError::OutcomeUnknown,
+        message: "Unknown: the Mac stopped while sending this. Check the chat to see if it was sent.".into(),
+    }
+}
+
 /// Everything the hub must keep across restarts. It holds secret keys: store it
 /// with [`HubState::save`] (mode 0600) in the secrets folder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,11 +129,33 @@ pub struct HubState {
     pub devices: Vec<DeviceRecord>,
     #[serde(default)]
     results: VecDeque<CachedResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    in_progress: Vec<InProgress>,
 }
 
 impl HubState {
     pub fn new() -> Result<Self, SyncError> {
-        Ok(Self { identity: Identity::generate()?, devices: Vec::new(), results: VecDeque::new() })
+        Ok(Self { identity: Identity::generate()?, devices: Vec::new(), results: VecDeque::new(), in_progress: Vec::new() })
+    }
+
+    /// Settles commands that were running when the hub last stopped. A send may have
+    /// gone out, so it gets [`interrupted_send_outcome`] and never runs again. Other
+    /// commands (mark read, archive, mute, discard) give the same end state when run
+    /// twice, so they are forgotten and run again when the phone retries.
+    /// Returns how many sends were settled this way.
+    fn recover_interrupted(&mut self, cache: usize) -> usize {
+        let mut settled = 0;
+        for c in std::mem::take(&mut self.in_progress) {
+            if !c.sends || self.results.iter().any(|r| r.device == c.device && r.id == c.id) {
+                continue;
+            }
+            self.results.push_back(CachedResult { device: c.device, id: c.id, outcome: interrupted_send_outcome() });
+            settled += 1;
+        }
+        while self.results.len() > cache.max(1) {
+            self.results.pop_front();
+        }
+        settled
     }
 
     pub fn load_or_create(path: &Path) -> Result<Self, SyncError> {
@@ -333,6 +373,18 @@ impl<T: Transport> Hub<T> {
         config: HubConfig,
     ) -> Result<Self, SyncError> {
         store.enable_change_log()?;
+        let mut state = state;
+        let had_interrupted = !state.in_progress.is_empty();
+        let settled = state.recover_interrupted(config.command_cache);
+        if settled > 0 {
+            tracing::warn!("{settled} phone send(s) were interrupted by the last stop; the phone will be told to check the chat");
+        }
+        if had_interrupted
+            && let Some(p) = &state_path
+            && let Err(e) = state.save(p)
+        {
+            tracing::warn!("could not save sync state: {e}");
+        }
         let (events, _) = broadcast::channel(64);
         Ok(Self {
             store,
@@ -395,6 +447,7 @@ impl<T: Transport> Hub<T> {
         self.state.devices.remove(pos);
         self.sessions.remove(&id);
         self.state.results.retain(|r| r.device != id);
+        self.state.in_progress.retain(|c| c.device != id);
         self.save();
         if let Err(e) = self.transport.revoke_peer(id).await {
             tracing::warn!("transport could not revoke {id:?}: {e}");
@@ -561,7 +614,25 @@ impl<T: Transport> Hub<T> {
             let Some(info) = self.state.devices.iter().find(|d| d.id == from).map(DeviceRecord::info) else {
                 return CommandOutcome::Failed { code: CommandError::Internal, message: "device vanished".into() };
             };
-            self.handler.handle(&info, command).await
+            // Saved before the command runs: if the Mac stops before the result is
+            // saved, the next start knows this command may have run (see
+            // `HubState::recover_interrupted`).
+            let mark = InProgress { device: from, id: id.to_string(), sends };
+            self.state.in_progress.retain(|c| !(c.device == from && c.id == id));
+            self.state.in_progress.push(mark);
+            if let Some(p) = &self.state_path
+                && let Err(e) = self.state.save(p)
+            {
+                // Without the mark a crash could repeat a send; refuse to run it.
+                self.state.in_progress.retain(|c| !(c.device == from && c.id == id));
+                if sends {
+                    tracing::warn!("could not save sync state before a send: {e}");
+                    return CommandOutcome::Failed { code: CommandError::Internal, message: "the Mac could not save its state".into() };
+                }
+            }
+            let outcome = self.handler.handle(&info, command).await;
+            self.state.in_progress.retain(|c| !(c.device == from && c.id == id));
+            outcome
         };
         self.state.results.push_back(CachedResult { device: from, id: id.to_string(), outcome: outcome.clone() });
         while self.state.results.len() > self.config.command_cache {
@@ -903,5 +974,53 @@ fn fit_to_frame(records: &mut [Record]) {
         }
         total = records.iter().map(record_size).sum();
         cap /= 4;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn dev(n: u8) -> DeviceId {
+        DeviceId([n; 16])
+    }
+
+    #[test]
+    fn interrupted_sends_are_settled_and_other_commands_rerun() {
+        let mut s = HubState::new().unwrap();
+        s.in_progress = vec![
+            InProgress { device: dev(1), id: "send".into(), sends: true },
+            InProgress { device: dev(1), id: "read".into(), sends: false },
+        ];
+        // Saved and loaded again, as after a crash.
+        let mut s: HubState = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(s.recover_interrupted(16), 1);
+        assert!(s.in_progress.is_empty());
+        assert_eq!(s.results.len(), 1);
+        let r = s.results.front().unwrap();
+        assert_eq!((r.device, r.id.as_str()), (dev(1), "send"));
+        assert!(matches!(r.outcome, CommandOutcome::Failed { code: CommandError::OutcomeUnknown, .. }));
+        // Nothing is left to settle the second time.
+        assert_eq!(s.recover_interrupted(16), 0);
+    }
+
+    #[test]
+    fn a_send_with_a_saved_result_keeps_it() {
+        let mut s = HubState::new().unwrap();
+        s.results.push_back(CachedResult { device: dev(2), id: "x".into(), outcome: CommandOutcome::Done { detail: None } });
+        s.in_progress.push(InProgress { device: dev(2), id: "x".into(), sends: true });
+        assert_eq!(s.recover_interrupted(16), 0);
+        assert_eq!(s.results.front().unwrap().outcome, CommandOutcome::Done { detail: None });
+    }
+
+    #[test]
+    fn old_state_files_without_the_field_still_load() {
+        let s = HubState::new().unwrap();
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("in_progress");
+        let back: HubState = serde_json::from_value(v).unwrap();
+        assert!(back.in_progress.is_empty());
     }
 }

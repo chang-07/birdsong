@@ -260,9 +260,10 @@ Outcomes:
 {"status":"failed","code":"not_found","message":"no such conversation"}
 ```
 
-Failure codes: `not_found`, `invalid_state`, `unsupported`, `send_failed`, `internal`.
+Failure codes: `not_found`, `invalid_state`, `unsupported`, `send_failed`, `internal`, `outcome_unknown` (the Mac stopped during a send; it may or may not have gone out). Phones should decode unknown codes as a generic failure.
 
 - **Idempotent.** The hub remembers the last 1024 results by (device, command id) in its saved state. A repeated id gets the stored result and the command does not run again.
+- **Crash safe.** Before a command runs, the hub saves an "in progress" mark for it, and removes the mark when it saves the result. If the hub stops between the two (a crash or a force quit), the next start settles each marked command: a `send_message` or `approve_draft` may have gone out, so its stored result becomes `failed` / `outcome_unknown` ("check the chat") and it never runs again. Other commands give the same end state when they run twice, so they run again when the phone retries. If the mark cannot be saved, a send is refused with `internal`.
 - **Retries.** The phone keeps each command until its result arrives. It resends unanswered commands on every `hello` and every 30 seconds.
 - **Stale sends.** `send_message` and `approve_draft` older than 24 hours (by `issued_at`) fail with `invalid_state` instead of sending late.
 - The effect of a command (read state, archive flag, draft status, a new outbound message) reaches the phone through normal change batches.
@@ -360,4 +361,4 @@ Pairing: the hub calls `open_pairing(slot)` when it shows a QR code. The phone c
 - **No short code.** Pairing needs the QR code, or typing the long `BIRDSONG1:` text. A short typed code would need a PAKE (for example SPAKE2) through the relay.
 - **Attachments and email HTML are not synced.** Only metadata.
 - **Calendar events** have a reserved record type but are not sent yet.
-- **Commands are at-least-once until the result is cached.** If the hub crashes after running a command but before saving its result, a retry runs it again.
+- **A send cut off by a crash has an unknown result.** The hub does not send it again (see Commands); the person checks the chat.

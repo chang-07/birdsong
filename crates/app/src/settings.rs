@@ -21,12 +21,22 @@ pub enum Section {
     Assistant,
     Privacy,
     Accounts,
+    IPhone,
     Shortcuts,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 7] = [Section::General, Section::Appearance, Section::Assistant, Section::Privacy, Section::Accounts, Section::Shortcuts, Section::About];
+    pub const ALL: [Section; 8] = [
+        Section::General,
+        Section::Appearance,
+        Section::Assistant,
+        Section::Privacy,
+        Section::Accounts,
+        Section::IPhone,
+        Section::Shortcuts,
+        Section::About,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +45,7 @@ impl Section {
             Section::Assistant => "Assistant",
             Section::Privacy => "Privacy",
             Section::Accounts => "Accounts",
+            Section::IPhone => "iPhone",
             Section::Shortcuts => "Shortcuts",
             Section::About => "About",
         }
@@ -438,7 +449,14 @@ impl SettingsSheet {
                 .text_size(px(12.5))
                 .line_height(relative(1.5))
                 .text_color(t.text2)
-                .child("Birdsong has no server. Your messages are stored on this Mac and go straight between it and each service.")
+                .child("Birdsong has no server for your accounts. Your messages are stored on this Mac and go straight between it and each service.")
+                .into_any_element(),
+            div()
+                .pb(px(12.))
+                .text_size(px(12.5))
+                .line_height(relative(1.5))
+                .text_color(t.text2)
+                .child("If you turn on iPhone sync with On-server sync, the Birdsong relay forwards data between this Mac and your iPhone. The data is end-to-end encrypted, and the relay cannot read it. The relay can see device IDs, data sizes and times. Peer-to-peer can use public relays to set up the connection, and that data is encrypted too.")
                 .into_any_element(),
             group_title(t, "Access").into_any_element(),
             row(
@@ -504,6 +522,254 @@ impl SettingsSheet {
                     close(cx);
                     window.dispatch_action(Box::new(crate::accounts::OpenAccounts), cx);
                 }))
+                .into_any_element(),
+        );
+        out
+    }
+
+    fn render_iphone(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::iphone::{self, Status};
+        use birdsong_core::SyncMode;
+        let v = iphone::view(cx);
+        let on = v.enabled;
+        let mut out = vec![
+            group_title(t, "iPhone sync").into_any_element(),
+            row(
+                t,
+                "Sync with your iPhone",
+                Some("Birdsong on your iPhone gets your recent chats, mail and drafts from this Mac, end-to-end encrypted. Keep this Mac on with Birdsong open."),
+                switch(t, "s-iphone", "Sync with your iPhone", on).on_click(cx.listener(move |_, _, _, cx| {
+                    iphone::set_enabled(!on, cx);
+                    cx.notify();
+                })),
+            )
+            .into_any_element(),
+        ];
+        if let Some(e) = &v.error {
+            out.push(div().pt(px(10.)).text_size(px(12.5)).text_color(t.destructive).child(e.clone()).into_any_element());
+        }
+        if !on {
+            return out;
+        }
+        let (status, color) = match &v.status {
+            Status::Connected => (v.status.label(), t.live),
+            Status::Failed(_) => (v.status.label(), t.destructive),
+            Status::Off => (v.status.label(), t.text3),
+            _ => (v.status.label(), t.amber),
+        };
+        out.push(group_title(t, "Connection").into_any_element());
+        out.push(
+            div()
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(SyncMode::ALL.into_iter().enumerate().map(|(i, m)| {
+                    let selected = v.mode == m;
+                    let el = div()
+                        .id(("s-sync-mode", i))
+                        .flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .p(px(12.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.border })
+                        .when(selected, |d| d.bg(t.selected))
+                        .when(!selected, |d| d.hover(|s| s.bg(t.hover)))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .size(px(14.))
+                                .flex_none()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if selected { t.accent } else { t.text3 })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |d| d.child(div().size(px(7.)).rounded_full().bg(t.accent))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(div().text_size(px(13.5)).text_color(t.text).child(iphone::mode_title(m)))
+                                .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.text3).child(iphone::mode_help(m))),
+                        );
+                    crate::components::focusable(el, t)
+                        .role(Role::RadioButton)
+                        .aria_label(iphone::mode_title(m))
+                        .aria_selected(selected)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if !selected {
+                                iphone::set_mode(m, cx);
+                            }
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element(),
+        );
+        out.push(
+            row(
+                t,
+                "Status",
+                None,
+                div()
+                    .max_w(px(320.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(color)
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(color))
+                    .child(div().min_w_0().child(status)),
+            )
+            .into_any_element(),
+        );
+
+        out.push(group_title(t, "Pair an iPhone").into_any_element());
+        let now = birdsong_core::now_millis();
+        match &v.pairing {
+            None => out.push(
+                row(
+                    t,
+                    "Pair an iPhone",
+                    Some("Shows a QR code to scan with Birdsong on your iPhone."),
+                    small_button(t, "s-pair", "Pair an iPhone", true).on_click(cx.listener(|_, _, _, cx| {
+                        iphone::pair(cx);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+            ),
+            Some(p) => {
+                let expired = now >= p.expires_at;
+                let code: AnyElement = match &p.confirmed {
+                    Some(c) => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(13.5)).text_color(t.text).child(format!("Paired with {}.", c.phone)))
+                        .child(div().text_size(px(12.)).text_color(t.text3).child("Make sure your iPhone shows this code:"))
+                        .child(
+                            div()
+                                .text_size(px(28.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .id("s-sas")
+                                .role(Role::Group)
+                                .aria_label(format!("Confirmation code {}", c.code))
+                                .child(c.code.clone()),
+                        )
+                        .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.text3).child("If the codes are not the same, remove this iPhone below and pair again."))
+                        .into_any_element(),
+                    None => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(div().text_size(px(13.5)).text_color(t.text).child("Open Birdsong on your iPhone and scan this code."))
+                        .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.text3).child("After the scan, both devices show the same 6-digit confirmation code."))
+                        .child(div().text_size(px(12.)).text_color(if expired { t.destructive } else { t.text3 }).child(iphone::expiry_label(now, p.expires_at)))
+                        .into_any_element(),
+                };
+                out.push(
+                    div()
+                        .py(px(12.))
+                        .flex()
+                        .gap(px(20.))
+                        .items_start()
+                        .border_b_1()
+                        .border_color(t.divider)
+                        .child(
+                            div()
+                                .flex_none()
+                                .p(px(8.))
+                                .rounded(px(10.))
+                                .bg(gpui_kit::white())
+                                .border_1()
+                                .border_color(t.border)
+                                .id("s-qr")
+                                .role(Role::Group)
+                                .aria_label("Pairing QR code")
+                                .child(img(p.qr.clone()).size(px(184.)).when(expired || p.confirmed.is_some(), |i| i.opacity(0.25))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.))
+                                .child(code)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.))
+                                        .when(expired || p.confirmed.is_some(), |d| {
+                                            d.child(small_button(t, "s-pair-again", "New code", false).on_click(cx.listener(|_, _, _, cx| {
+                                                crate::iphone::pair(cx);
+                                                cx.notify();
+                                            })))
+                                        })
+                                        .child(small_button(t, "s-pair-done", if p.confirmed.is_some() { "Done" } else { "Cancel" }, p.confirmed.is_some()).on_click(cx.listener(
+                                            |_, _, _, cx| {
+                                                crate::iphone::close_pairing(cx);
+                                                cx.notify();
+                                            },
+                                        ))),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        out.push(group_title(t, "Paired iPhones").into_any_element());
+        if v.phones.is_empty() {
+            out.push(div().py(px(12.)).text_size(px(13.)).text_color(t.text3).child("No iPhone is paired yet.").into_any_element());
+        }
+        for (i, p) in v.phones.iter().enumerate() {
+            let id = p.id;
+            out.push(
+                div()
+                    .id(("s-phone", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(t.divider)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(div().truncate().text_size(px(13.5)).text_color(t.text).child(p.name.clone()))
+                            .child(div().text_size(px(12.)).text_color(t.text3).child(iphone::phone_detail(now, p))),
+                    )
+                    .child(small_button(t, ("s-phone-remove", i), "Remove", false).aria_label(format!("Remove {}", p.name)).on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            crate::iphone::remove(id, cx);
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element(),
+            );
+        }
+        out.push(
+            div()
+                .pt(px(10.))
+                .text_size(px(12.))
+                .line_height(relative(1.4))
+                .text_color(t.text3)
+                .child("Remove an iPhone to stop it at once. It deletes its copy of your messages the next time it connects.")
                 .into_any_element(),
         );
         out
@@ -611,6 +877,7 @@ impl Render for SettingsSheet {
             Section::Assistant => self.render_assistant(&t, cx),
             Section::Privacy => self.render_privacy(&t, cx),
             Section::Accounts => self.render_accounts(&t, cx),
+            Section::IPhone => self.render_iphone(&t, cx),
             Section::Shortcuts => self.render_shortcuts(&t, cx),
             Section::About => self.render_about(&t, cx),
         };
