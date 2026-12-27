@@ -1182,7 +1182,7 @@ pub(crate) fn decode_list(json: &str) -> Vec<String> {
     serde_json::from_str(json).unwrap_or_default()
 }
 
-fn conversation_row(r: &Row) -> rusqlite::Result<Conversation> {
+pub(crate) fn conversation_row(r: &Row) -> rusqlite::Result<Conversation> {
     Ok(Conversation {
         id: r.get("id")?,
         account_id: r.get("account_id")?,
@@ -1245,7 +1245,7 @@ fn decode_attachments(json: &str) -> Vec<Attachment> {
     if json == "[]" { Vec::new() } else { serde_json::from_str(json).unwrap_or_default() }
 }
 
-fn message_row(r: &Row) -> rusqlite::Result<Message> {
+pub(crate) fn message_row(r: &Row) -> rusqlite::Result<Message> {
     let attachments: String = r.get("attachments")?;
     let reactions: Option<String> = r.get("reactions")?;
     Ok(Message {

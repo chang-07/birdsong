@@ -41,6 +41,8 @@ Birdsong is a Rust workspace (`crates/*`) with a GPUI macOS app and a command-li
 - **The universal build has only been compiled, not run, on an Intel Mac.**
 - **Secrets are files, not Keychain items.** They are in `secrets/` with mode 0600. The CLI can still read an older Keychain entry and copies it into the files.
 
+- **Mobile sync is a library only.** `crates/sync` (pairing, encrypted frames, snapshot and incremental replication, phone commands, in-memory and relay transports) and `crates/relay` (the relay server) are built and tested, but the Mac app does not start a hub yet and there is no iPhone app. The store's change log (`crates/core/src/changes.rs`) is off until a hub turns it on. The P2P (iroh) transport is not written yet. See [sync-protocol.md](sync-protocol.md) and [relay.md](relay.md).
+
 ## Not planned here
 
 `docs/agent-spec.md` is the original Swift-era design note. Its architecture sketch (`OmniboxKit`, `omnibox-mcp`, `omniboxd`) no longer matches the code; the outbox and safety sections still describe the intent.

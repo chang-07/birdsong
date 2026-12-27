@@ -1,0 +1,363 @@
+# Birdsong sync protocol (version 1)
+
+This document describes how the Birdsong Mac app (the **hub**) and paired phones exchange data. The code is in `crates/sync` (`birdsong-sync`). The relay server is in `crates/relay`; [relay.md](relay.md) covers how to run it.
+
+## Goals and roles
+
+- The Mac is the hub. It reads every source (mail, iMessage, Matrix and the rest) into its store.
+- A phone keeps a **replica**: a recent window of conversations, messages, drafts and accounts. It sends **commands** back to the hub: send a message, approve or discard a draft, mark read, archive, mute. In version 1 the phone never talks to chat services directly.
+- Everything between devices is end-to-end encrypted. A relay or a network path carries only sealed frames. It does not learn message content, names, contacts, conversation titles or which conversation a frame is about.
+- One hub can have several phones. Each phone can be revoked on its own.
+
+The stack, from the bottom:
+
+| Layer | What it does | Code |
+| --- | --- | --- |
+| Transport | Moves opaque frames between device ids. Relay (WebSocket) or P2P. | `transport/` |
+| Frame | Seals one payload for one peer: header, padding, XChaCha20-Poly1305. | `frame.rs` |
+| Link | Per-pair keys and replay protection (`SecureChannel`). | `frame.rs`, `pairing.rs` |
+| Sync messages | Hello, batches, acks, commands, results. JSON. | `protocol.rs` |
+| Hub / replica | Change feed, snapshots, flow control, command handling. | `hub.rs`, `replica.rs` |
+
+## Keys and identities
+
+Every device has a long-term **identity**, made on first use and never sent anywhere:
+
+- an Ed25519 key pair (`sign`): signs pairing transcripts and relay logins;
+- an X25519 key pair (`dh`): static Diffie-Hellman at pairing time.
+
+The **device id** is the first 16 bytes of `SHA-256("birdsong-device-id" || ed25519_public_key)`. A relay checks that an id matches its key, so nobody can use an id without the key.
+
+The hub keeps its identity and paired devices in a JSON file with mode 0600 (`HubState::save`, intended for the Birdsong `secrets/` folder). A phone keeps its identity and its link to the hub in the Keychain or a 0600 file (`PhoneState`).
+
+Primitives (all from the RustCrypto and dalek projects): Ed25519 (`ed25519-dalek`, strict verification), X25519 (`x25519-dalek`, low-order points refused), HKDF-SHA256 (`hkdf`, `sha2`), XChaCha20-Poly1305 (`chacha20poly1305`), OS randomness (`getrandom`).
+
+## Pairing
+
+### The offer (QR code)
+
+The hub makes a `PairingOffer`:
+
+| Field | Size | Meaning |
+| --- | --- | --- |
+| version | 1 byte | `1` |
+| pairing_id | 16 bytes | random |
+| secret | 32 bytes | random, one-time |
+| hub sign key | 32 bytes | Ed25519 public key |
+| hub dh key | 32 bytes | X25519 public key |
+| expires_at | 8 bytes, BE | unix seconds (default: 10 minutes) |
+| relay_url | u16 BE length + UTF-8 | for example `wss://relay.trybirdsong.org`; empty for none |
+| p2p_hint | u16 BE length + UTF-8 | opaque hint for a P2P transport (for example an iroh ticket); empty for none |
+| hub_name | u16 BE length + UTF-8 | shown on the phone |
+
+The QR payload is `BIRDSONG1:` followed by the RFC 4648 base32 (no padding) of those bytes. Upper-case base32 fits the QR alphanumeric mode. Decoders accept lower case, spaces and dashes, so the same text can be typed.
+
+The offer contains the secret. The hub shows it on its own screen only and never sends it to the relay.
+
+### Derived values
+
+All HKDF calls use SHA-256, `salt = pairing_id`, `ikm = secret`:
+
+| Name | info string | Use |
+| --- | --- | --- |
+| relay token | `birdsong/pair/v1/relay-token` | proves knowledge of the offer to the relay |
+| request key | `birdsong/pair/v1/request` | seals the pair request |
+| accept key | `birdsong/pair/v1/accept` | seals the pair accept |
+
+The hub registers `SHA-256(relay token)` with the relay (`Transport::open_pairing`). The relay cannot derive the token or the keys from it.
+
+### Exchange
+
+```
+phone                                   relay                                   hub
+  | scan QR                                                                       |
+  |-- PairPost(token, PairRequest frame) -->| SHA-256(token) matches open slot     |
+  |                                         |-- frame ---------------------------->|
+  |                                         |                verify, register device
+  |                                         |<-- Grant(phone) ---------------------|
+  |<-------------------------------------------- PairAccept frame -----------------|
+  | verify hub signature, derive link keys                                         |
+```
+
+`transcript = SHA-256("birdsong/pair/v1" || pairing_id || hub_sign || hub_dh || phone_sign || phone_dh)`
+
+**PairRequest** (frame kind 1, sealed with the request key, sender = phone, recipient = hub). JSON:
+
+```json
+{"proto":1,"device":{"sign":"<b64url>","dh":"<b64url>"},"device_name":"Chang's iPhone","platform":"ios","signature":"<b64url>"}
+```
+
+`signature` is the phone's Ed25519 signature over `transcript || "request"`.
+
+The hub accepts it when the offer is open and not expired, the device id in the header matches the `sign` key, the signature verifies, and no other device has used this offer. A retry from the same device gets the same answer. An offer accepts at most 5 requests.
+
+**PairAccept** (frame kind 2, sealed with the accept key, sender = hub, recipient = phone). JSON:
+
+```json
+{"proto":1,"hub_name":"Chang's Mac","signature":"<b64url>"}
+```
+
+`signature` is the hub's Ed25519 signature over `transcript || "accept"`. The phone checks it with the hub key from the QR code. This stops anyone who only knows the secret (for example someone who photographed the QR code) from posing as the hub.
+
+### Link keys
+
+```
+root          = HKDF(salt = transcript, ikm = X25519(hub_dh, phone_dh) || secret, info = "birdsong/pair/v1/root")
+hub→device    = HKDF(salt = transcript, ikm = root, info = "birdsong/pair/v1/hub->device")
+device→hub    = HKDF(salt = transcript, ikm = root, info = "birdsong/pair/v1/device->hub")
+sas           = first 4 bytes of HKDF(salt = transcript, ikm = root, info = "birdsong/pair/v1/sas"), BE u32 mod 10^6
+```
+
+Both screens can show the 6-digit `sas` (as `123 456`). If they differ, someone else paired: revoke the device. After pairing, both sides drop the secret.
+
+Every phone has its own link keys with the hub. There is no key shared by all phones: a revoked phone cannot read traffic to the others, and revocation needs no key rotation.
+
+## Frames
+
+Every transport carries the same sealed frame:
+
+```
+offset size  field
+0      1     version          1
+1      1     kind             1 = pair request, 2 = pair accept, 3 = data
+2      16    sender           device id
+18     16    recipient        device id
+34     8     counter          u64 big-endian
+42     24    nonce            random
+66     ..    ciphertext||tag  XChaCha20-Poly1305 of the padded plaintext, AAD = bytes 0..66
+```
+
+- The header is authenticated (it is the AEAD associated data) but not secret. A relay reads `sender` and `recipient` to route.
+- Plaintext is `u32 BE payload length || payload || zero bytes`, padded to 256 bytes, then the next power of two up to 64 KiB, then whole 64 KiB steps. The relay sees only this padded size.
+- A frame is at most 1 MiB (`MAX_FRAME_LEN`), header and tag included.
+- Data frames use the link key for their direction. Nonces are random (24 bytes), so a lost counter can never repeat a nonce.
+
+### Counters and replay
+
+The sender's counter is `max(previous + 1, unix time in microseconds)`. It always moves forward, even if a device loses its saved counter.
+
+The receiver accepts each counter once. It remembers the last 512 counters it accepted. It refuses a counter it has seen, and any counter at or below the lowest one it remembers. After a restart it refuses everything at or below the highest counter it saved. Frames dropped this way are recovered by the sync layer (see Recovery).
+
+A receiver also refuses data frames whose sender or recipient is not the link it holds. Frames from a device the hub does not know (never paired, or revoked) are dropped.
+
+## Sync messages
+
+Data-frame payloads are JSON objects with a `"type"` field. Receivers ignore unknown fields. Unknown message types decode as `unknown` and are ignored. Unknown command names decode as `unknown` and are answered with `unsupported`.
+
+### Phone → hub
+
+| type | fields | meaning |
+| --- | --- | --- |
+| `hello` | `proto`, `min_proto`, `session`, `cursor` (or null), `policy` | Sent on every connect and after a gap. "This is what I have." `session` is a new random u64 each time. |
+| `ack` | `id` | Batch `id` (and all before it) is applied. |
+| `command` | `id`, `issued_at`, `command` | Run a command. `id` is chosen by the phone (UUID). |
+| `ping` | `nonce` | Liveness. |
+
+### Hub → phone
+
+| type | fields | meaning |
+| --- | --- | --- |
+| `batch` | `id`, `session`, `kind`, `records`, `cursor` | Records to apply, and the cursor the replica reaches. `session` echoes the `hello` it answers. |
+| `command_result` | `id`, `outcome` | Result of a command. Sent again for a repeated `id`. |
+| `revoked` | | This phone was unpaired. Wipe the replica and the link. |
+| `error` | `code`, `message` | For example `unsupported_version`. |
+| `pong` | `nonce` | |
+
+### Cursors and the change feed
+
+The hub's store keeps a **change log** (`crates/core/src/changes.rs`). While sync is on, SQLite triggers add a row for every insert, update and delete of accounts, conversations, messages and outbox drafts. A message change also marks its conversation (its unread count changed). The log keeps one row per entity: a new change replaces the row with a higher `seq`. Because the triggers are in the database, writes from the app, the CLI and `birdsong mcp` are all logged.
+
+A **cursor** is `{"epoch": "<id>", "seq": <n>}`:
+
+- `epoch` changes each time the log is turned on. A cursor from another epoch is void.
+- `floor`: rows with `seq <= floor` were compacted away. A cursor below the floor is void.
+
+The hub compacts the log up to the lowest cursor that every active phone has acknowledged. Phones not seen for 30 days do not hold compaction back; they get a snapshot when they return.
+
+### Hello and resume
+
+On `hello` the hub checks the version range (see Versioning), then:
+
+- if `cursor` has the current epoch and `floor <= seq <= latest`, it sends **changes** after `seq`;
+- otherwise it sends a **snapshot**.
+
+If nothing changed, the hub still sends one empty changes batch, so the phone knows it is up to date.
+
+### Batches
+
+`kind` is one of:
+
+```json
+{"mode":"snapshot","snapshot":17,"part":0,"last":false}
+{"mode":"changes","from":{"epoch":"…","seq":120}}
+```
+
+**Snapshot.** Part 0 starts a new snapshot. Parts arrive in order. Snapshot records replace what the replica holds, whatever their `seq`. On the `last` part the replica drops every entity this snapshot did not name and sets its cursor to the batch cursor. A snapshot covers: all accounts; pending, approved and failed drafts plus drafts newer than the policy cutoff; the most recently active conversations (up to `max_conversations`) with activity after the cutoff, each with its newest messages (up to `max_messages_per_conversation`) after the cutoff. Snapshot records carry the log's latest `seq` at the start of the snapshot. Changes made during the snapshot follow as change batches.
+
+**Changes.** The replica applies a changes batch only if its cursor equals `from`. It applies each record unless it already holds a newer `seq` for that entity. Then it sets its cursor to the batch cursor.
+
+A replica should apply each batch atomically (one database transaction), so a crash never leaves half a batch.
+
+### Records
+
+```json
+{"op":"upsert","seq":131,"entity":{"entity":"message","id":"…","conversation_id":"…", …}}
+{"op":"delete","seq":132,"kind":"message","id":"…"}
+```
+
+Entity types (`entity` field): `account`, `conversation`, `message`, `draft`, and `event` (reserved for calendar events; version 1 hubs do not send it yet). Field lists are in `protocol.rs`. Message records carry attachment **metadata** only (file name, MIME type, size); attachment content and email HTML are not synced in version 1. Bodies are cut to the policy's `max_body_bytes` on a character boundary, and `truncated` is set.
+
+A message older than the phone's cutoff is skipped in changes. Deletes are always sent.
+
+### Replica policy
+
+The phone sends its policy in `hello`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `max_age_days` | 30 | Leave out messages older than this. |
+| `max_messages_per_conversation` | 200 | Newest messages per conversation. |
+| `max_conversations` | 500 | Most recently active conversations in a snapshot. |
+| `max_body_bytes` | 16384 | Cut longer bodies. |
+| `include_drafts` | true | Send outbox drafts. |
+
+The phone also trims its own replica with the same policy after each snapshot and every hour (`ReplicaStore::compact`).
+
+### Flow control
+
+The hub keeps at most 4 unacknowledged batches per phone and aims for at most 192 KiB of records per batch. One conversation always goes into one batch; if its messages would not fit in a frame, bodies are shortened further. The phone acks each batch it applies. When the phone stops acking (it went offline), the hub stops sending. If the oldest unacknowledged batch is older than 60 seconds, the hub rewinds to the phone's last acknowledged cursor.
+
+Batch ids are unique per hub and grow over time. The phone uses them only in `ack`.
+
+### Recovery
+
+The transport may lose, repeat or reorder frames. The protocol recovers this way:
+
+- The phone ignores batches whose `session` is not the one of its latest `hello`: they answer an older `hello`.
+- A batch of the current session that does not fit (a changes batch whose `from` is not the replica's cursor, or a snapshot part out of order) is not applied. The phone sends a new `hello` with a new session, so the rest of the old session's batches are ignored and one gap causes one `hello`.
+- The phone sends `hello` on every reconnect.
+- Repeated frames are dropped by replay protection; a repeated batch would be ignored anyway.
+
+### Commands
+
+```json
+{"type":"command","id":"6f1c…","issued_at":1766800000000,"command":{"cmd":"mark_read","conversation_id":"…","read":true}}
+```
+
+| cmd | fields | hub action |
+| --- | --- | --- |
+| `send_message` | `conversation_id`, `body` | Queues a draft with `created_by = "phone:<name>"` and sends it. The person typed it, so there is no separate approval step. |
+| `approve_draft` | `draft_id`, `edited_body` (optional) | Edits the pending draft if asked, then sends it. |
+| `discard_draft` | `draft_id` | Rejects the pending draft. |
+| `mark_read` | `conversation_id`, `read` | |
+| `archive` | `conversation_id`, `archived` | |
+| `mute` | `conversation_id`, `muted` | |
+
+Outcomes:
+
+```json
+{"status":"done","detail":"<optional>"}
+{"status":"failed","code":"not_found","message":"no such conversation"}
+```
+
+Failure codes: `not_found`, `invalid_state`, `unsupported`, `send_failed`, `internal`.
+
+- **Idempotent.** The hub remembers the last 1024 results by (device, command id) in its saved state. A repeated id gets the stored result and the command does not run again.
+- **Retries.** The phone keeps each command until its result arrives. It resends unanswered commands on every `hello` and every 30 seconds.
+- **Stale sends.** `send_message` and `approve_draft` older than 24 hours (by `issued_at`) fail with `invalid_state` instead of sending late.
+- The effect of a command (read state, archive flag, draft status, a new outbound message) reaches the phone through normal change batches.
+
+The hub runs commands through the `CommandHandler` trait. `StoreCommandHandler` changes the store directly and sends through a `Dispatcher` that the app supplies. Without a dispatcher, `send_message` and `approve_draft` answer `unsupported` and queue nothing. The app should wrap the handler so that `mark_read` also sends read receipts through the connector, as the app does for its own mark-read.
+
+### Revocation
+
+`Hub::revoke(device)`:
+
+1. sends `revoked` to the phone (best effort; a relay keeps it in the phone's mailbox);
+2. forgets the device's keys and cached command results;
+3. calls `Transport::revoke_peer`, which removes the relay grant and deletes frames waiting for the hub from that phone.
+
+After that, frames from the phone fail at the relay (not authorized) and, if delivered anyway, at the hub (unknown device). A phone that receives `revoked` wipes its replica and its link.
+
+## Versioning
+
+- **Frame version** (header byte 0) changes only if the frame layout changes. Receivers drop unknown versions.
+- **Sync protocol version** (`PROTOCOL_VERSION`, now 1; `MIN_PROTOCOL_VERSION`, now 1). The phone sends `proto` (the newest it speaks) and `min_proto` (the oldest). The hub answers `error` / `unsupported_version` if the ranges do not overlap. The pair request and pair accept also carry `proto`.
+- **Offer version** is the first byte of the QR payload (`BIRDSONG1:` prefix).
+- **Relay protocol version** (`RELAY_PROTOCOL`, now 1) is in the relay's challenge and the client's auth.
+- Adding optional fields, message types, command names or entity types does not need a version bump: older peers ignore them. Changing the meaning of an existing field does.
+
+## The Transport trait (for transport implementers)
+
+```rust
+#[async_trait]
+pub trait Transport: Send + Sync + 'static {
+    fn local_id(&self) -> DeviceId;
+    async fn send(&self, to: DeviceId, frame: Vec<u8>) -> Result<(), TransportError>;
+    async fn recv(&self) -> Option<Inbound>;                 // Inbound { from: DeviceId, frame: Vec<u8> }
+    fn subscribe(&self) -> broadcast::Receiver<TransportEvent>;
+    fn state(&self) -> ConnectionState;                      // Connecting | Connected | Disconnected | Closed
+
+    // Defaults are no-ops (or plain send) for transports that need nothing more:
+    async fn authorize_peer(&self, peer: DeviceId) -> Result<(), TransportError>;
+    async fn revoke_peer(&self, peer: DeviceId) -> Result<(), TransportError>;
+    async fn open_pairing(&self, slot: &PairingSlot) -> Result<(), TransportError>;
+    async fn send_pairing(&self, to: DeviceId, slot: &PairingSlot, frame: Vec<u8>) -> Result<(), TransportError>;
+    async fn register_push_token(&self, token: &str) -> Result<(), TransportError>;
+
+    async fn close(&self);
+}
+```
+
+`TransportEvent` is `State(ConnectionState)`, `Rejected { to, reason }`, `PeerOnline(id)` or `PeerOffline(id)`. `TransportError` is `NotConnected`, `Closed`, `TooLarge`, `Backpressure`, `Rejected(reason)` or `Other(reason)`.
+
+### Contract
+
+A transport is a dumb, best-effort pipe for sealed frames. It never sees plaintext and needs no keys beyond its own identity.
+
+A transport **may**:
+
+- lose frames;
+- deliver a frame more than once;
+- deliver frames out of order.
+
+A transport **must**:
+
+1. carry each frame of up to 1 MiB unchanged, as an opaque byte string;
+2. give the sender's `DeviceId` with each inbound frame (it may read it from the frame header with `FrameHeader::parse`; the receiver checks it against the AEAD anyway);
+3. deliver a frame only to the device named as its recipient;
+4. emit `State(Connected)` each time frames can flow again after a break, and `State(Disconnected)` when they cannot. The phone sends `hello` on `Connected`, so a missing event means a phone that does not resume;
+5. return quickly from `send`. `Ok` means "accepted for delivery". Return `NotConnected` or `Backpressure` instead of blocking for a long time. A failed send is treated as a lost frame;
+6. let one task call `recv` while other tasks call `send` (all methods take `&self`);
+7. after `revoke_peer(p)`, stop carrying frames between this device and `p`;
+8. after `authorize_peer(p)`, carry frames between this device and `p` in both directions;
+9. never log frame bytes, push tokens or full device ids.
+
+Pairing: the hub calls `open_pairing(slot)` when it shows a QR code. The phone calls `send_pairing(hub, slot, frame)` to deliver its pair request before it is authorized. The hub then calls `authorize_peer(phone)` and sends the pair accept with plain `send`. A transport with no access control can ignore the slot and forward the frame.
+
+### Notes for a P2P (iroh) transport
+
+- **Identity.** iroh node keys are Ed25519 keys. Use `Identity::ed25519_secret()` as the iroh secret key. Then the iroh `NodeId` is the device's public signing key, and `DeviceId::from_sign_key(node_id_bytes)` gives the device id. The hub learns each phone's signing key at pairing (`DeviceRecord::public.sign`); the phone has the hub's from the QR code (`PairingOffer::hub.sign`). No extra key exchange is needed.
+- **Pairing hint.** Put the hub's iroh node ticket or relay URL in `PairingOffer::p2p_hint` when calling `Hub::start_pairing`. The phone reads it from the scanned offer and dials the hub.
+- **Access control.** Keep an allow-list of node ids: add on `authorize_peer`, remove on `revoke_peer`. Accept a connection from an unknown node only to receive one pair-request frame (kind 1), and only while a pairing slot is open.
+- **Framing.** On an iroh stream, send each frame with a length prefix (for example u32 BE). One bidirectional stream per peer is enough; reopen it on failure. Frames over 1 MiB are a protocol error.
+- **State events.** Emit `Connected` when a path to at least one paired peer is up (or, for the hub, when the endpoint is listening), and `PeerOnline` / `PeerOffline` per peer.
+- **No store and forward.** A direct link cannot deliver to a sleeping phone. That is fine: the phone sends `hello` when it reconnects and the hub resumes from its cursor. Commands the phone sends while the hub is offline are retried by the phone. A transport may combine P2P and the relay (try direct, fall back to the relay); replay protection and the cursor checks make duplicates harmless.
+
+## What a relay or network observer can see
+
+| Visible | Not visible |
+| --- | --- |
+| Device ids, and which devices are paired with each other | Names of people, devices, accounts or conversations |
+| Frame count, padded size and time | Message text, subjects, contacts, attachments |
+| IP addresses of connecting devices | Which conversation or command a frame carries |
+| APNs push token, if the phone registers one | Keys (link keys never leave the devices) |
+| `SHA-256` of a pairing token, then the token itself | The pairing secret or anything derived from it except the token |
+
+## Known limits (version 1)
+
+- **No forward secrecy after pairing.** Link keys are static. Someone who steals a device's saved state can read frames to that device that they recorded earlier. A future version can add a ratchet or periodic re-keying.
+- **No short code.** Pairing needs the QR code, or typing the long `BIRDSONG1:` text. A short typed code would need a PAKE (for example SPAKE2) through the relay.
+- **Attachments and email HTML are not synced.** Only metadata.
+- **Calendar events** have a reserved record type but are not sent yet.
+- **Commands are at-least-once until the result is cached.** If the hub crashes after running a command but before saving its result, a retry runs it again.

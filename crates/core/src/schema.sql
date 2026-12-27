@@ -134,3 +134,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
   action TEXT NOT NULL,
   detail TEXT
 );
+
+-- Change feed for device sync (see changes.rs). One row per changed entity; the
+-- triggers that fill it are created only while sync is on.
+CREATE TABLE IF NOT EXISTS change_log (
+  seq       INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind      TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  deleted   INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (kind, entity_id)
+);

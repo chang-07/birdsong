@@ -168,6 +168,8 @@ iMessage, WhatsApp and Apple Mail are read from the files those apps keep on you
 | `crates/local` | iMessage, WhatsApp (local), contacts, calendar, demo accounts. |
 | `crates/chats` | Telegram, Slack, Microsoft Teams and Google Chat connectors (Beta). |
 | `crates/cli` | The `birdsong` command and MCP server. |
+| `crates/sync` | End-to-end encrypted sync with paired phones: pairing, protocol, transports ([docs/sync-protocol.md](docs/sync-protocol.md)). Not wired into the app yet. |
+| `crates/relay` | The store-and-forward relay server for on-server sync ([docs/relay.md](docs/relay.md)). |
 | `crates/app` | The GPUI app. |
 
 ## Upgrading from the Omnibox build

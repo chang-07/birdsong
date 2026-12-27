@@ -1,0 +1,37 @@
+[package]
+name = "birdsong-relay"
+description = "Store-and-forward relay for Birdsong's end-to-end encrypted device sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "birdsong-relay"
+path = "src/main.rs"
+
+[dependencies]
+birdsong-sync = { path = "../sync", default-features = false }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+async-trait.workspace = true
+tracing.workspace = true
+hex.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+birdsong-sync = { path = "../sync" }
+birdsong-core.workspace = true
+tokio-tungstenite = "0.26"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tempfile = "3"
+
+[lints]
+workspace = true

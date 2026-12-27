@@ -1,0 +1,6 @@
+/target/
+/target-qa/
+/out/
+/.git/
+/Vendor/matrix-rust-sdk/
+*.app
