@@ -20,7 +20,7 @@ use birdsong_sync::transport::p2p::{IrohConfig, RelayChoice};
 use birdsong_sync::transport::relay::{DEFAULT_RELAY_URL, RelayConfig};
 use birdsong_sync::transport::{TransportOptions, hub_transport};
 use birdsong_sync::{ConnectionState, DeviceId, Identity, PairingOffer, Transport, TransportEvent, TransportMode};
-use gpui_kit::{App, Global, Image, ImageFormat};
+use gpui_kit::{App, Global};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -229,7 +229,7 @@ pub struct Confirmation {
 
 #[derive(Clone)]
 pub struct Pairing {
-    pub qr: Arc<Image>,
+    pub qr: Arc<QrMatrix>,
     pub expires_at: Millis,
     pub confirmed: Option<Confirmation>,
 }
@@ -288,33 +288,30 @@ pub fn expiry_label(now: Millis, expires_at: Millis) -> String {
 
 /// The QR code for `text` as a PNG: black modules on white, 8 pixels per module,
 /// with the standard 4-module quiet zone.
-pub fn qr_png(text: &str) -> Option<Vec<u8>> {
-    const SCALE: u32 = 8;
-    const QUIET: u32 = 4;
+/// The pairing QR code as a grid of modules, without the quiet zone (the view
+/// draws the white margin). It is painted as quads, not loaded as an image:
+/// images load in the background, so the code showed as a blank tile at first.
+#[derive(Debug, PartialEq, Eq)]
+pub struct QrMatrix {
+    pub size: usize,
+    pub dark: Vec<bool>,
+}
+
+impl QrMatrix {
+    pub fn is_dark(&self, x: usize, y: usize) -> bool {
+        x < self.size && self.dark.get(y * self.size + x).copied().unwrap_or(false)
+    }
+}
+
+pub fn qr_matrix(text: &str) -> Option<QrMatrix> {
     let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M).ok()?;
-    let modules = u32::try_from(code.width()).ok()?;
-    let colors = code.to_colors();
-    let side = (modules + 2 * QUIET) * SCALE;
-    let img = image::GrayImage::from_fn(side, side, |x, y| {
-        let (mx, my) = ((x / SCALE).checked_sub(QUIET), (y / SCALE).checked_sub(QUIET));
-        let dark = match (mx, my) {
-            (Some(mx), Some(my)) if mx < modules && my < modules => {
-                let i = usize::try_from(my * modules + mx).unwrap_or(usize::MAX);
-                colors.get(i).is_some_and(|c| *c == qrcode::Color::Dark)
-            }
-            _ => false,
-        };
-        image::Luma([if dark { 0 } else { 255 }])
-    });
-    let mut out = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageLuma8(img).write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    Some(QrMatrix { size: code.width(), dark: code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect() })
 }
 
 fn pairing_for(offer: &PairingOffer) -> Option<Pairing> {
-    let png = qr_png(&offer.encode())?;
+    let qr = qr_matrix(&offer.encode())?;
     let expires_at = i64::try_from(offer.expires_at).unwrap_or(i64::MAX).saturating_mul(1000);
-    Some(Pairing { qr: Arc::new(Image::from_bytes(ImageFormat::Png, png)), expires_at, confirmed: None })
+    Some(Pairing { qr: Arc::new(qr), expires_at, confirmed: None })
 }
 
 // ---------- which mode each phone uses ----------
@@ -857,12 +854,12 @@ pub fn preview(scene: &str, cx: &mut App) {
         v.status = Status::Connected;
         v.phones = vec![Phone { id: DeviceId([7; 16]), name: "Sam's iPhone".into(), last_seen: Some(now - 4 * 60_000), mode: SyncMode::OnServer }];
     }
-    if scene == "pairing" {
+    if scene == "pairing" || scene == "qr" {
         let text = "BIRDSONG1:AEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIB";
-        v.pairing = qr_png(text).map(|png| Pairing {
-            qr: Arc::new(Image::from_bytes(ImageFormat::Png, png)),
+        v.pairing = qr_matrix(text).map(|qr| Pairing {
+            qr: Arc::new(qr),
             expires_at: now + 9 * 60_000,
-            confirmed: Some(Confirmation { phone: "Sam's iPhone".into(), code: "482 913".into() }),
+            confirmed: (scene == "pairing").then(|| Confirmation { phone: "Sam's iPhone".into(), code: "482 913".into() }),
         });
     }
     *s.view.lock() = v;
@@ -1049,14 +1046,16 @@ mod tests {
     }
 
     #[test]
-    fn qr_code_is_a_png_with_a_quiet_zone() {
-        let png = qr_png("BIRDSONG1:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567").unwrap();
-        let img = image::load_from_memory(&png).unwrap().to_luma8();
-        assert_eq!(img.width(), img.height());
-        assert_eq!(img.width() % 8, 0);
-        // Corners are the white quiet zone; the finder pattern starts 4 modules in.
-        assert_eq!(img.get_pixel(0, 0).0, [255]);
-        assert_eq!(img.get_pixel(4 * 8, 4 * 8).0, [0]);
+    fn qr_matrix_has_finder_patterns_in_three_corners() {
+        let q = qr_matrix("BIRDSONG1:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567").unwrap();
+        assert_eq!(q.dark.len(), q.size * q.size);
+        assert!(q.size >= 21 && (q.size - 21).is_multiple_of(4));
+        // Finder patterns: a dark 7×7 ring with a light ring inside, in three corners.
+        for (ox, oy) in [(0, 0), (q.size - 7, 0), (0, q.size - 7)] {
+            assert!(q.is_dark(ox, oy) && q.is_dark(ox + 6, oy + 6) && q.is_dark(ox + 3, oy + 3));
+            assert!(!q.is_dark(ox + 1, oy + 1));
+        }
+        assert!(!q.is_dark(q.size, 0), "outside the grid is light");
     }
 
     #[test]

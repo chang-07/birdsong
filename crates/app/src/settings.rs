@@ -624,7 +624,7 @@ impl SettingsSheet {
                                 .id("s-qr")
                                 .role(Role::Group)
                                 .aria_label("Pairing QR code")
-                                .child(img(p.qr.clone()).size(px(184.)).when(expired || p.confirmed.is_some(), |i| i.opacity(0.25))),
+                                .child(qr_view(p.qr.clone(), expired || p.confirmed.is_some())),
                         )
                         .child(
                             div()
@@ -991,6 +991,31 @@ impl Render for SettingsSheet {
             // Tab and Shift-Tab stay inside the sheet.
             .focus_trap("settings-trap", &self.focus)
     }
+}
+
+/// Paints the pairing QR code as black squares, whole pixels per module so the
+/// edges stay sharp. It is dimmed once the code is used or expired.
+fn qr_view(qr: std::sync::Arc<crate::iphone::QrMatrix>, dim: bool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let n = qr.size.max(1);
+            let side = bounds.size.width.min(bounds.size.height);
+            let module = (f32::from(side) / n as f32).floor().max(1.);
+            let offset = (f32::from(side) - module * n as f32) / 2.;
+            let color = if dim { gpui_kit::black().opacity(0.25) } else { gpui_kit::black() };
+            for y in 0..n {
+                for x in 0..n {
+                    if qr.is_dark(x, y) {
+                        let origin = point(bounds.origin.x + gpui_kit::px(offset + module * x as f32), bounds.origin.y + gpui_kit::px(offset + module * y as f32));
+                        window.paint_quad(fill(Bounds::new(origin, size(gpui_kit::px(module), gpui_kit::px(module))), color));
+                    }
+                }
+            }
+        },
+    )
+    .size(px(184.))
+    .flex_none()
 }
 
 #[cfg(test)]
