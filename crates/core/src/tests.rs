@@ -806,6 +806,7 @@ fn a_damaged_database_gives_a_clear_error_and_is_kept() {
     assert!(text.starts_with("The Birdsong database is damaged: "), "{text}");
     assert!(text.contains("birdsong.sqlite"), "{text}");
     assert_eq!(std::fs::read(&path).unwrap(), vec![0x5Au8; 8192], "nothing is deleted or rewritten");
+}
 
 mod change_log {
     use super::*;
