@@ -25,10 +25,12 @@ pub enum Size {
     IconSm,
 }
 
-/// The ring drawn around a control that has keyboard focus. It is a shadow, so it
-/// does not change the size of the control.
+/// The ring drawn inside the edge of a control that has keyboard focus. It is an
+/// inset shadow, so it does not change the size of the control. An outer shadow is
+/// painted under the whole control and showed as a solid fill on controls with no
+/// background (the Settings navigation), which hid their text.
 pub fn focus_ring(t: &Theme) -> BoxShadow {
-    BoxShadow { color: t.accent.opacity(0.9), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: false }
+    BoxShadow { color: t.accent.opacity(0.9), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(2.), inset: true }
 }
 
 const BUTTON_CONTEXT: &str = "Button";
