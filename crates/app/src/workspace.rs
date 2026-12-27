@@ -1718,6 +1718,26 @@ impl Workspace {
         let chat = !email && conv.is_some_and(|c| !crate::companion::is_companion(&c.account_id));
         let hint = if email { "↵ to send" } else if chat { "@ to mention · : for emoji · ↵ to send" } else { "↵ to send" };
         let has_text = !self.composer.read(cx).value().trim().is_empty() || !m.attachments.is_empty();
+        // Email offers Reply (sender only) and Reply All (everyone on the newest mail).
+        let reply_modes = (email && m.can_reply_all()).then_some(m.reply_all);
+        let mode_chip = |id: &'static str, label: &'static str, tip: &'static str, active: bool, all: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .flex()
+                .items_center()
+                .text_size(px(12.))
+                .when(active, |d| d.bg(t.hover).text_color(t.text))
+                .when(!active, |d| d.text_color(t.text3))
+                .hover(|s| s.bg(t.hover))
+                .cursor_pointer()
+                .child(label)
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.model.update(cx, |m, cx| m.set_reply_all(all, cx))))
+        };
         let footer_icon = |id: &'static str, icon: &'static str, tip: &'static str| {
             crate::components::with_a11y(div().id(id), t, tip)
                 .flex_none()
@@ -1767,6 +1787,16 @@ impl Workspace {
                             .text_color(t.text3)
                             .child(div().size(px(8.)).rounded_full().bg(color))
                             .child(name)
+                    }))
+                    .children(reply_modes.map(|all| {
+                        div()
+                            .flex_none()
+                            .ml(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(mode_chip("reply-one", "Reply", "Reply to the sender only", !all, false))
+                            .child(mode_chip("reply-all", "Reply All", "Reply to the sender and everyone on the mail", all, true))
                     }))
                     .child(div().flex_1())
                     .child(div().flex_none().mr(px(8.)).text_size(px(11.5)).text_color(t.text4).child(hint))
@@ -3117,6 +3147,8 @@ fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: b
                         .child(match html {
                             Some(h) => gpui_kit::component::text::TextView::html(SharedString::from(format!("html-{}", msg.id)), h)
                                 .selectable(true)
+                                // Show where a link really goes before it is clicked.
+                                .link_tooltip(|href, w, cx| gpui_kit::component::tooltip::Tooltip::new(href.clone()).build(w, cx))
                                 .text_size(px(13.5))
                                 .into_any_element(),
                             // Selectable, so the text can be copied with the mouse and ⌘C.

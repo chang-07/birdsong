@@ -207,6 +207,12 @@ impl Connector for DemoConnector {
         !(self.live_interval.is_finite() && self.live_interval > 0.0)
     }
 
+    /// Demo mail offers Reply and Reply All, like a real mail account, so the
+    /// snapshots and the demo show the switch.
+    fn supports_reply_all(&self) -> bool {
+        self.account.kind == AccountKind::Email
+    }
+
     async fn run(&self, ctx: Context) -> anyhow::Result<()> {
         *self.context.lock() = Some(ctx.clone());
         ctx.status(ConnectorState::Connecting, None);
