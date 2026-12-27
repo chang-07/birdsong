@@ -196,6 +196,10 @@ pub struct SyncConfig {
     /// The relay for On-server sync. `None` means the Birdsong relay.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
+    /// Peer-to-peer: use only direct connections, with no public relay and no DNS
+    /// discovery. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct_only: bool,
 }
 
 impl SyncConfig {

@@ -160,6 +160,8 @@ Data-frame payloads are JSON objects with a `"type"` field. Receivers ignore unk
 | `batch` | `id`, `session`, `kind`, `records`, `cursor` | Records to apply, and the cursor the replica reaches. `session` echoes the `hello` it answers. |
 | `command_result` | `id`, `outcome` | Result of a command. Sent again for a repeated `id`. |
 | `revoked` | | This phone was unpaired. Wipe the replica and the link. |
+
+Phone → hub also has `goodbye` (no fields): the person unpaired this phone on the phone. The hub forgets the device exactly as in Revocation below (and sends `revoked`, which the phone ignores because it already wiped itself). The phone sends it only while sync runs, waits up to 4 seconds for a connection, and wipes itself either way; if the hub never gets it, the phone stays in the hub's list until someone removes it there.
 | `error` | `code`, `message` | For example `unsupported_version`. |
 | `pong` | `nonce` | |
 
@@ -280,6 +282,10 @@ The hub runs commands through the `CommandHandler` trait. `StoreCommandHandler` 
 
 After that, frames from the phone fail at the relay (not authorized) and, if delivered anyway, at the hub (unknown device). A phone that receives `revoked` wipes its replica and its link.
 
+### Cancelling a pairing
+
+`Hub::cancel_pairing` (`HubControl::CancelPairing`, the Mac's Cancel button) drops every open offer at once and calls `Transport::close_pairing`. The P2P transport closes its slots and cuts off unknown devices that are connected but not authorized. The relay protocol has no message to close a slot, so the relay keeps it until it expires, but pair requests that still come through match no offer and are dropped.
+
 ## Versioning
 
 - **Frame version** (header byte 0) changes only if the frame layout changes. Receivers drop unknown versions.
@@ -304,9 +310,12 @@ pub trait Transport: Send + Sync + 'static {
     async fn authorize_peer(&self, peer: DeviceId) -> Result<(), TransportError>;
     async fn revoke_peer(&self, peer: DeviceId) -> Result<(), TransportError>;
     async fn open_pairing(&self, slot: &PairingSlot) -> Result<(), TransportError>;
+    async fn close_pairing(&self) -> Result<(), TransportError>;   // hub: Cancel
+    async fn prepare_pairing(&self, timeout: Duration) -> bool;    // hub: before an offer
     async fn send_pairing(&self, to: DeviceId, slot: &PairingSlot, frame: Vec<u8>) -> Result<(), TransportError>;
     async fn register_push_token(&self, token: &str) -> Result<(), TransportError>;
     fn pairing_hint(&self) -> Option<String>;               // hub: fills PairingOffer::p2p_hint
+    fn peer_mode(&self, peer: DeviceId) -> Option<TransportMode>;  // the mode a peer was heard in
 
     async fn close(&self);
 }
@@ -380,7 +389,9 @@ The hub puts its addresses in `PairingOffer::p2p_hint` (`IrohTransport::pairing_
 iroh1;r=https://euc1-1.relay.n0.iroh.link./;a=192.168.1.20:51820;a=[2001:db8::5]:51820
 ```
 
-`r` is the hub's home relay, `a` a direct address (at most 6). The endpoint id is not in the hint: it is the hub signing key, which the offer carries. Unknown fields are ignored. The phone stores the hint in `HubLink::p2p_hint` and uses it after restarts too. Call `IrohTransport::wait_online` before making the offer, so the hint holds the relay URL. Addresses in the hint can go stale; discovery (below) finds the hub again.
+`r` is the hub's home relay, `a` a direct address (at most 6). The endpoint id is not in the hint: it is the hub signing key, which the offer carries. Unknown fields are ignored. The phone stores the hint in `HubLink::p2p_hint` and uses it after restarts too. Call `IrohTransport::wait_online` (or `Transport::prepare_pairing`, which calls it) before making the offer, so the hint holds the relay URL; the Mac waits up to 5 seconds. Addresses in the hint can go stale; discovery (below) finds the hub again.
+
+The Mac listens on a fixed UDP port (`IrohConfig::port`, on every IPv4 and IPv6 interface). It picks a free port the first time and keeps it in `HubState::p2p_port`, so the direct addresses in a phone's saved hint stay valid across restarts. If another app holds the port, the Mac moves to a new free one.
 
 ### Discovery and relays
 
@@ -390,6 +401,10 @@ iroh1;r=https://euc1-1.relay.n0.iroh.link./;a=192.168.1.20:51820;a=[2001:db8::5]
 | n0 DNS (signed pkarr records at `dns.iroh.link`) | publishes | looks up | `IrohConfig::dns_discovery` |
 | Relays | yes | yes | `IrohConfig::relays` |
 | Port mapping (UPnP, NAT-PMP, PCP) | yes | yes | `IrohConfig::port_mapping` |
+
+"Use only direct connections" (`SyncConfig::direct_only` on the Mac, `BirdsongSync::set_direct_only` on the phone, off by default) sets `RelayChoice::Disabled` and turns DNS discovery off. mDNS stays on.
+
+The build features `p2p-mdns`, `p2p-dns` and `p2p-portmap` (all in `p2p`) can be left out of a build that needs to be smaller; `p2p-core` is the transport alone. Sizes of the iOS release library (`aarch64-apple-ios` cdylib of `birdsong-mobile`, `strip -x` in brackets): relay only 5.82 MB (4.99), with `p2p-core` 14.75 MB (11.94); `p2p-dns` adds 0.26 MB, `p2p-mdns` 1.16 MB, `p2p-portmap` 1.44 MB; all of `p2p` 17.59 MB (14.16). The parts are 2.8 MB of the 11.8 MB that P2P adds, and each one helps the devices connect, so the Mac and the iPhone ship with all of `p2p`.
 
 `RelayChoice::Public` (the default) uses iroh's public relays. **number 0** (n0.computer), the company that develops iroh, runs them in North America, Europe and Asia-Pacific (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1` `.relay.n0.iroh.link`). `RelayChoice::Custom(urls)` uses self-hosted `iroh-relay` servers instead; the Birdsong project may host one next to `birdsong-relay` later. `RelayChoice::Disabled` allows direct paths only. DNS discovery uses n0's DNS service also when the relays are custom: turn it off to keep all traffic off n0's servers.
 
@@ -411,6 +426,8 @@ A direct link cannot deliver to a sleeping phone or a Mac that is off. `send` th
 - `phone_transport(mode, identity, hub_public, p2p_hint, options)` builds the phone's transport.
 - `hub_transport(modes, identity, paired_devices, options)` builds the hub's. With more than one mode it returns a `FanInTransport`, so the hub listens on the relay and on P2P at the same time and phones in either mode reach it.
 
+The Mac (`crates/app/src/iphone.rs`) listens in the chosen mode and in the mode of each paired phone (kept in `sync-phones.json`, learned from `Transport::peer_mode` when the phone pairs or is heard). It passes the paired device ids at every start, because the P2P allow-list is in memory. The pairing offer carries the relay URL when the hub listens on the relay and the P2P hint when it listens on P2P, so a phone in either mode can use the same QR code. The phone (`crates/mobile`) refuses at once a code that lacks its mode.
+
 `FanInTransport`:
 
 - merges inbound frames from all parts;
@@ -419,6 +436,8 @@ A direct link cannot deliver to a sleeping phone or a Mac that is off. `send` th
 - reports the best state of its parts and passes on every `Connected`.
 
 ### Tests
+
+`crates/relay/tests/modes.rs` runs a hub on `hub_transport([Relay, PeerToPeer])` with a local `birdsong-relay` and iroh on loopback: one phone pairs per mode, both sync, a P2P phone sends a command and says goodbye, and a cancelled offer pairs nobody. `crates/mobile/src/sync_tests.rs` runs the phone's `BirdsongSync` in P2P mode against a loopback hub.
 
 `crates/sync/tests/p2p.rs` runs two endpoints in one process over loopback, with relays, DNS discovery, mDNS and port mapping off (`IrohConfig::loopback()`): pairing, full sync, a command round trip, live changes, resume after a hub restart and after a phone restart, a revoked phone refused, and transport-level access control.
 

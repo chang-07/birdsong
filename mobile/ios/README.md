@@ -7,8 +7,9 @@ keeps the store. The iPhone shows a synced replica and sends commands back to th
 Status: live. The app runs on `FfiBirdsongService`, which wraps the Rust core
 (`crates/mobile`, through UniFFI) and the sync layer (`crates/sync`). It pairs with the
 Mac by QR code or the long code, shows a 6-digit code to compare with the Mac's, and
-syncs end-to-end encrypted through the Birdsong relay. Peer-to-peer is in the settings
-and says "not available yet" until its transport lands. `DemoBirdsongService` stays
+syncs end-to-end encrypted, through the Birdsong relay (On-server sync) or straight to
+the Mac over iroh (Peer-to-peer, with an optional "Use only direct connections"
+switch). Unpair tells the Mac when it can reach it. `DemoBirdsongService` stays
 for previews, tests and the "Try the demo" button in onboarding.
 
 ## Build

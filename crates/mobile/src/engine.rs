@@ -3,8 +3,9 @@
 //! The engine owns a small Tokio runtime. `pair` runs the pairing exchange of
 //! `birdsong-sync` and keeps the new link in memory until the person confirms
 //! that the 6-digit code matches the Mac's. `start` runs a `PhoneClient` over
-//! the chosen transport: it fills the replica (through [`SqlReplica`]) and
-//! delivers the command queue, one stable id per command.
+//! the chosen transport (the Birdsong relay, or iroh peer-to-peer): it fills the
+//! replica (through [`SqlReplica`]) and delivers the command queue, one stable id
+//! per command.
 //!
 //! Secrets (the device identity and the link keys) never touch a file: they go
 //! through [`KeyStore`], which Swift implements with the Keychain. Settings that
@@ -16,13 +17,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use birdsong_core::now_millis;
-use birdsong_sync::protocol::{Command, CommandOutcome};
+use birdsong_sync::protocol::{Command, CommandError, CommandOutcome};
 use birdsong_sync::replica::{HubLink, PhoneClient, PhoneEvent};
-use birdsong_sync::transport::relay::{DEFAULT_RELAY_URL, RelayConfig, RelayTransport};
-use birdsong_sync::{ConnectionState, Identity, PairingOffer, ReplicaPolicy, Transport, TransportEvent};
+use birdsong_sync::transport::p2p::{IrohConfig, RelayChoice};
+use birdsong_sync::transport::relay::{DEFAULT_RELAY_URL, RelayConfig};
+use birdsong_sync::transport::{TransportOptions, phone_transport};
+use birdsong_sync::{
+    ConnectionState, Identity, PairingOffer, PublicIdentity, ReplicaPolicy, Transport, TransportEvent, TransportMode,
+};
 use parking_lot::Mutex;
 use tokio::runtime::Runtime;
-use tokio::sync::{Notify, broadcast, oneshot, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::replica_store::{self, SqlReplica};
@@ -35,6 +40,12 @@ const MODE_KEY: &str = "mode";
 const RELAY_URL_KEY: &str = "relay_url";
 const PUSH_TOKEN_KEY: &str = "push_token";
 const LAST_SYNC_KEY: &str = "last_sync";
+const DIRECT_ONLY_KEY: &str = "direct_only";
+/// How long `unpair` waits to tell the Mac before it wipes this iPhone anyway.
+const GOODBYE_WAIT: Duration = Duration::from_secs(4);
+/// What the phone shows for a send the Mac may or may not have made (it stopped
+/// while sending). The command is not sent again.
+pub const OUTCOME_UNKNOWN_TEXT: &str = "The Mac stopped while sending this. Check the chat to see if it was sent.";
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 const PLATFORM: &str = "ios";
 
@@ -61,7 +72,7 @@ pub trait SyncStatusListener: Send + Sync {
 pub enum SyncMode {
     /// Through the Birdsong relay (end-to-end encrypted). The default.
     Relay,
-    /// Straight to the Mac with iroh. Not in this build yet.
+    /// Straight to the Mac with iroh: on the same Wi-Fi, or over the internet.
     PeerToPeer,
 }
 
@@ -75,6 +86,13 @@ impl SyncMode {
 
     fn parse(s: &str) -> Self {
         if s == "p2p" { Self::PeerToPeer } else { Self::Relay }
+    }
+
+    fn wire(self) -> TransportMode {
+        match self {
+            Self::Relay => TransportMode::Relay,
+            Self::PeerToPeer => TransportMode::PeerToPeer,
+        }
     }
 }
 
@@ -98,6 +116,8 @@ pub enum SyncState {
 pub struct SyncStatus {
     pub state: SyncState,
     pub mode: SyncMode,
+    /// Peer-to-peer uses only direct connections (no public relay, no DNS discovery).
+    pub direct_only: bool,
     /// The relay in use (or used when sync starts).
     pub relay_url: String,
     /// The paired Mac's name and id (hex), when paired.
@@ -121,14 +141,20 @@ pub struct PairingCheck {
     pub confirmation_code: String,
 }
 
-/// Builds a transport for a device identity and relay URL. Tests swap in the
-/// in-memory transport here.
+/// Builds the on-server (relay) transport for a device identity and relay URL.
+/// Tests swap in the in-memory transport here.
 pub(crate) type TransportFactory = Arc<dyn Fn(&Identity, &str) -> MobileResult<Arc<dyn Transport>> + Send + Sync>;
+
+/// The transport of a running sync. The task fills it once the transport is up.
+type TransportSlot = Arc<Mutex<Option<Arc<dyn Transport>>>>;
 
 struct Running {
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
-    transport: Arc<dyn Transport>,
+    transport: TransportSlot,
+    /// Asks the task to tell the Mac that this iPhone unpaired itself. The reply
+    /// says whether the transport took the message.
+    goodbye: mpsc::Sender<oneshot::Sender<bool>>,
 }
 
 #[derive(Default)]
@@ -150,6 +176,9 @@ struct Shared {
     replica: Arc<BirdsongReplica>,
     keystore: Arc<dyn KeyStore>,
     factory: Option<TransportFactory>,
+    /// The iroh settings before the person's choices; `None`: `IrohConfig::phone()`.
+    /// Tests use loopback settings.
+    p2p_base: Option<IrohConfig>,
     state: Mutex<State>,
     commands: Arc<Notify>,
     listener: Mutex<Option<Arc<dyn SyncStatusListener>>>,
@@ -195,9 +224,32 @@ fn save_json<T: serde::Serialize>(keystore: &dyn KeyStore, key: &str, value: &T)
     keystore.store(key.into(), serde_json::to_vec(value)?)
 }
 
-fn p2p_unavailable() -> MobileError {
-    MobileError::Unavailable {
-        message: "Peer-to-peer sync is not available yet. Use on-server sync for now.".into(),
+fn sync_error(e: impl std::fmt::Display) -> MobileError {
+    MobileError::Sync { message: e.to_string() }
+}
+
+/// The iroh settings of the phone: `base`, without relays and DNS discovery when
+/// the person chose "Use only direct connections".
+fn p2p_config(base: Option<IrohConfig>, direct_only: bool) -> IrohConfig {
+    let mut c = base.unwrap_or_else(IrohConfig::phone);
+    if direct_only {
+        c.relays = RelayChoice::Disabled;
+        c.dns_discovery = false;
+    }
+    c
+}
+
+/// Checks that the Mac's code offers the mode the person chose, so pairing fails
+/// at once with a clear message instead of timing out.
+fn check_offer_mode(offer: &PairingOffer, mode: SyncMode) -> MobileResult<()> {
+    match mode {
+        SyncMode::PeerToPeer if offer.p2p_hint.is_none() => Err(MobileError::Unavailable {
+            message: "Your Mac does not use Peer-to-peer. Choose Peer-to-peer on the Mac, or On-server sync here.".into(),
+        }),
+        SyncMode::Relay if offer.relay_url.is_none() && offer.p2p_hint.is_some() => Err(MobileError::Unavailable {
+            message: "Your Mac uses Peer-to-peer. Choose Peer-to-peer here too, or On-server sync on the Mac.".into(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -234,15 +286,29 @@ impl Shared {
         Ok(link)
     }
 
-    fn transport(&self, identity: &Identity, mode: SyncMode, relay_url: &str) -> MobileResult<Arc<dyn Transport>> {
-        match mode {
-            // The `p2p` transport of birdsong-sync plugs in here when it lands.
-            SyncMode::PeerToPeer => Err(p2p_unavailable()),
-            SyncMode::Relay => match &self.factory {
-                Some(f) => f(identity, relay_url),
-                None => Ok(Arc::new(RelayTransport::start(identity, RelayConfig::new(relay_url)))),
-            },
+    fn direct_only(&self) -> bool {
+        replica_store::meta(self.replica.store(), DIRECT_ONLY_KEY).ok().flatten().is_some_and(|v| v == "1")
+    }
+
+    /// Starts the transport for `mode` to the hub `hub`. Must run on the runtime.
+    async fn transport(
+        &self,
+        identity: &Identity,
+        mode: SyncMode,
+        relay_url: &str,
+        hub: &PublicIdentity,
+        p2p_hint: Option<&str>,
+    ) -> MobileResult<Arc<dyn Transport>> {
+        if mode == SyncMode::Relay
+            && let Some(f) = &self.factory
+        {
+            return f(identity, relay_url);
         }
+        let options = TransportOptions {
+            relay: RelayConfig::new(relay_url),
+            p2p: Some(p2p_config(self.p2p_base.clone(), self.direct_only())),
+        };
+        phone_transport(mode.wire(), identity, hub, p2p_hint, &options).await.map_err(sync_error)
     }
 
     fn status(&self) -> SyncStatus {
@@ -268,6 +334,7 @@ impl Shared {
         SyncStatus {
             state,
             mode: self.mode(),
+            direct_only: self.direct_only(),
             relay_url: self.relay_url(shown),
             mac_name: shown.map(|l| l.name.clone()),
             mac_id: shown.map(|l| l.id.to_hex()),
@@ -370,6 +437,10 @@ fn handle_events(shared: &Shared, events: Vec<PhoneEvent>, carried: &mut HashSet
                 let queue_id = commands::queue_id(&id).to_string();
                 let r = match outcome {
                     CommandOutcome::Done { .. } => shared.replica.mark_delivered(&[queue_id]),
+                    // Never retried on its own: the message may be out already.
+                    CommandOutcome::Failed { code: CommandError::OutcomeUnknown, .. } => {
+                        shared.replica.mark_failed(&queue_id, OUTCOME_UNKNOWN_TEXT)
+                    }
                     CommandOutcome::Failed { message, .. } => shared.replica.mark_failed(&queue_id, &message),
                 };
                 if let Err(e) = r {
@@ -384,24 +455,83 @@ fn handle_events(shared: &Shared, events: Vec<PhoneEvent>, carried: &mut HashSet
     }
 }
 
+/// What a run needs to start its transport.
+struct RunSetup {
+    identity: Identity,
+    mode: SyncMode,
+    relay_url: String,
+}
+
+/// Clears the run `generation` when it is still the current one. Returns whether it was.
+fn end_run(shared: &Shared, generation: u64) -> bool {
+    let mut st = shared.state.lock();
+    let ours = st.generation == generation && st.running.is_some();
+    if ours {
+        st.running = None;
+        st.connection = None;
+    }
+    ours
+}
+
+/// Sends the goodbye, waiting up to [`GOODBYE_WAIT`] for a connection first.
+async fn say_goodbye(client: &mut Client, events: &mut broadcast::Receiver<TransportEvent>) -> bool {
+    let deadline = tokio::time::Instant::now() + GOODBYE_WAIT;
+    loop {
+        if client.goodbye().await.is_ok() {
+            return true;
+        }
+        let connected = tokio::time::timeout_at(deadline, async {
+            loop {
+                match events.recv().await {
+                    Ok(TransportEvent::State(ConnectionState::Connected)) => return true,
+                    Ok(TransportEvent::State(ConnectionState::Closed)) | Err(broadcast::error::RecvError::Closed) => return false,
+                    _ => {}
+                }
+            }
+        });
+        if !connected.await.unwrap_or(false) {
+            return false;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn drive(
     shared: Arc<Shared>,
     link: HubLink,
-    transport: Arc<dyn Transport>,
+    setup: RunSetup,
+    slot: TransportSlot,
     mut stop: oneshot::Receiver<()>,
+    mut goodbye: mpsc::Receiver<oneshot::Sender<bool>>,
     previous: Option<JoinHandle<()>>,
     generation: u64,
 ) {
     if let Some(p) = previous {
         let _ = p.await;
     }
+    let made = tokio::select! {
+        _ = &mut stop => return,
+        t = shared.transport(&setup.identity, setup.mode, &setup.relay_url, &link.public, link.p2p_hint.as_deref()) => t,
+    };
+    let transport = match made {
+        Ok(t) => t,
+        Err(e) => {
+            if end_run(&shared, generation) {
+                shared.set_error(format!("Sync could not start: {e}"));
+            }
+            return;
+        }
+    };
+    *slot.lock() = Some(transport.clone());
     let mut client: Client =
         PhoneClient::new(link, SqlReplica::new(shared.replica.clone()), Arc::new(transport.clone()), ReplicaPolicy::default());
     let mut events = transport.subscribe();
     let push_token = replica_store::meta(shared.replica.store(), PUSH_TOKEN_KEY).ok().flatten();
     let mut carried = HashSet::new();
     let state = transport.state();
-    shared.set_connection(state);
+    if shared.state.lock().generation == generation {
+        shared.set_connection(state);
+    }
     if state == ConnectionState::Connected {
         let _ = client.hello().await;
         if let Some(t) = &push_token {
@@ -417,6 +547,17 @@ async fn drive(
     loop {
         tokio::select! {
             _ = &mut stop => {
+                stopped = true;
+                break;
+            }
+            Some(reply) = goodbye.recv() => {
+                let told = say_goodbye(&mut client, &mut events).await;
+                if told {
+                    // Give the transport a moment to put the frame on the wire.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                let _ = reply.send(told);
+                // The phone wipes itself next; a `revoked` answer must not race it.
                 stopped = true;
                 break;
             }
@@ -471,16 +612,7 @@ async fn drive(
     } else if !stopped {
         // The transport closed on its own. Show sync as stopped; the next `start`
         // (the app does one when it comes to the foreground) tries again.
-        let ours = {
-            let mut st = shared.state.lock();
-            let ours = st.generation == generation && st.running.is_some();
-            if ours {
-                st.running = None;
-                st.connection = None;
-            }
-            ours
-        };
-        if ours {
+        if end_run(&shared, generation) {
             shared.set_error("Sync stopped because the connection closed.");
         }
     }
@@ -492,6 +624,16 @@ impl BirdsongSync {
         replica: Arc<BirdsongReplica>,
         keystore: Arc<dyn KeyStore>,
         factory: Option<TransportFactory>,
+    ) -> MobileResult<Arc<Self>> {
+        Self::with_options(replica, keystore, factory, None)
+    }
+
+    /// Like `with_factory`, with the iroh settings to start from (tests: loopback).
+    pub(crate) fn with_options(
+        replica: Arc<BirdsongReplica>,
+        keystore: Arc<dyn KeyStore>,
+        factory: Option<TransportFactory>,
+        p2p_base: Option<IrohConfig>,
     ) -> MobileResult<Arc<Self>> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -505,6 +647,7 @@ impl BirdsongSync {
             replica,
             keystore,
             factory,
+            p2p_base,
             state: Mutex::new(State::default()),
             commands,
             listener: Mutex::new(None),
@@ -537,9 +680,7 @@ impl BirdsongSync {
         if offer.expired() {
             return Err(MobileError::Invalid { message: "This code has expired. Show a new code on your Mac.".into() });
         }
-        if mode == SyncMode::PeerToPeer {
-            return Err(p2p_unavailable());
-        }
+        check_offer_mode(&offer, mode)?;
         if self.shared.link()?.is_some() {
             return Err(MobileError::Invalid { message: "This iPhone is already paired. Unpair it first.".into() });
         }
@@ -551,7 +692,7 @@ impl BirdsongSync {
                 let identity = shared.identity()?;
                 // Pairing goes through the relay the Mac opened the slot on.
                 let url = offer.relay_url.clone().unwrap_or_else(|| shared.relay_url(None));
-                let transport = shared.transport(&identity, mode, &url)?;
+                let transport = shared.transport(&identity, mode, &url, &offer.hub, offer.p2p_hint.as_deref()).await?;
                 let result =
                     birdsong_sync::replica::pair(&*transport, &identity, offer, &name, PLATFORM, PAIR_TIMEOUT).await;
                 transport.close().await;
@@ -593,26 +734,24 @@ impl BirdsongSync {
         if self.shared.state.lock().running.is_some() {
             return Ok(());
         }
-        let mode = self.shared.mode();
-        let identity = self.shared.identity()?;
-        let url = self.shared.relay_url(Some(&link));
-        let transport = {
-            let _guard = self.handle.enter();
-            self.shared.transport(&identity, mode, &url)
-        };
-        let transport = match transport {
-            Ok(t) => t,
-            Err(e) => {
-                self.shared.set_error(e.to_string());
-                return Err(e);
-            }
-        };
+        let setup = RunSetup { mode: self.shared.mode(), identity: self.shared.identity()?, relay_url: self.shared.relay_url(Some(&link)) };
         let (stop, stop_rx) = oneshot::channel();
+        let (goodbye, goodbye_rx) = mpsc::channel(1);
+        let slot = TransportSlot::default();
         let mut st = self.shared.state.lock();
         let previous = st.parked.take();
         st.generation = st.generation.wrapping_add(1);
-        let task = self.handle.spawn(drive(self.shared.clone(), link, transport.clone(), stop_rx, previous, st.generation));
-        st.running = Some(Running { stop, task, transport });
+        let task = self.handle.spawn(drive(
+            self.shared.clone(),
+            link,
+            setup,
+            slot.clone(),
+            stop_rx,
+            goodbye_rx,
+            previous,
+            st.generation,
+        ));
+        st.running = Some(Running { stop, task, transport: slot, goodbye });
         st.connection = Some(ConnectionState::Connecting);
         drop(st);
         self.shared.notify_status();
@@ -634,12 +773,16 @@ impl BirdsongSync {
     }
 
     /// Changes how the phone reaches the Mac. The pairing stays. Sync restarts
-    /// when it was running. Peer-to-peer fails with `Unavailable` until it lands.
+    /// when it was running. The Mac must listen in that mode too.
     pub fn set_mode(&self, mode: SyncMode) -> MobileResult<()> {
-        if mode == SyncMode::PeerToPeer {
-            return Err(p2p_unavailable());
-        }
         replica_store::set_meta(self.shared.replica.store(), MODE_KEY, Some(mode.as_str()))?;
+        self.restart_if_running()
+    }
+
+    /// Peer-to-peer: `true` uses only direct connections, with no public relay
+    /// and no DNS discovery. Off by default. Sync restarts when it was running.
+    pub fn set_direct_only(&self, on: bool) -> MobileResult<()> {
+        replica_store::set_meta(self.shared.replica.store(), DIRECT_ONLY_KEY, on.then_some("1"))?;
         self.restart_if_running()
     }
 
@@ -665,15 +808,28 @@ impl BirdsongSync {
         *self.shared.listener.lock() = listener;
     }
 
-    /// Forgets the Mac: stops sync, deletes the keys and the link from the
-    /// Keychain, and deletes every synced message and queued command. The Mac
-    /// still lists this iPhone until someone removes it there.
-    pub fn unpair(&self) -> MobileResult<()> {
-        self.stop();
-        self.shared.forget()?;
-        self.shared.state.lock().last_error = None;
-        self.shared.notify_status();
-        Ok(())
+    /// Forgets the Mac: tells the Mac first when sync runs and can reach it (the
+    /// Mac then removes this iPhone), stops sync, deletes the keys and the link
+    /// from the Keychain, and deletes every synced message and queued command.
+    /// Returns whether the Mac was told; if not, the Mac lists this iPhone until
+    /// someone removes it there.
+    pub async fn unpair(&self) -> MobileResult<bool> {
+        let goodbye = self.shared.state.lock().running.as_ref().map(|r| r.goodbye.clone());
+        let told = match goodbye {
+            Some(g) => {
+                self.on_runtime(async move {
+                    let (tx, rx) = oneshot::channel();
+                    if g.send(tx).await.is_err() {
+                        return Ok(false);
+                    }
+                    Ok(tokio::time::timeout(GOODBYE_WAIT + Duration::from_secs(1), rx).await.ok().and_then(Result::ok).unwrap_or(false))
+                })
+                .await?
+            }
+            None => false,
+        };
+        self.forget_now()?;
+        Ok(told)
     }
 
     /// Saves the APNs device token (hex) and gives it to the relay, so the relay
@@ -684,7 +840,7 @@ impl BirdsongSync {
             return Err(MobileError::Invalid { message: "push token is empty".into() });
         }
         replica_store::set_meta(self.shared.replica.store(), PUSH_TOKEN_KEY, Some(&token))?;
-        let transport = self.shared.state.lock().running.as_ref().map(|r| r.transport.clone());
+        let transport = self.shared.state.lock().running.as_ref().and_then(|r| r.transport.lock().clone());
         if let Some(t) = transport {
             self.handle.spawn(async move {
                 if let Err(e) = t.register_push_token(&token).await {
@@ -708,6 +864,14 @@ impl BirdsongSync {
 }
 
 impl BirdsongSync {
+    fn forget_now(&self) -> MobileResult<()> {
+        self.stop();
+        self.shared.forget()?;
+        self.shared.state.lock().last_error = None;
+        self.shared.notify_status();
+        Ok(())
+    }
+
     fn restart_if_running(&self) -> MobileResult<()> {
         let running = self.shared.state.lock().running.is_some();
         if running {

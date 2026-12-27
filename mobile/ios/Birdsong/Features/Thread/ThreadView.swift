@@ -121,6 +121,13 @@ struct ChatBubble: View {
                 .font(.caption2)
                 .foregroundStyle(Palette.text4)
                 .padding(.horizontal, 6)
+                if message.delivery == .failed, let note = message.deliveryNote {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(Palette.destructive)
+                        .multilineTextAlignment(message.isFromMe ? .trailing : .leading)
+                        .padding(.horizontal, 6)
+                }
             }
             if !message.isFromMe { Spacer(minLength: 48) }
         }
@@ -132,7 +139,7 @@ struct ChatBubble: View {
         let who = message.isFromMe ? "You" : message.sender.name
         var text = "\(who), \(message.body), \(message.sentAt.formatted(date: .omitted, time: .shortened))"
         if message.delivery == .pending { text += ", sending" }
-        if message.delivery == .failed { text += ", not sent" }
+        if message.delivery == .failed { text += ", " + (message.deliveryNote ?? "not sent") }
         return text
     }
 }

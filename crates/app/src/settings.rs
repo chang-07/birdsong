@@ -456,7 +456,14 @@ impl SettingsSheet {
                 .text_size(px(12.5))
                 .line_height(relative(1.5))
                 .text_color(t.text2)
-                .child("If you turn on iPhone sync with On-server sync, the Birdsong relay forwards data between this Mac and your iPhone. The data is end-to-end encrypted, and the relay cannot read it. The relay can see device IDs, data sizes and times. Peer-to-peer can use public relays to set up the connection, and that data is encrypted too.")
+                .child("If you turn on iPhone sync with On-server sync, the Birdsong relay forwards data between this Mac and your iPhone. The data is end-to-end encrypted, and the relay cannot read it. The relay can see device IDs, data sizes and times.")
+                .into_any_element(),
+            div()
+                .pb(px(12.))
+                .text_size(px(12.5))
+                .line_height(relative(1.5))
+                .text_color(t.text2)
+                .child("Peer-to-peer connects the devices directly. To find each other and to get through routers, they use public relays and a DNS discovery service run by n0, the company that makes iroh. These services see device keys, IP addresses, data sizes and times, but not your data. Turn on \"Use only direct connections\" in Settings ▸ iPhone to keep away from them.")
                 .into_any_element(),
             group_title(t, "Access").into_any_element(),
             row(
@@ -551,97 +558,18 @@ impl SettingsSheet {
         if !on {
             return out;
         }
-        let (status, color) = match &v.status {
-            Status::Connected => (v.status.label(), t.live),
-            Status::Failed(_) => (v.status.label(), t.destructive),
-            Status::Off => (v.status.label(), t.text3),
-            _ => (v.status.label(), t.amber),
-        };
-        out.push(group_title(t, "Connection").into_any_element());
-        out.push(
-            div()
-                .py(px(10.))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .children(SyncMode::ALL.into_iter().enumerate().map(|(i, m)| {
-                    let selected = v.mode == m;
-                    let el = div()
-                        .id(("s-sync-mode", i))
-                        .flex()
-                        .items_start()
-                        .gap(px(10.))
-                        .p(px(12.))
-                        .rounded(px(9.))
-                        .border_1()
-                        .border_color(if selected { t.accent } else { t.border })
-                        .when(selected, |d| d.bg(t.selected))
-                        .when(!selected, |d| d.hover(|s| s.bg(t.hover)))
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .mt(px(2.))
-                                .size(px(14.))
-                                .flex_none()
-                                .rounded_full()
-                                .border_1()
-                                .border_color(if selected { t.accent } else { t.text3 })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(selected, |d| d.child(div().size(px(7.)).rounded_full().bg(t.accent))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(div().text_size(px(13.5)).text_color(t.text).child(iphone::mode_title(m)))
-                                .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.text3).child(iphone::mode_help(m))),
-                        );
-                    crate::components::focusable(el, t)
-                        .role(Role::RadioButton)
-                        .aria_label(iphone::mode_title(m))
-                        .aria_selected(selected)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if !selected {
-                                iphone::set_mode(m, cx);
-                            }
-                            cx.notify();
-                        }))
-                }))
-                .into_any_element(),
-        );
-        out.push(
-            row(
-                t,
-                "Status",
-                None,
-                div()
-                    .max_w(px(320.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.5))
-                    .text_color(color)
-                    .child(div().flex_none().size(px(7.)).rounded_full().bg(color))
-                    .child(div().min_w_0().child(status)),
-            )
-            .into_any_element(),
-        );
-
-        out.push(group_title(t, "Pair an iPhone").into_any_element());
         let now = birdsong_core::now_millis();
+        // Pairing comes first, so the QR code is in view without scrolling.
+        out.push(group_title(t, "Pair an iPhone").into_any_element());
         match &v.pairing {
             None => out.push(
                 row(
                     t,
                     "Pair an iPhone",
                     Some("Shows a QR code to scan with Birdsong on your iPhone."),
-                    small_button(t, "s-pair", "Pair an iPhone", true).on_click(cx.listener(|_, _, _, cx| {
+                    small_button(t, "s-pair", "Pair an iPhone", true).on_click(cx.listener(|this, _, _, cx| {
                         iphone::pair(cx);
+                        this.scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     })),
                 )
@@ -727,6 +655,102 @@ impl SettingsSheet {
                         .into_any_element(),
                 );
             }
+        }
+
+        let (status, color) = match &v.status {
+            Status::Connected => (v.status.label(), t.live),
+            Status::Failed(_) => (v.status.label(), t.destructive),
+            Status::Off => (v.status.label(), t.text3),
+            _ => (v.status.label(), t.amber),
+        };
+        out.push(group_title(t, "Connection").into_any_element());
+        out.push(
+            div()
+                .py(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(SyncMode::ALL.into_iter().enumerate().map(|(i, m)| {
+                    let selected = v.mode == m;
+                    let el = div()
+                        .id(("s-sync-mode", i))
+                        .flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .p(px(12.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if selected { t.accent } else { t.border })
+                        .when(selected, |d| d.bg(t.selected))
+                        .when(!selected, |d| d.hover(|s| s.bg(t.hover)))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .size(px(14.))
+                                .flex_none()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if selected { t.accent } else { t.text3 })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |d| d.child(div().size(px(7.)).rounded_full().bg(t.accent))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(div().text_size(px(13.5)).text_color(t.text).child(iphone::mode_title(m)))
+                                .child(div().text_size(px(12.)).line_height(relative(1.4)).text_color(t.text3).child(iphone::mode_help(m))),
+                        );
+                    crate::components::focusable(el, t)
+                        .role(Role::RadioButton)
+                        .aria_label(iphone::mode_title(m))
+                        .aria_selected(selected)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if !selected {
+                                iphone::set_mode(m, cx);
+                            }
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element(),
+        );
+        out.push(
+            row(
+                t,
+                "Status",
+                None,
+                div()
+                    .max_w(px(320.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.5))
+                    .text_color(color)
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(color))
+                    .child(div().min_w_0().child(status)),
+            )
+            .into_any_element(),
+        );
+        if v.mode == SyncMode::PeerToPeer || v.direct_only {
+            let direct = v.direct_only;
+            out.push(
+                row(
+                    t,
+                    "Use only direct connections",
+                    Some(iphone::DIRECT_ONLY_HELP),
+                    switch(t, "s-direct-only", "Use only direct connections", direct).on_click(cx.listener(move |_, _, _, cx| {
+                        iphone::set_direct_only(!direct, cx);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+            );
         }
 
         out.push(group_title(t, "Paired iPhones").into_any_element());

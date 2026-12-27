@@ -119,12 +119,14 @@ let check = try await sync.pair(payload: "BIRDSONG1:…", deviceName: "Chang's i
 // show check.confirmationCode ("042917" → "042 917") next to the Mac's code
 try sync.confirmPairing(matches: true)   // false drops the pairing
 try sync.start()                         // and sync.stop()
-try sync.setMode(mode: .relay)           // .peerToPeer throws .Unavailable until the p2p transport lands
+try sync.setMode(mode: .peerToPeer)      // or .relay; the pairing stays, sync restarts
+try sync.setDirectOnly(on: true)         // P2P without n0's public relays and DNS discovery (off by default)
 try sync.setRelayUrl(url: nil)           // nil: the relay from the pairing code, else wss://relay.trybirdsong.org
 sync.syncStatus() -> SyncStatus          // state, mode, relayUrl, macName, macId, pairedAt, lastSync,
-                                         // pendingCommands, lastError
+                                         // pendingCommands, lastError, directOnly
 sync.setStatusListener(listener: l)      // SyncStatusListener.onStatus(status:), on a background thread
-try sync.unpair()                        // stops, deletes keys and link, wipes replica and command queue
+try await sync.unpair() -> Bool          // tells the Mac (goodbye) when it can, then stops, deletes keys
+                                         // and link, wipes replica and queue; true when the Mac was told
 try sync.registerPushToken(token: hex)   // APNs token, handed to the relay
 try await sync.syncNow(timeoutMs: 25_000) -> Bool   // for BGAppRefreshTask and silent pushes
 ```
@@ -136,9 +138,11 @@ try await sync.syncNow(timeoutMs: 25_000) -> Bool   // for BGAppRefreshTask and 
   rejected confirmation code.
 - **Confirmation.** `pair` runs the exchange and returns the 6-digit code. The link is
   saved only after `confirmPairing(matches: true)`.
-- **Modes.** `SyncMode.relay` uses `birdsong-sync`'s relay client. `.peerToPeer` is in
-  the API for the iroh transport that is built in `crates/sync` behind a `p2p` feature;
-  until it is wired in `Shared::transport`, it returns `MobileError.Unavailable`.
+- **Modes.** `SyncMode.relay` uses `birdsong-sync`'s relay client. `.peerToPeer` uses its
+  iroh transport (`phone_transport`), which dials the Mac with the hint from the pairing
+  code (saved in the link) and finds it again through mDNS and n0's DNS discovery.
+  `setDirectOnly(on: true)` turns off n0's relays and DNS discovery. `pair` fails at once
+  with `.Unavailable` when the Mac's code lacks the chosen mode.
 - **Data.** Records from the Mac go into the replica's own tables through
   `src/replica_store.rs` (`ReplicaStore` for `birdsong-sync`): messages and email as
   text, attachment metadata only, no calendar events. Each batch is one transaction
@@ -149,7 +153,10 @@ try await sync.syncNow(timeoutMs: 25_000) -> Bool   // for BGAppRefreshTask and 
 - **Commands.** Each queued command goes to the Mac under its queue id, which the Mac
   uses as its idempotency key. A retried failed command goes out as `<id>#<attempt>`,
   so the Mac runs it again instead of answering from its result cache. `Done` marks
-  the command delivered; `Failed` marks it failed with the Mac's message.
+  the command delivered; `Failed` marks it failed with the Mac's message. A send the
+  Mac may or may not have made (`outcome_unknown`: the Mac stopped during it) is marked
+  failed with "The Mac stopped while sending this. Check the chat to see if it was
+  sent." and is never sent again on its own.
 - **Revocation.** When the Mac removes the phone, the engine wipes the replica, the
   queue and the keys, and `syncStatus().state` becomes `.notPaired` with a `lastError`.
 - **Errors.** `MobileError` gained `.NotPaired`, `.Unavailable(message)`,

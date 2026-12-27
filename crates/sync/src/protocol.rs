@@ -320,6 +320,9 @@ pub enum SyncMessage {
     CommandResult { id: String, outcome: CommandOutcome },
     /// Hub → phone: this device was unpaired. The phone should wipe its replica.
     Revoked,
+    /// Phone → hub: the person unpaired this phone on the phone. The hub forgets it,
+    /// as if it was removed on the Mac.
+    Goodbye,
     Ping { nonce: u64 },
     Pong { nonce: u64 },
     Error { code: ErrorCode, message: String },

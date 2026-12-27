@@ -677,6 +677,46 @@ async fn revoked_device_is_rejected() {
     assert!(events.iter().any(|e| matches!(e, PhoneEvent::Synced { .. })));
 }
 
+#[tokio::test]
+async fn goodbye_from_a_phone_makes_the_hub_forget_it() {
+    let mut w = world();
+    let mut events = w.hub.subscribe();
+    let mut phone = w.pair("p").await;
+    let mut other = w.pair("other").await;
+    phone.client.hello().await.unwrap();
+    w.settle(&mut [&mut phone, &mut other]).await;
+    let id = phone.identity.device_id();
+    phone.client.goodbye().await.unwrap();
+    w.settle(&mut [&mut phone, &mut other]).await;
+    assert_eq!(w.hub.devices().len(), 1, "only the other phone is left");
+    assert!(!w.net.authorized(w.hub.device_id(), id));
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| e == HubEvent::DeviceRevoked(id)));
+    // A revoked client says nothing more.
+    assert!(phone.client.is_revoked());
+    phone.client.goodbye().await.unwrap();
+    assert!(w.hub_t.try_recv().is_none());
+}
+
+#[tokio::test]
+async fn a_cancelled_offer_pairs_nobody() {
+    let mut w = world();
+    let offer = w.hub.start_pairing(None, None, Duration::from_secs(60)).await.unwrap();
+    w.hub.cancel_pairing().await;
+    let phone = Identity::generate().unwrap();
+    let t = w.net.connect(phone.device_id());
+    let (_, req) = PhonePairing::start(offer.clone(), &phone, "late", "ios").unwrap();
+    // The memory transport still carries it (like a relay whose slot has not expired)…
+    t.send_pairing(offer.hub.device_id(), &offer.slot().unwrap(), req).await.unwrap();
+    let i = w.hub_t.try_recv().unwrap();
+    w.hub.handle_frame(i.from, &i.frame).await.unwrap();
+    // …but the hub has no offer for it any more.
+    assert!(w.hub.devices().is_empty());
+    assert!(w.rejected().iter().any(|r| r.contains("no open offer")));
+    // A new offer works again.
+    let _ = w.pair("next").await;
+    assert_eq!(w.hub.devices().len(), 1);
+}
+
 /// Seals a message with a copy of a client's link keys.
 fn seal_with(client: &mut Phone, msg: &SyncMessage) -> Vec<u8> {
     let mut channel = client.link().channel_for_tests();

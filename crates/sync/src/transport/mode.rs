@@ -28,7 +28,7 @@ impl TransportMode {
     pub fn available(self) -> bool {
         match self {
             Self::Relay => cfg!(feature = "relay-client"),
-            Self::PeerToPeer => cfg!(feature = "p2p"),
+            Self::PeerToPeer => cfg!(feature = "p2p-core"),
         }
     }
 }
@@ -40,7 +40,7 @@ pub struct TransportOptions {
     pub relay: super::relay::RelayConfig,
     /// `None`: [`IrohConfig::hub`](super::p2p::IrohConfig::hub) on the hub,
     /// [`IrohConfig::phone`](super::p2p::IrohConfig::phone) on a phone.
-    #[cfg(feature = "p2p")]
+    #[cfg(feature = "p2p-core")]
     pub p2p: Option<super::p2p::IrohConfig>,
 }
 
@@ -82,7 +82,7 @@ async fn hub_part(
     match mode {
         #[cfg(feature = "relay-client")]
         TransportMode::Relay => Ok(Arc::new(super::relay::RelayTransport::start(identity, options.relay.clone()))),
-        #[cfg(feature = "p2p")]
+        #[cfg(feature = "p2p-core")]
         TransportMode::PeerToPeer => {
             let config = options.p2p.clone().unwrap_or_else(super::p2p::IrohConfig::hub);
             let t = super::p2p::IrohTransport::start(identity, config).await?;
@@ -109,7 +109,7 @@ pub async fn phone_transport(
     match mode {
         #[cfg(feature = "relay-client")]
         TransportMode::Relay => Ok(Arc::new(super::relay::RelayTransport::start(identity, options.relay.clone()))),
-        #[cfg(feature = "p2p")]
+        #[cfg(feature = "p2p-core")]
         TransportMode::PeerToPeer => {
             let config = options.p2p.clone().unwrap_or_else(super::p2p::IrohConfig::phone);
             let t = super::p2p::IrohTransport::start(identity, config).await?;

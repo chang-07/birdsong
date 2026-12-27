@@ -40,7 +40,7 @@ use crate::pairing::PairingSlot;
 pub mod fanin;
 pub mod memory;
 pub mod mode;
-#[cfg(feature = "p2p")]
+#[cfg(feature = "p2p-core")]
 pub mod p2p;
 #[cfg(feature = "relay-client")]
 pub mod relay;
@@ -132,6 +132,21 @@ pub trait Transport: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Hub only: stop accepting pair requests for every slot opened so far (the
+    /// person cancelled pairing). A relay keeps its slot until it expires; the hub
+    /// ignores what still arrives through it.
+    async fn close_pairing(&self) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Hub only: get ready to make a pairing offer, waiting at most `timeout`. The
+    /// P2P transport waits until it reaches its home relay, so the hint holds the
+    /// relay URL. Returns false when it is not ready in time (the offer still works
+    /// on the same network).
+    async fn prepare_pairing(&self, _timeout: std::time::Duration) -> bool {
+        true
+    }
+
     /// Phone only: send a pair-request frame to a hub that has not authorized this
     /// device yet, proving knowledge of the pairing secret with `slot`'s token.
     async fn send_pairing(&self, to: DeviceId, _slot: &PairingSlot, frame: Vec<u8>) -> Result<(), TransportError> {
@@ -148,6 +163,13 @@ pub trait Transport: Send + Sync + 'static {
     /// [`PairingOffer::p2p_hint`](crate::pairing::PairingOffer::p2p_hint). `None`
     /// for transports that need no hint.
     fn pairing_hint(&self) -> Option<String> {
+        None
+    }
+
+    /// The mode frames from `peer` arrived in: the transport's own mode, or for a
+    /// [`fanin::FanInTransport`] the part the peer was last heard on. `None` when
+    /// unknown (never heard, or a test transport).
+    fn peer_mode(&self, _peer: DeviceId) -> Option<TransportMode> {
         None
     }
 
@@ -183,11 +205,20 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
     async fn send_pairing(&self, to: DeviceId, slot: &PairingSlot, frame: Vec<u8>) -> Result<(), TransportError> {
         (**self).send_pairing(to, slot, frame).await
     }
+    async fn close_pairing(&self) -> Result<(), TransportError> {
+        (**self).close_pairing().await
+    }
+    async fn prepare_pairing(&self, timeout: std::time::Duration) -> bool {
+        (**self).prepare_pairing(timeout).await
+    }
     async fn register_push_token(&self, token: &str) -> Result<(), TransportError> {
         (**self).register_push_token(token).await
     }
     fn pairing_hint(&self) -> Option<String> {
         (**self).pairing_hint()
+    }
+    fn peer_mode(&self, peer: DeviceId) -> Option<TransportMode> {
+        (**self).peer_mode(peer)
     }
     async fn close(&self) {
         (**self).close().await

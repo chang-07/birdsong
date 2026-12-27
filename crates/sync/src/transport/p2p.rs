@@ -31,8 +31,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(feature = "p2p-dns")]
 use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh::endpoint::{Connection, ConnectionError, PortmapperConfig, RecvStream, VarInt, presets};
+use iroh::endpoint::{BindOpts, Connection, ConnectionError, PortmapperConfig, RecvStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, RelayUrl, SecretKey};
 use parking_lot::Mutex;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
@@ -95,8 +96,12 @@ pub struct IrohConfig {
     pub local_discovery: LocalDiscovery,
     /// Ask the router for a port mapping (UPnP, NAT-PMP, PCP).
     pub port_mapping: bool,
-    /// The UDP address to listen on. `None`: all interfaces, a random port.
+    /// The UDP address to listen on. `None`: all interfaces (see `port`).
     pub bind_addr: Option<SocketAddr>,
+    /// With no `bind_addr`: the UDP port to listen on, on every IPv4 and IPv6
+    /// interface. `None` or `0`: a random free port. The hub keeps the same port
+    /// across restarts, so the direct addresses in a phone's saved hint stay valid.
+    pub port: Option<u16>,
     pub reconnect_min: Duration,
     pub reconnect_max: Duration,
     pub connect_timeout: Duration,
@@ -121,6 +126,7 @@ impl IrohConfig {
             local_discovery: LocalDiscovery::Browse,
             port_mapping: true,
             bind_addr: None,
+            port: None,
             reconnect_min: Duration::from_millis(250),
             reconnect_max: Duration::from_secs(60),
             connect_timeout: Duration::from_secs(15),
@@ -302,12 +308,14 @@ impl IrohTransport {
         if !config.port_mapping {
             builder = builder.portmapper_config(PortmapperConfig::Disabled);
         }
+        #[cfg(feature = "p2p-dns")]
         if config.dns_discovery {
             builder = builder
                 .address_lookup(PkarrPublisher::n0_dns())
                 .address_lookup(PkarrResolver::n0_dns())
                 .address_lookup(DnsAddressLookup::n0_dns());
         }
+        #[cfg(feature = "p2p-mdns")]
         if config.local_discovery != LocalDiscovery::Off {
             builder = builder.address_lookup(
                 iroh_mdns_address_lookup::MdnsAddressLookup::builder()
@@ -315,11 +323,17 @@ impl IrohTransport {
                     .advertise(config.local_discovery == LocalDiscovery::Advertise),
             );
         }
+        let bad = |e: iroh::endpoint::InvalidSocketAddr| TransportError::Other(format!("bad bind address: {e}"));
         if let Some(addr) = config.bind_addr {
+            builder = builder.clear_ip_transports().bind_addr(addr).map_err(bad)?;
+        } else if let Some(port) = config.port.filter(|p| *p != 0) {
+            // IPv6 is optional: a network without it must not stop the endpoint.
             builder = builder
                 .clear_ip_transports()
-                .bind_addr(addr)
-                .map_err(|e| TransportError::Other(format!("bad bind address: {e}")))?;
+                .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                .map_err(bad)?
+                .bind_addr_with_opts(SocketAddr::from(([0u16; 8], port)), BindOpts::default().set_is_required(false))
+                .map_err(bad)?;
         }
         let endpoint = builder.bind().await.map_err(|e| TransportError::Other(format!("iroh bind failed: {e}")))?;
 
@@ -761,6 +775,10 @@ impl Transport for IrohTransport {
         self.shared.id
     }
 
+    fn peer_mode(&self, _peer: DeviceId) -> Option<super::TransportMode> {
+        Some(super::TransportMode::PeerToPeer)
+    }
+
     async fn send(&self, to: DeviceId, frame: Vec<u8>) -> Result<(), TransportError> {
         if frame.len() > MAX_FRAME_LEN {
             return Err(TransportError::TooLarge);
@@ -844,6 +862,23 @@ impl Transport for IrohTransport {
         Shared::slot_open(&mut inner);
         inner.slots.push((slot.token_hash(), slot.expires_at));
         Ok(())
+    }
+
+    /// Closes every open slot. Unknown devices that are connected but not yet
+    /// authorized are cut off now.
+    async fn close_pairing(&self) -> Result<(), TransportError> {
+        let mut inner = self.shared.inner.lock();
+        inner.slots.clear();
+        for (peer, l) in &inner.links {
+            if !inner.allowed.contains(peer) && !l.ready {
+                close_conn(&l.conn, CLOSE_NOT_AUTHORIZED, b"pairing closed");
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_pairing(&self, timeout: Duration) -> bool {
+        self.wait_online(timeout).await
     }
 
     /// Sends the pair request over the connection to the hub, which must have been

@@ -1107,8 +1107,14 @@ public protocol BirdsongSyncProtocol: AnyObject, Sendable {
     func registerPushToken(token: String) throws 
     
     /**
+     * Peer-to-peer: `true` uses only direct connections, with no public relay
+     * and no DNS discovery. Off by default. Sync restarts when it was running.
+     */
+    func setDirectOnly(on: Bool) throws 
+    
+    /**
      * Changes how the phone reaches the Mac. The pairing stays. Sync restarts
-     * when it was running. Peer-to-peer fails with `Unavailable` until it lands.
+     * when it was running. The Mac must listen in that mode too.
      */
     func setMode(mode: SyncMode) throws 
     
@@ -1142,11 +1148,13 @@ public protocol BirdsongSyncProtocol: AnyObject, Sendable {
     func syncStatus()  -> SyncStatus
     
     /**
-     * Forgets the Mac: stops sync, deletes the keys and the link from the
-     * Keychain, and deletes every synced message and queued command. The Mac
-     * still lists this iPhone until someone removes it there.
+     * Forgets the Mac: tells the Mac first when sync runs and can reach it (the
+     * Mac then removes this iPhone), stops sync, deletes the keys and the link
+     * from the Keychain, and deletes every synced message and queued command.
+     * Returns whether the Mac was told; if not, the Mac lists this iPhone until
+     * someone removes it there.
      */
-    func unpair() throws 
+    func unpair() async throws  -> Bool
     
 }
 /**
@@ -1266,8 +1274,21 @@ open func registerPushToken(token: String)throws   {try rustCallWithError(FfiCon
 }
     
     /**
+     * Peer-to-peer: `true` uses only direct connections, with no public relay
+     * and no DNS discovery. Off by default. Sync restarts when it was running.
+     */
+open func setDirectOnly(on: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_set_direct_only(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(on),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * Changes how the phone reaches the Mac. The pairing stays. Sync restarts
-     * when it was running. Peer-to-peer fails with `Unavailable` until it lands.
+     * when it was running. The Mac must listen in that mode too.
      */
 open func setMode(mode: SyncMode)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
         uniffiCallStatus in
@@ -1355,16 +1376,26 @@ open func syncStatus() -> SyncStatus  {
 }
     
     /**
-     * Forgets the Mac: stops sync, deletes the keys and the link from the
-     * Keychain, and deletes every synced message and queued command. The Mac
-     * still lists this iPhone until someone removes it there.
+     * Forgets the Mac: tells the Mac first when sync runs and can reach it (the
+     * Mac then removes this iPhone), stops sync, deletes the keys and the link
+     * from the Keychain, and deletes every synced message and queued command.
+     * Returns whether the Mac was told; if not, the Mac lists this iPhone until
+     * someone removes it there.
      */
-open func unpair()throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
-        uniffiCallStatus in
-    uniffi_birdsong_mobile_fn_method_birdsongsync_unpair(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-}
+open func unpair()async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_birdsong_mobile_fn_method_birdsongsync_unpair(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_birdsong_mobile_rust_future_poll_i8,
+            completeFunc: ffi_birdsong_mobile_rust_future_complete_i8,
+            freeFunc: ffi_birdsong_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
 }
     
 
@@ -3105,6 +3136,10 @@ public struct SyncStatus: Equatable, Hashable {
     public var state: SyncState
     public var mode: SyncMode
     /**
+     * Peer-to-peer uses only direct connections (no public relay, no DNS discovery).
+     */
+    public var directOnly: Bool
+    /**
      * The relay in use (or used when sync starts).
      */
     public var relayUrl: String
@@ -3134,6 +3169,9 @@ public struct SyncStatus: Equatable, Hashable {
     // declare one manually.
     public init(state: SyncState, mode: SyncMode, 
         /**
+         * Peer-to-peer uses only direct connections (no public relay, no DNS discovery).
+         */directOnly: Bool, 
+        /**
          * The relay in use (or used when sync starts).
          */relayUrl: String, 
         /**
@@ -3153,6 +3191,7 @@ public struct SyncStatus: Equatable, Hashable {
          */lastError: String?) {
         self.state = state
         self.mode = mode
+        self.directOnly = directOnly
         self.relayUrl = relayUrl
         self.macName = macName
         self.macId = macId
@@ -3180,6 +3219,7 @@ public struct FfiConverterTypeSyncStatus: FfiConverterRustBuffer {
             try SyncStatus(
                 state: FfiConverterTypeSyncState.read(from: &buf), 
                 mode: FfiConverterTypeSyncMode.read(from: &buf), 
+                directOnly: FfiConverterBool.read(from: &buf), 
                 relayUrl: FfiConverterString.read(from: &buf), 
                 macName: FfiConverterOptionString.read(from: &buf), 
                 macId: FfiConverterOptionString.read(from: &buf), 
@@ -3193,6 +3233,7 @@ public struct FfiConverterTypeSyncStatus: FfiConverterRustBuffer {
     public static func write(_ value: SyncStatus, into buf: inout [UInt8]) {
         FfiConverterTypeSyncState.write(value.state, into: &buf)
         FfiConverterTypeSyncMode.write(value.mode, into: &buf)
+        FfiConverterBool.write(value.directOnly, into: &buf)
         FfiConverterString.write(value.relayUrl, into: &buf)
         FfiConverterOptionString.write(value.macName, into: &buf)
         FfiConverterOptionString.write(value.macId, into: &buf)
@@ -3933,7 +3974,7 @@ public enum SyncMode: Equatable, Hashable {
      */
     case relay
     /**
-     * Straight to the Mac with iroh. Not in this build yet.
+     * Straight to the Mac with iroh: on the same Wi-Fi, or over the internet.
      */
     case peerToPeer
 
@@ -4582,7 +4623,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_birdsong_mobile_checksum_method_birdsongsync_register_push_token() != 62918) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_mode() != 54576) {
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_direct_only() != 41961) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_mode() != 53279) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_relay_url() != 34829) {
@@ -4603,7 +4647,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_birdsong_mobile_checksum_method_birdsongsync_sync_status() != 2471) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_unpair() != 41146) {
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_unpair() != 13570) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_birdsong_mobile_checksum_method_keystore_load() != 61250) {

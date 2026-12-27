@@ -30,6 +30,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>Birdsong uses the camera only to scan the pairing code that your Mac shows.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>With Peer-to-peer sync, Birdsong connects straight to your Mac on this network.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

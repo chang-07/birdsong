@@ -1275,6 +1275,9 @@ async fn pump(this: WeakEntity<Model>, mut events: UnboundedReceiver<EngineEvent
                 m.engine.apply_status(&id, state, detail);
             }
             let ids = std::mem::take(&mut delivered);
+            if changed {
+                crate::iphone::store_changed(cx);
+            }
             let set = changed.then(|| ChangedSet { ids: ids.iter().cloned().collect(), unscoped });
             m.on_engine(set, cx);
             crate::agent::delivered(&m.store, ids.clone(), cx);

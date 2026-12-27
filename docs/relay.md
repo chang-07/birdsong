@@ -187,7 +187,7 @@ Files: `deploy/relay/birdsong-relay.service`. Build the binary with `deploy/rela
 
 ### Optional: iroh relay for P2P mode
 
-P2P mode (not written yet) will use iroh. iroh needs relay servers for hole punching and as a fallback; by default it uses the public n0 relays. The compose file has an `iroh-relay` service behind the `iroh` profile, so Birdsong can run its own:
+P2P mode uses iroh. iroh needs relay servers for hole punching and as a fallback; by default it uses the public n0 relays. The compose file has an `iroh-relay` service behind the `iroh` profile, so Birdsong can run its own:
 
 ```bash
 # relay.env: IROH_RELAY_HOST=iroh.trybirdsong.org (and its DNS record)

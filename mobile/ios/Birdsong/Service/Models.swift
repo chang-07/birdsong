@@ -123,6 +123,8 @@ struct Message: Identifiable, Codable, Sendable, Hashable {
     var to: [String] = []
     var cc: [String] = []
     var delivery: DeliveryState = .sent
+    /// Why a send failed, in plain words, shown under it. `nil` for other messages.
+    var deliveryNote: String? = nil
 }
 
 /// Who wrote a draft. Labels match the Mac (`crates/app/src/drafts_ui.rs`).
@@ -238,7 +240,7 @@ enum SyncMode: String, CaseIterable, Codable, Sendable, Hashable, Identifiable {
         case .onServer:
             "Your phone and Mac sync through the Birdsong relay, end-to-end encrypted, so it works even when the Mac is asleep for a short time."
         case .peerToPeer:
-            "Your phone connects straight to your Mac over the internet, and no Birdsong server keeps your data."
+            "Your phone connects straight to your Mac, at home or over the internet, and no Birdsong server keeps your data."
         }
     }
 
@@ -283,6 +285,8 @@ struct SyncStatus: Sendable, Hashable {
     var pendingCommands: Int = 0
     /// The last sync problem, in plain words. `nil` after the next success.
     var lastError: String? = nil
+    /// Peer-to-peer uses only direct connections: no public relay, no DNS discovery.
+    var directOnly: Bool = false
 
     static let unpaired = SyncStatus(connection: .notPaired, mode: nil, mac: nil, lastSync: nil)
 }

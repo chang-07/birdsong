@@ -57,7 +57,11 @@ protocol BirdsongService: AnyObject, Sendable {
     /// Sets the relay for on-server sync. `nil` goes back to the Mac's relay.
     func setRelayURL(_ url: String?) async throws
 
-    /// Forgets the Mac and deletes the local replica.
+    /// Peer-to-peer: `true` uses only direct connections (no public relay, no DNS discovery).
+    func setDirectOnly(_ on: Bool) async throws
+
+    /// Forgets the Mac and deletes the local replica. Tells the Mac first when it
+    /// can reach it, so the Mac removes this iPhone too.
     func unpair() async throws
 
     /// Gives the APNs device token to the sync layer, so the relay can wake the app.

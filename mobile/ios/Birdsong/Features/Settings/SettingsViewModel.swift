@@ -42,6 +42,18 @@ final class SettingsViewModel {
         }
     }
 
+    /// Peer-to-peer: use only direct connections, or let n0's public relays and DNS
+    /// discovery help the iPhone find the Mac.
+    func setDirectOnly(_ on: Bool) async {
+        guard on != status.directOnly else { return }
+        do {
+            try await service.setDirectOnly(on)
+            status = await service.syncStatus()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     /// Forgets the Mac. The app goes back to onboarding.
     func unpair() async -> Bool {
         isUnpairing = true

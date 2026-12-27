@@ -16,8 +16,10 @@ use async_trait::async_trait;
 use birdsong_core::{Configuration, Engine, Millis, Store, SyncConfig, SyncMode, paths, secrets, storage};
 use birdsong_sync::hub::{CommandHandler, DeviceInfo, Dispatcher, Hub, HubConfig, HubControl, HubEvent, HubState, StoreCommandHandler};
 use birdsong_sync::protocol::{Command, CommandError, CommandOutcome};
-use birdsong_sync::transport::relay::{DEFAULT_RELAY_URL, RelayConfig, RelayTransport};
-use birdsong_sync::{ConnectionState, DeviceId, Identity, PairingOffer, Transport, TransportEvent};
+use birdsong_sync::transport::p2p::{IrohConfig, RelayChoice};
+use birdsong_sync::transport::relay::{DEFAULT_RELAY_URL, RelayConfig};
+use birdsong_sync::transport::{TransportOptions, hub_transport};
+use birdsong_sync::{ConnectionState, DeviceId, Identity, PairingOffer, Transport, TransportEvent, TransportMode};
 use gpui_kit::{App, Global, Image, ImageFormat};
 use parking_lot::Mutex;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -48,10 +50,13 @@ pub fn mode_title(mode: SyncMode) -> &'static str {
     }
 }
 
+/// The help line of "Use only direct connections".
+pub const DIRECT_ONLY_HELP: &str = "Your iPhone reaches this Mac only on the same network or at a direct address, with no public relays or DNS discovery.";
+
 pub fn mode_help(mode: SyncMode) -> &'static str {
     match mode {
         SyncMode::OnServer => "The Birdsong relay passes encrypted data between this Mac and your iPhone, even when one of them is asleep. It cannot read the data.",
-        SyncMode::PeerToPeer => "This Mac and your iPhone connect directly. Public relays may help them find each other, and they cannot read the data either.",
+        SyncMode::PeerToPeer => "This Mac and your iPhone connect directly, at home or over the internet. Public relays may help them find each other, and they cannot read the data either.",
     }
 }
 
@@ -233,6 +238,8 @@ pub struct Pairing {
 pub struct SyncView {
     pub enabled: bool,
     pub mode: SyncMode,
+    /// Peer-to-peer uses only direct connections.
+    pub direct_only: bool,
     pub status: Status,
     pub phones: Vec<Phone>,
     pub pairing: Option<Pairing>,
@@ -242,7 +249,15 @@ pub struct SyncView {
 
 impl Default for SyncView {
     fn default() -> Self {
-        Self { enabled: false, mode: SyncMode::OnServer, status: Status::Off, phones: Vec::new(), pairing: None, error: None }
+        Self {
+            enabled: false,
+            mode: SyncMode::OnServer,
+            direct_only: false,
+            status: Status::Off,
+            phones: Vec::new(),
+            pairing: None,
+            error: None,
+        }
     }
 }
 
@@ -326,25 +341,92 @@ fn phones_from(devices: Vec<DeviceInfo>, modes: &PhoneModes, current: SyncMode) 
 
 // ---------- the transport ----------
 
-/// Makes the transport for `mode`. Peer-to-peer comes from `birdsong-sync`'s P2P
-/// transport once it is in the build; this is the one place to plug it in.
-fn make_transport(mode: SyncMode, identity: &Identity, relay_url: &str) -> Result<Arc<dyn Transport>, String> {
+/// How long "Pair an iPhone" waits for the P2P transport to reach its home relay,
+/// so the QR code holds the relay URL. On timeout the code still works nearby.
+const PREPARE_PAIRING: Duration = Duration::from_secs(5);
+
+fn wire_mode(mode: SyncMode) -> TransportMode {
     match mode {
-        SyncMode::OnServer => Ok(Arc::new(RelayTransport::start(identity, RelayConfig::new(relay_url)))),
-        SyncMode::PeerToPeer => Err("Peer-to-peer is not in this version of Birdsong yet. Use On-server sync for now.".into()),
+        SyncMode::OnServer => TransportMode::Relay,
+        SyncMode::PeerToPeer => TransportMode::PeerToPeer,
     }
 }
 
-/// The hint a P2P transport puts in the QR code (for example an iroh ticket).
-fn p2p_hint(_mode: SyncMode) -> Option<String> {
-    None
+fn app_mode(mode: TransportMode) -> SyncMode {
+    match mode {
+        TransportMode::Relay => SyncMode::OnServer,
+        TransportMode::PeerToPeer => SyncMode::PeerToPeer,
+    }
+}
+
+/// The modes the hub listens on: the chosen mode first, then the mode of each
+/// paired phone. Phones that were paired in the other mode keep working.
+fn listen_modes(current: SyncMode, modes: &PhoneModes, paired: &[DeviceId]) -> Vec<TransportMode> {
+    let mut out = vec![wire_mode(current)];
+    for id in paired {
+        if let Some(m) = modes.get(&id.to_hex()).copied().map(wire_mode)
+            && !out.contains(&m)
+        {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// The iroh settings of the hub. "Use only direct connections" turns off n0's
+/// public relays and DNS discovery; mDNS on the local network stays on.
+fn p2p_config(direct_only: bool, port: u16) -> IrohConfig {
+    let mut c = IrohConfig::hub();
+    c.port = Some(port);
+    if direct_only {
+        c.relays = RelayChoice::Disabled;
+        c.dns_discovery = false;
+    }
+    c
+}
+
+/// A free UDP port, chosen by the system.
+fn free_port() -> Option<u16> {
+    std::net::UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.local_addr()).map(|a| a.port()).ok()
+}
+
+/// The P2P listen port: the saved one, else a new free port. Returns the port and
+/// whether it is new (and must be saved).
+fn listen_port(saved: Option<u16>) -> Option<(u16, bool)> {
+    match saved.filter(|p| *p != 0) {
+        Some(p) => Some((p, false)),
+        None => free_port().map(|p| (p, true)),
+    }
+}
+
+/// Starts the transport for `modes`. `paired` go on the P2P allow-list, which
+/// lives in memory and must be filled again at every start.
+async fn make_transport(
+    modes: &[TransportMode],
+    identity: &Identity,
+    paired: &[DeviceId],
+    relay_url: &str,
+    p2p: Option<IrohConfig>,
+) -> Result<Arc<dyn Transport>, String> {
+    let options = TransportOptions { relay: RelayConfig::new(relay_url), p2p };
+    hub_transport(modes, identity, paired, &options).await.map_err(|e| e.to_string())
+}
+
+/// The hint for the QR code: how a peer-to-peer phone dials this Mac. Only when
+/// the hub listens in that mode. Call after [`Transport::prepare_pairing`].
+fn p2p_hint(transport: &dyn Transport, modes: &[TransportMode]) -> Option<String> {
+    modes.contains(&TransportMode::PeerToPeer).then(|| transport.pairing_hint()).flatten()
 }
 
 // ---------- the supervisor ----------
 
 pub enum Request {
     Pair,
+    /// Close the pairing offer now.
+    CancelPairing,
     Revoke(DeviceId),
+    /// The store changed: push to the phones now instead of at the next poll.
+    Nudge,
     /// Stop the hub. `forget_changes` also turns off the store's change log.
     Stop { forget_changes: bool },
 }
@@ -352,6 +434,7 @@ pub enum Request {
 struct Start {
     engine: Arc<Engine>,
     mode: SyncMode,
+    direct_only: bool,
     relay_url: String,
     state_path: PathBuf,
     phones_path: PathBuf,
@@ -377,14 +460,48 @@ fn computer_name() -> String {
         .unwrap_or_else(|| "Mac".into())
 }
 
-async fn refresh_phones(ctl: &mpsc::Sender<HubControl>, modes: &PhoneModes, mode: SyncMode, view: &Mutex<SyncView>, notify: &Notify) {
-    let (reply, rx) = oneshot::channel();
-    if ctl.send(HubControl::Devices { reply }).await.is_err() {
-        return;
+/// Records the mode each phone was last heard in, so a phone that changed its
+/// mode still reaches this Mac after a restart. Returns whether anything changed.
+fn learn_modes(transport: &dyn Transport, devices: &[DeviceInfo], modes: &mut PhoneModes) -> bool {
+    let mut changed = false;
+    for d in devices {
+        if let Some(m) = transport.peer_mode(d.id).map(app_mode) {
+            changed |= modes.insert(d.id.to_hex(), m) != Some(m);
+        }
     }
-    if let Ok(devices) = rx.await {
-        let phones = phones_from(devices, modes, mode);
-        set_view(view, notify, |v| v.phones = phones);
+    changed
+}
+
+struct Phones<'a> {
+    ctl: &'a mpsc::Sender<HubControl>,
+    transport: &'a dyn Transport,
+    path: &'a Path,
+    mode: SyncMode,
+    view: &'a Mutex<SyncView>,
+    notify: &'a Notify,
+}
+
+impl Phones<'_> {
+    async fn refresh(&self, modes: &mut PhoneModes) {
+        let (reply, rx) = oneshot::channel();
+        if self.ctl.send(HubControl::Devices { reply }).await.is_err() {
+            return;
+        }
+        if let Ok(devices) = rx.await {
+            if learn_modes(self.transport, &devices, modes) {
+                save_modes(self.path, modes);
+            }
+            let phones = phones_from(devices, modes, self.mode);
+            set_view(self.view, self.notify, |v| v.phones = phones);
+        }
+    }
+}
+
+async fn save_state(state: &HubState, path: &Path) {
+    let (state, path) = (state.clone(), path.to_path_buf());
+    let saved = tokio::task::spawn_blocking(move || state.save(&path)).await;
+    if let Ok(Err(e)) = saved {
+        tracing::warn!("could not save the sync state: {e}");
     }
 }
 
@@ -397,12 +514,37 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
     let store = start.engine.store.clone();
     let path = start.state_path.clone();
     let loaded = tokio::task::spawn_blocking(move || (HubState::load_or_create(&path), computer_name())).await;
-    let (state, name) = match loaded {
+    let (mut state, name) = match loaded {
         Ok((Ok(state), name)) => (state, name),
         Ok((Err(e), _)) => return fail(&view, &notify, format!("could not read the sync keys ({e})")),
         Err(e) => return fail(&view, &notify, e.to_string()),
     };
-    let transport = match make_transport(start.mode, &state.identity, &start.relay_url) {
+    let mut modes = load_modes(&start.phones_path);
+    let paired: Vec<DeviceId> = state.devices.iter().map(|d| d.id).collect();
+    let listen = listen_modes(start.mode, &modes, &paired);
+    let p2p = listen.contains(&TransportMode::PeerToPeer);
+    let mut port = None;
+    if p2p {
+        let Some((p, new)) = listen_port(state.p2p_port) else { return fail(&view, &notify, "no free network port".into()) };
+        if new {
+            state.p2p_port = Some(p);
+            save_state(&state, &start.state_path).await;
+        }
+        port = Some(p);
+    }
+    let config = |p: Option<u16>| p.map(|p| p2p_config(start.direct_only, p));
+    let mut made = make_transport(&listen, &state.identity, &paired, &start.relay_url, config(port)).await;
+    if made.is_err()
+        && p2p
+        && let Some(p) = free_port()
+    {
+        // Another app took the saved port: move to a new one.
+        tracing::warn!("peer-to-peer port {port:?} is not free; moving to {p}");
+        state.p2p_port = Some(p);
+        save_state(&state, &start.state_path).await;
+        made = make_transport(&listen, &state.identity, &paired, &start.relay_url, config(Some(p))).await;
+    }
+    let transport = match made {
         Ok(t) => t,
         Err(why) => return fail(&view, &notify, why),
     };
@@ -419,10 +561,10 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
     let mut hub_events = hub.subscribe();
     let (ctl, ctl_rx) = mpsc::channel(16);
     let hub_task = tokio::spawn(hub.run(ctl_rx, POLL));
-    let mut modes = load_modes(&start.phones_path);
     let status = Status::from_transport(transport.state());
     set_view(&view, &notify, |v| v.status = status);
-    refresh_phones(&ctl, &modes, start.mode, &view, &notify).await;
+    let phones = Phones { ctl: &ctl, transport: &*transport, path: &start.phones_path, mode: start.mode, view: &view, notify: &notify };
+    phones.refresh(&mut modes).await;
 
     let mut tick = tokio::time::interval(DEVICE_REFRESH);
     let mut forget_changes = false;
@@ -434,10 +576,22 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
                     forget_changes = f;
                     break;
                 }
+                Some(Request::Nudge) => {
+                    // A full queue means a push is already on its way.
+                    let _ = ctl.try_send(HubControl::Nudge);
+                }
+                Some(Request::CancelPairing) => {
+                    let _ = ctl.send(HubControl::CancelPairing).await;
+                    set_view(&view, &notify, |v| v.pairing = None);
+                }
                 Some(Request::Pair) => {
-                    let relay = (start.mode == SyncMode::OnServer).then(|| start.relay_url.clone());
+                    if !transport.prepare_pairing(PREPARE_PAIRING).await && p2p && !start.direct_only {
+                        tracing::info!("the pairing code has no relay yet; it works on the same network");
+                    }
+                    let relay = listen.contains(&TransportMode::Relay).then(|| start.relay_url.clone());
+                    let hint = p2p_hint(&*transport, &listen);
                     let (reply, rx) = oneshot::channel();
-                    let asked = ctl.send(HubControl::StartPairing { relay_url: relay, p2p_hint: p2p_hint(start.mode), ttl: PAIRING_TTL, reply }).await;
+                    let asked = ctl.send(HubControl::StartPairing { relay_url: relay, p2p_hint: hint, ttl: PAIRING_TTL, reply }).await;
                     let result = match (asked, rx.await) {
                         (Ok(()), Ok(Ok(offer))) => pairing_for(&offer).ok_or_else(|| "could not draw the QR code".to_string()),
                         (Ok(()), Ok(Err(e))) => Err(e.to_string()),
@@ -455,15 +609,11 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
                     let (reply, rx) = oneshot::channel();
                     let asked = ctl.send(HubControl::Revoke { device: id, reply }).await;
                     match (asked, rx.await) {
-                        (Ok(()), Ok(Ok(_))) => {
-                            if modes.remove(&id.to_hex()).is_some() {
-                                save_modes(&start.phones_path, &modes);
-                            }
-                        }
+                        (Ok(()), Ok(Ok(_))) => forget_mode(&mut modes, id, &start.phones_path),
                         (Ok(()), Ok(Err(e))) => set_view(&view, &notify, |v| v.error = Some(format!("Couldn't remove the iPhone: {e}"))),
                         _ => set_view(&view, &notify, |v| v.error = Some("Couldn't remove the iPhone: sync stopped".into())),
                     }
-                    refresh_phones(&ctl, &modes, start.mode, &view, &notify).await;
+                    phones.refresh(&mut modes).await;
                 }
             },
             ev = transport_events.recv() => match ev {
@@ -477,7 +627,9 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
             },
             ev = hub_events.recv() => match ev {
                 Ok(HubEvent::DevicePaired { device, sas }) => {
-                    modes.insert(device.id.to_hex(), start.mode);
+                    // The mode the pair request came in, else this Mac's mode.
+                    let mode = transport.peer_mode(device.id).map(app_mode).unwrap_or(start.mode);
+                    modes.insert(device.id.to_hex(), mode);
                     save_modes(&start.phones_path, &modes);
                     let code = birdsong_sync::pairing::format_sas(&sas);
                     set_view(&view, &notify, |v| {
@@ -485,15 +637,18 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
                             p.confirmed = Some(Confirmation { phone: device.name.clone(), code });
                         }
                     });
-                    refresh_phones(&ctl, &modes, start.mode, &view, &notify).await;
+                    phones.refresh(&mut modes).await;
                 }
-                Ok(HubEvent::DeviceRevoked(_) | HubEvent::CommandHandled { .. }) => {
-                    refresh_phones(&ctl, &modes, start.mode, &view, &notify).await;
+                Ok(HubEvent::DeviceRevoked(id)) => {
+                    // Removed here, or the phone unpaired itself.
+                    forget_mode(&mut modes, id, &start.phones_path);
+                    phones.refresh(&mut modes).await;
                 }
+                Ok(HubEvent::CommandHandled { .. }) => phones.refresh(&mut modes).await,
                 Ok(HubEvent::FrameRejected { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = tick.tick() => refresh_phones(&ctl, &modes, start.mode, &view, &notify).await,
+            _ = tick.tick() => phones.refresh(&mut modes).await,
         }
     }
     drop(ctl);
@@ -510,6 +665,12 @@ async fn supervise(start: Start, mut requests: mpsc::Receiver<Request>, view: Ar
         v.status = Status::Off;
         v.pairing = None;
     });
+}
+
+fn forget_mode(modes: &mut PhoneModes, id: DeviceId, path: &Path) {
+    if modes.remove(&id.to_hex()).is_some() {
+        save_modes(path, modes);
+    }
 }
 
 fn fail(view: &Mutex<SyncView>, notify: &Notify, why: String) {
@@ -536,7 +697,7 @@ impl Global for IPhoneSync {}
 /// Sets up iPhone sync at launch and starts the hub if it was on.
 pub fn install(engine: Arc<Engine>, config: SyncConfig, cx: &mut App) {
     let (notify, mut woken) = mpsc::unbounded_channel();
-    let view = Arc::new(Mutex::new(SyncView { enabled: config.enabled, mode: config.mode, ..Default::default() }));
+    let view = Arc::new(Mutex::new(SyncView { enabled: config.enabled, mode: config.mode, direct_only: config.direct_only, ..Default::default() }));
     let inert = std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some();
     cx.set_global(IPhoneSync { view, engine, notify, requests: None, task: None, config, inert });
     cx.spawn(async move |cx| {
@@ -566,6 +727,7 @@ fn start(cx: &mut App) {
     let start = Start {
         engine: s.engine.clone(),
         mode: s.config.mode,
+        direct_only: s.config.direct_only,
         relay_url: relay_url(&s.config),
         state_path: secrets::path(HUB_STATE_KEY),
         phones_path: paths::support_dir().join(PHONES_FILE),
@@ -604,6 +766,7 @@ fn save(cx: &mut App, f: impl FnOnce(&mut SyncConfig)) -> bool {
                     let mut v = s.view.lock();
                     v.enabled = config.enabled;
                     v.mode = config.mode;
+                    v.direct_only = config.direct_only;
                     v.error = None;
                 }
                 s.config = config;
@@ -648,10 +811,34 @@ pub fn pair(cx: &mut App) {
     send(cx, Request::Pair);
 }
 
-/// Hides the QR code. The code stops working when it expires.
+/// Hides the QR code and closes the pairing offer at once: a phone that scans
+/// it now gets no answer.
 pub fn close_pairing(cx: &mut App) {
     if let Some(s) = cx.try_global::<IPhoneSync>() {
         s.view.lock().pairing = None;
+    }
+    send(cx, Request::CancelPairing);
+}
+
+/// The store changed (the engine said so): push to the phones now. The hub still
+/// polls once per second for changes made outside the app (CLI, MCP).
+pub fn store_changed(cx: &App) {
+    if let Some(tx) = cx.try_global::<IPhoneSync>().and_then(|s| s.requests.as_ref()) {
+        // A full queue already holds work that pushes; nothing is lost.
+        let _ = tx.try_send(Request::Nudge);
+    }
+}
+
+/// "Use only direct connections" for Peer-to-peer: no public relay, no DNS
+/// discovery. Restarts the hub when it runs.
+pub fn set_direct_only(on: bool, cx: &mut App) {
+    let running = cx.try_global::<IPhoneSync>().is_some_and(|s| s.requests.is_some());
+    if !save(cx, |c| c.direct_only = on) {
+        return;
+    }
+    if running {
+        stop(cx, false);
+        start(cx);
     }
 }
 
@@ -873,9 +1060,66 @@ mod tests {
     }
 
     #[test]
-    fn peer_to_peer_without_a_transport_says_so() {
-        let id = Identity::generate().unwrap();
-        let err = make_transport(SyncMode::PeerToPeer, &id, DEFAULT_RELAY_URL).err().unwrap();
-        assert!(err.contains("On-server"));
+    fn the_hub_listens_in_the_chosen_mode_and_in_each_paired_phones_mode() {
+        let (a, b, gone) = (DeviceId([1; 16]), DeviceId([2; 16]), DeviceId([3; 16]));
+        let mut modes = PhoneModes::new();
+        modes.insert(a.to_hex(), SyncMode::OnServer);
+        modes.insert(b.to_hex(), SyncMode::OnServer);
+        // A phone that is no longer paired does not count.
+        modes.insert(gone.to_hex(), SyncMode::PeerToPeer);
+        assert_eq!(listen_modes(SyncMode::PeerToPeer, &modes, &[a, b]), vec![TransportMode::PeerToPeer, TransportMode::Relay]);
+        assert_eq!(listen_modes(SyncMode::OnServer, &modes, &[a, b]), vec![TransportMode::Relay]);
+        assert_eq!(listen_modes(SyncMode::OnServer, &modes, &[a, gone]), vec![TransportMode::Relay, TransportMode::PeerToPeer]);
+        assert_eq!(listen_modes(SyncMode::OnServer, &PhoneModes::new(), &[]), vec![TransportMode::Relay]);
+    }
+
+    #[test]
+    fn direct_only_turns_off_relays_and_dns_but_keeps_the_port() {
+        let open = p2p_config(false, 50123);
+        assert_eq!((open.relays.clone(), open.dns_discovery, open.port), (RelayChoice::Public, true, Some(50123)));
+        let direct = p2p_config(true, 50123);
+        assert_eq!((direct.relays, direct.dns_discovery, direct.port), (RelayChoice::Disabled, false, Some(50123)));
+        // The Mac still announces itself on the local network.
+        assert_eq!(direct.local_discovery, birdsong_sync::transport::p2p::LocalDiscovery::Advertise);
+    }
+
+    #[test]
+    fn the_listen_port_is_kept_once_chosen() {
+        assert_eq!(listen_port(Some(50123)), Some((50123, false)));
+        let (p, new) = listen_port(None).unwrap();
+        assert!(new && p != 0);
+        let (p, new) = listen_port(Some(0)).unwrap();
+        assert!(new && p != 0);
+    }
+
+    #[test]
+    fn modes_map_both_ways() {
+        for m in SyncMode::ALL {
+            assert_eq!(app_mode(wire_mode(m)), m);
+        }
+    }
+
+    fn rt_multi() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    }
+
+    #[test]
+    fn both_modes_start_one_transport_with_a_hint_and_learn_phone_modes() {
+        let rt = rt_multi();
+        rt.block_on(async {
+            let id = Identity::generate().unwrap();
+            let modes = [TransportMode::Relay, TransportMode::PeerToPeer];
+            // A relay nobody listens on: the relay part keeps retrying in the background.
+            let t = make_transport(&modes, &id, &[], "ws://127.0.0.1:9", Some(IrohConfig::loopback())).await.unwrap();
+            // With relays off, the P2P part is never "online"; pairing still works nearby.
+            assert!(!t.prepare_pairing(Duration::from_millis(10)).await);
+            let hint = p2p_hint(&*t, &modes).unwrap();
+            assert!(hint.starts_with("iroh1"));
+            assert_eq!(p2p_hint(&*t, &[TransportMode::Relay]), None);
+            // No phone was heard yet, so nothing is learned.
+            let mut known = PhoneModes::new();
+            assert!(!learn_modes(&*t, &[device()], &mut known));
+            t.close().await;
+        });
     }
 }

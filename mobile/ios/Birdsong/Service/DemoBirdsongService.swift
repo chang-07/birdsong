@@ -176,6 +176,12 @@ actor DemoBirdsongService: BirdsongService {
         emit(.syncStatus(status))
     }
 
+    func setDirectOnly(_ on: Bool) async throws {
+        try await wait()
+        status.directOnly = on
+        emit(.syncStatus(status))
+    }
+
     func registerPushToken(_ token: Data) async {}
 
     func refreshInBackground() async -> Bool { status.mac != nil }

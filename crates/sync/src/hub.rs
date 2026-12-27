@@ -131,11 +131,21 @@ pub struct HubState {
     results: VecDeque<CachedResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     in_progress: Vec<InProgress>,
+    /// The UDP port the P2P transport listens on, kept so that the direct
+    /// addresses in a phone's saved hint stay valid after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p2p_port: Option<u16>,
 }
 
 impl HubState {
     pub fn new() -> Result<Self, SyncError> {
-        Ok(Self { identity: Identity::generate()?, devices: Vec::new(), results: VecDeque::new(), in_progress: Vec::new() })
+        Ok(Self {
+            identity: Identity::generate()?,
+            devices: Vec::new(),
+            results: VecDeque::new(),
+            in_progress: Vec::new(),
+            p2p_port: None,
+        })
     }
 
     /// Settles commands that were running when the hub last stopped. A send may have
@@ -442,6 +452,15 @@ impl<T: Transport> Hub<T> {
         Ok(offer)
     }
 
+    /// Closes every open pairing offer at once (the person pressed Cancel). Pair
+    /// requests that still arrive match no offer and are dropped.
+    pub async fn cancel_pairing(&mut self) {
+        self.pending.clear();
+        if let Err(e) = self.transport.close_pairing().await {
+            tracing::debug!("transport could not close pairing: {e}");
+        }
+    }
+
     /// Unpairs a device: tells it (best effort), cuts it off at the transport, and
     /// forgets its keys. Frames it sends afterwards are rejected.
     pub async fn revoke(&mut self, id: DeviceId) -> Result<bool, SyncError> {
@@ -591,6 +610,10 @@ impl<T: Transport> Hub<T> {
                 let outcome = self.run_command(from, &id, issued_at, &command).await;
                 self.send_to(from, &SyncMessage::CommandResult { id, outcome }).await?;
                 self.pump_device(from).await
+            }
+            SyncMessage::Goodbye => {
+                tracing::info!("a phone unpaired itself; forgetting it");
+                self.revoke(from).await.map(|_| ())
             }
             SyncMessage::Ping { nonce } => self.send_to(from, &SyncMessage::Pong { nonce }).await,
             SyncMessage::Pong { .. } | SyncMessage::Unknown => Ok(()),
@@ -922,6 +945,7 @@ impl<T: Transport> Hub<T> {
                     Some(HubControl::StartPairing { relay_url, p2p_hint, ttl, reply }) => {
                         let _ = reply.send(self.start_pairing(relay_url, p2p_hint, ttl).await);
                     }
+                    Some(HubControl::CancelPairing) => self.cancel_pairing().await,
                     Some(HubControl::Revoke { device, reply }) => {
                         let _ = reply.send(self.revoke(device).await);
                     }
@@ -945,6 +969,8 @@ pub enum HubControl {
         ttl: Duration,
         reply: oneshot::Sender<Result<PairingOffer, SyncError>>,
     },
+    /// Close every open pairing offer now.
+    CancelPairing,
     Revoke {
         device: DeviceId,
         reply: oneshot::Sender<Result<bool, SyncError>>,

@@ -151,6 +151,10 @@ fn sync_settings_parse_and_default_off() {
     assert_eq!(c.sync.relay_url_or("wss://default"), "wss://relay.example.org");
     let json = serde_json::to_string(&c).unwrap();
     assert!(json.contains(r#""mode":"peer-to-peer""#) && json.contains(r#""relayUrl""#));
+    assert!(!c.sync.direct_only && !json.contains("directOnly"), "direct-only is off and not written by default");
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[],"sync":{"mode":"p2p","directOnly":true}}"#).unwrap();
+    assert!(c.sync.direct_only);
+    assert!(serde_json::to_string(&c).unwrap().contains(r#""directOnly":true"#));
 
     // An unknown mode is On-server; a bad URL falls back to the default.
     let c: Configuration = serde_json::from_str(r#"{"accounts":[],"sync":{"mode":"carrier-pigeon","relayUrl":"http://x"}}"#).unwrap();

@@ -35,7 +35,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
-birdsong-sync = { path = "../sync" }
+# `p2p`: tests/modes.rs runs a hub that listens on this relay and on iroh at once.
+birdsong-sync = { path = "../sync", features = ["p2p"] }
 birdsong-core.workspace = true
 tokio-tungstenite = "0.26"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

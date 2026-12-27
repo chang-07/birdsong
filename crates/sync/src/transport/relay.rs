@@ -125,6 +125,10 @@ impl Transport for RelayTransport {
         self.id
     }
 
+    fn peer_mode(&self, _peer: DeviceId) -> Option<super::TransportMode> {
+        Some(super::TransportMode::Relay)
+    }
+
     async fn send(&self, to: DeviceId, frame: Vec<u8>) -> Result<(), TransportError> {
         if frame.len() > MAX_FRAME_LEN {
             return Err(TransportError::TooLarge);

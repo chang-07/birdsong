@@ -56,6 +56,9 @@ targets:
         embed: false
       - sdk: BackgroundTasks.framework
       - sdk: UserNotifications.framework
+      # Used by iroh (Peer-to-peer): network interfaces and routes, DNS servers.
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
     entitlements:
       path: Birdsong/Resources/Birdsong.entitlements
       properties:
@@ -75,6 +78,7 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: Birdsong uses the camera only to scan the pairing code that your Mac shows.
+        NSLocalNetworkUsageDescription: With Peer-to-peer sync, Birdsong connects straight to your Mac on this network.
         UIBackgroundModes:
           - fetch
           - remote-notification

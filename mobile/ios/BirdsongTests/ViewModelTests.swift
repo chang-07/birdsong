@@ -246,6 +246,18 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(vm.status.connection, .connected)
     }
 
+    func testDirectOnlyIsOffByDefaultAndCanBeTurnedOn() async {
+        let vm = SettingsViewModel(service: makeService())
+        await vm.load()
+        await vm.setMode(.peerToPeer)
+        XCTAssertFalse(vm.status.directOnly)
+        await vm.setDirectOnly(true)
+        XCTAssertTrue(vm.status.directOnly)
+        XCTAssertEqual(vm.status.mode, .peerToPeer)
+        await vm.setDirectOnly(false)
+        XCTAssertFalse(vm.status.directOnly)
+    }
+
     func testUnpair() async {
         let vm = SettingsViewModel(service: makeService())
         await vm.load()

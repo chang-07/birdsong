@@ -5,7 +5,8 @@
 //! * `send` goes out on the part the peer was last heard on. If that fails, or the
 //!   peer was never heard, every part is tried and the send succeeds if any part
 //!   accepts it. A duplicate frame is harmless: replay protection drops it.
-//! * `authorize_peer`, `revoke_peer` and `open_pairing` go to every part.
+//! * `authorize_peer`, `revoke_peer`, `open_pairing` and `close_pairing` go to
+//!   every part; `prepare_pairing` waits for all parts at once.
 //! * State is the best state of any part. A `Connected` event from any part is
 //!   passed on, so a reconnect in one part still makes a phone send `Hello`.
 
@@ -172,6 +173,24 @@ impl Transport for FanInTransport {
         each(&self.parts, |p| async move { p.open_pairing(slot).await }).await
     }
 
+    async fn close_pairing(&self) -> Result<(), TransportError> {
+        each(&self.parts, |p| async move { p.close_pairing().await }).await
+    }
+
+    /// Prepares every part at the same time; true when all are ready.
+    async fn prepare_pairing(&self, timeout: std::time::Duration) -> bool {
+        let mut set = tokio::task::JoinSet::new();
+        for p in &self.parts {
+            let p = p.clone();
+            set.spawn(async move { p.prepare_pairing(timeout).await });
+        }
+        let mut all = true;
+        while let Some(r) = set.join_next().await {
+            all &= r.unwrap_or(false);
+        }
+        all
+    }
+
     async fn send_pairing(&self, to: DeviceId, slot: &PairingSlot, frame: Vec<u8>) -> Result<(), TransportError> {
         let mut result = Err(TransportError::NotConnected);
         for part in &self.parts {
@@ -190,6 +209,11 @@ impl Transport for FanInTransport {
 
     fn pairing_hint(&self) -> Option<String> {
         self.parts.iter().find_map(|p| p.pairing_hint())
+    }
+
+    fn peer_mode(&self, peer: DeviceId) -> Option<super::TransportMode> {
+        let route = self.routes.lock().get(&peer).copied();
+        route.and_then(|i| self.parts.get(i)).and_then(|p| p.peer_mode(peer))
     }
 
     async fn close(&self) {
@@ -265,6 +289,11 @@ mod tests {
         assert_eq!(phone1.try_recv().unwrap().frame, b"r1");
         assert_eq!(phone2.try_recv().unwrap().frame, b"r2");
         assert_eq!(fan.state(), ConnectionState::Connected);
+
+        // Memory parts report no mode; a part that does is asked for its own peers only.
+        assert_eq!(fan.peer_mode(p1), None);
+        assert!(fan.prepare_pairing(std::time::Duration::from_millis(10)).await);
+        fan.close_pairing().await.unwrap();
 
         fan.revoke_peer(p1).await.unwrap();
         assert!(!net_a.authorized(hub, p1));

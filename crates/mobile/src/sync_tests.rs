@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use birdsong_core::{Account as CoreAccount, AccountKind, IncomingMessage, Store, now_millis};
-use birdsong_sync::hub::{Hub, HubConfig, HubControl, HubEvent, HubState, StoreCommandHandler};
+use async_trait::async_trait;
+use birdsong_sync::hub::{CommandHandler, DeviceInfo, Hub, HubConfig, HubControl, HubEvent, HubState, StoreCommandHandler};
+use birdsong_sync::protocol::{Command, CommandError, CommandOutcome};
+use birdsong_sync::transport::p2p::{IrohConfig, IrohTransport};
 use birdsong_sync::protocol::{
     AccountRecord, ConversationRecord, Cursor, Entity, EntityKind, MessageRecord, ReceiptState, Record,
 };
@@ -80,6 +83,8 @@ fn incoming(id: &str, thread: &str, title: &str, at: i64, body: &str) -> Incomin
 
 struct World {
     rt: tokio::runtime::Runtime,
+    /// The hub listens peer-to-peer (iroh on loopback) instead of on the memory network.
+    p2p: bool,
     net: MemoryNetwork,
     hub_store: Arc<Store>,
     control: mpsc::Sender<HubControl>,
@@ -94,6 +99,10 @@ const WORK: &str = "work";
 const CHAT: &str = "chat";
 
 fn world() -> World {
+    world_with(None, false)
+}
+
+fn world_with(handler: Option<Arc<dyn CommandHandler>>, p2p: bool) -> World {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let net = MemoryNetwork::new();
 
@@ -119,10 +128,17 @@ fn world() -> World {
     hub_store.ingest_batch(CHAT, AccountKind::Matrix, &[incoming("c1", "r1", "Lunch", now - 10_000, "noon?")]).unwrap();
 
     let state = HubState::new().unwrap();
-    let hub_transport = Arc::new(net.connect(state.identity.device_id()));
-    let handler = Arc::new(StoreCommandHandler::new(hub_store.clone(), None));
+    let hub_transport: Arc<dyn Transport> = if p2p {
+        Arc::new(rt.block_on(IrohTransport::start(&state.identity, IrohConfig::loopback())).unwrap())
+    } else {
+        Arc::new(net.connect(state.identity.device_id()))
+    };
+    let handler = handler.unwrap_or_else(|| Arc::new(StoreCommandHandler::new(hub_store.clone(), None)));
     let config = HubConfig { name: "Test Mac".into(), ..Default::default() };
-    let hub = Hub::new(hub_store.clone(), hub_transport, handler, state, None, config).unwrap();
+    let hub = {
+        let _guard = rt.enter();
+        Hub::new(hub_store.clone(), Arc::new(hub_transport), handler, state, None, config).unwrap()
+    };
     let hub_events = hub.subscribe();
     let (control, control_rx) = mpsc::channel(8);
     rt.spawn(hub.run(control_rx, Duration::from_millis(30)));
@@ -134,18 +150,20 @@ fn world() -> World {
     let factory: TransportFactory = Arc::new(move |identity: &Identity, _url: &str| {
         Ok(Arc::new(factory_net.connect(identity.device_id())) as Arc<dyn Transport>)
     });
-    let sync = BirdsongSync::with_factory(replica.clone(), keys.clone(), Some(factory)).unwrap();
-    World { rt, net, hub_store, control, hub_events, _dir: dir, replica, keys, sync }
+    let sync = BirdsongSync::with_options(replica.clone(), keys.clone(), Some(factory), Some(IrohConfig::loopback())).unwrap();
+    World { rt, p2p, net, hub_store, control, hub_events, _dir: dir, replica, keys, sync }
 }
 
 impl World {
     fn offer(&self) -> String {
         let (reply, rx) = oneshot::channel();
         let control = self.control.clone();
+        // A P2P hub fills the hint from its transport.
+        let relay_url = (!self.p2p).then(|| "wss://relay.example.test".to_string());
         self.rt.block_on(async move {
             control
                 .send(HubControl::StartPairing {
-                    relay_url: Some("wss://relay.example.test".into()),
+                    relay_url,
                     p2p_hint: None,
                     ttl: Duration::from_secs(600),
                     reply,
@@ -159,7 +177,8 @@ impl World {
 
     fn pair(&mut self) -> PairingCheck {
         let payload = self.offer();
-        let check = self.rt.block_on(self.sync.pair(payload, "Test iPhone".into(), SyncMode::Relay)).unwrap();
+        let mode = if self.p2p { SyncMode::PeerToPeer } else { SyncMode::Relay };
+        let check = self.rt.block_on(self.sync.pair(payload, "Test iPhone".into(), mode)).unwrap();
         // The Mac shows the same code.
         let deadline = Instant::now() + Duration::from_secs(15);
         let hub_sas = loop {
@@ -315,7 +334,8 @@ fn rejected_code_and_unpair_wipe_everything() {
     w.sync.stop();
     w.replica.set_muted(conv(WORK, "t1"), true).unwrap();
     assert_eq!(w.sync.sync_status().pending_commands, 1);
-    w.sync.unpair().unwrap();
+    // Sync is stopped, so the Mac cannot be told.
+    assert!(!w.rt.block_on(w.sync.unpair()).unwrap());
     assert_eq!(w.sync.sync_status().state, SyncState::NotPaired);
     assert!(w.keys.keys().is_empty());
     assert!(w.replica.conversations(ConversationFilter::Inbox, None, 50, None).unwrap().items.is_empty());
@@ -331,12 +351,20 @@ fn bad_codes_and_peer_to_peer_give_clear_errors() {
     assert!(matches!(r, Err(MobileError::Invalid { .. })));
     let r = w.rt.block_on(w.sync.pair("hello".into(), "x".into(), SyncMode::Relay));
     assert!(matches!(r, Err(MobileError::Invalid { .. })));
+    // A relay-only Mac cannot pair a peer-to-peer phone: it says so at once.
     let r = w.rt.block_on(w.sync.pair(w.offer(), "x".into(), SyncMode::PeerToPeer));
     match r {
-        Err(MobileError::Unavailable { message }) => assert!(message.contains("not available yet")),
+        Err(MobileError::Unavailable { message }) => assert!(message.contains("does not use Peer-to-peer")),
         other => panic!("expected Unavailable, got {other:?}"),
     }
-    assert!(matches!(w.sync.set_mode(SyncMode::PeerToPeer), Err(MobileError::Unavailable { .. })));
+    w.sync.set_mode(SyncMode::PeerToPeer).unwrap();
+    assert_eq!(w.sync.sync_status().mode, SyncMode::PeerToPeer);
+    assert!(!w.sync.sync_status().direct_only);
+    w.sync.set_direct_only(true).unwrap();
+    assert!(w.sync.sync_status().direct_only);
+    w.sync.set_direct_only(false).unwrap();
+    assert!(!w.sync.sync_status().direct_only);
+    w.sync.set_mode(SyncMode::Relay).unwrap();
     assert!(matches!(w.sync.start(), Err(MobileError::NotPaired)));
     assert!(matches!(w.sync.set_relay_url(Some("http://x".into())), Err(MobileError::Invalid { .. })));
     w.sync.set_relay_url(Some("wss://relay.example.org".into())).unwrap();
@@ -345,6 +373,67 @@ fn bad_codes_and_peer_to_peer_give_clear_errors() {
     assert_eq!(w.sync.sync_status().relay_url, "wss://relay.trybirdsong.org");
     w.sync.register_push_token("abcd".into()).unwrap();
     assert!(matches!(w.sync.register_push_token(" ".into()), Err(MobileError::Invalid { .. })));
+}
+
+#[test]
+fn unpair_while_syncing_tells_the_mac() {
+    let mut w = world();
+    w.pair_and_sync();
+    assert_eq!(w.devices().len(), 1);
+    assert!(w.rt.block_on(w.sync.unpair()).unwrap(), "the Mac was told");
+    wait_until("the Mac to forget the phone", || w.devices().is_empty());
+    assert_eq!(w.sync.sync_status().state, SyncState::NotPaired);
+    assert_eq!(w.sync.sync_status().last_error, None);
+    assert!(w.keys.keys().is_empty());
+    assert!(w.replica.accounts().unwrap().is_empty());
+}
+
+/// Answers every send as if the Mac had stopped in the middle of it.
+struct StoppedMidSend;
+
+#[async_trait]
+impl CommandHandler for StoppedMidSend {
+    async fn handle(&self, _device: &DeviceInfo, _command: &Command) -> CommandOutcome {
+        CommandOutcome::Failed { code: CommandError::OutcomeUnknown, message: "unknown".into() }
+    }
+}
+
+#[test]
+fn a_send_with_an_unknown_outcome_says_check_the_chat_and_is_not_retried() {
+    let mut w = world_with(Some(Arc::new(StoppedMidSend)), false);
+    w.pair_and_sync();
+    let send = w.replica.send_message(conv(WORK, "t1"), "on my way".into()).unwrap();
+    let failed = || w.replica.queued_commands(None).unwrap().into_iter().find(|q| q.id == send && q.status == CommandStatus::Failed);
+    wait_until("the unknown outcome", || failed().is_some());
+    assert_eq!(failed().unwrap().error.as_deref(), Some(crate::engine::OUTCOME_UNKNOWN_TEXT));
+    // Restarting sync (a Hello resends unanswered commands) does not send it again.
+    w.sync.stop();
+    w.sync.start().unwrap();
+    wait_until("online again", || w.sync.sync_status().state == SyncState::Online);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(failed().is_some());
+    assert_eq!(w.sync.sync_status().pending_commands, 0);
+}
+
+#[test]
+fn peer_to_peer_pairs_syncs_commands_and_unpairs_over_loopback() {
+    let mut w = world_with(None, true);
+    w.pair_and_sync();
+    let status = w.sync.sync_status();
+    assert_eq!((status.mode, status.state), (SyncMode::PeerToPeer, SyncState::Online));
+    let t1 = conv(WORK, "t1");
+    w.replica.mark_read(t1.clone(), true).unwrap();
+    wait_until("the Mac to mark the thread read", || w.hub_store.conversation_meta(&t1).unwrap().unwrap().unread_count == 0);
+    // Restart: the phone dials the Mac again from the saved hint.
+    w.sync.stop();
+    w.sync.start().unwrap();
+    let now = now_millis();
+    w.hub_store.ingest_batch(CHAT, AccountKind::Matrix, &[incoming("c2", "r1", "Lunch", now, "12:30 works")]).unwrap();
+    w.nudge();
+    let r1 = conv(CHAT, "r1");
+    wait_until("the new chat message", || w.replica.messages(r1.clone(), None, 50).unwrap().messages.len() == 2);
+    assert!(w.rt.block_on(w.sync.unpair()).unwrap());
+    wait_until("the Mac to forget the phone", || w.devices().is_empty());
 }
 
 fn cursor(seq: i64) -> Cursor {

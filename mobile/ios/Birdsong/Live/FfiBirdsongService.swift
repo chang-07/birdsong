@@ -192,8 +192,17 @@ final class FfiBirdsongService: BirdsongService, @unchecked Sendable {
         try await io { [sync] in try sync.setRelayUrl(url: url) }
     }
 
+    func setDirectOnly(_ on: Bool) async throws {
+        try await io { [sync] in try sync.setDirectOnly(on: on) }
+    }
+
     func unpair() async throws {
-        try await io { [sync] in try sync.unpair() }
+        do {
+            // Tells the Mac when sync runs and can reach it; wipes this iPhone either way.
+            _ = try await sync.unpair()
+        } catch {
+            throw Self.mapError(error)
+        }
     }
 
     func registerPushToken(_ token: Data) async {
@@ -315,7 +324,8 @@ final class FfiBirdsongService: BirdsongService, @unchecked Sendable {
         guard case let .sendMessage(conversationId, body) = q.command else { return nil }
         return Message(id: q.id, conversationID: conversationId, sender: Person(name: "You", handle: ""),
                        isFromMe: true, sentAt: date(q.createdAt), body: body,
-                       delivery: q.status == .failed ? .failed : .pending)
+                       delivery: q.status == .failed ? .failed : .pending,
+                       deliveryNote: q.status == .failed ? q.error : nil)
     }
 
     static func status(_ s: BirdsongCore.SyncStatus) -> SyncStatus {
@@ -330,7 +340,8 @@ final class FfiBirdsongService: BirdsongService, @unchecked Sendable {
         let mode: SyncMode = s.mode == .peerToPeer ? .peerToPeer : .onServer
         return SyncStatus(connection: connection, mode: mac == nil ? nil : mode, mac: mac,
                           lastSync: s.lastSync.map(date), relayURL: s.relayUrl,
-                          pendingCommands: Int(s.pendingCommands), lastError: s.lastError)
+                          pendingCommands: Int(s.pendingCommands), lastError: s.lastError,
+                          directOnly: s.directOnly)
     }
 
     static func mapError(_ error: Error) -> Error {

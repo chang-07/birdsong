@@ -28,7 +28,7 @@ struct SettingsView: View {
                     Button("Unpair This iPhone", role: .destructive) { confirmUnpair = true }
                         .disabled(vm.isUnpairing)
                 } footer: {
-                    Text("Unpairing deletes the synced messages from this iPhone. Nothing changes on your Mac.")
+                    Text("Unpairing deletes the synced messages from this iPhone. If your Mac can be reached, it removes this iPhone too.")
                 }
             }
             .navigationTitle("Settings")
@@ -99,12 +99,27 @@ struct SettingsView: View {
                     .accessibilityLabel("Relay address")
                     .accessibilityHint("Leave it empty to use the relay your Mac uses.")
             }
+            if vm.status.mode == .peerToPeer {
+                Toggle("Use only direct connections", isOn: Binding(
+                    get: { vm.status.directOnly },
+                    set: { on in Task { await vm.setDirectOnly(on) } }
+                ))
+                .accessibilityHint(SettingsView.directOnlyHelp)
+            }
         } header: {
             Text("Sync")
         } footer: {
-            Text(vm.status.mode?.summary ?? "")
+            if vm.status.mode == .peerToPeer {
+                Text("\(SyncMode.peerToPeer.summary) \(SettingsView.directOnlyHelp)")
+            } else {
+                Text(vm.status.mode?.summary ?? "")
+            }
         }
     }
+
+    /// One plain sentence for "Use only direct connections".
+    static let directOnlyHelp = "With direct connections only, your iPhone does not use n0's public relays or DNS discovery, so it reaches your Mac only on the same network or at a direct address."
+
 
     private var appearanceSection: some View {
         Section("Appearance") {

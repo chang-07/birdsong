@@ -401,6 +401,16 @@ impl<R: ReplicaStore, T: Transport> PhoneClient<R, T> {
         Ok(())
     }
 
+    /// Tells the hub that the person unpaired this phone, so the hub forgets it.
+    /// Best effort: `Ok` means the transport took the frame. The phone wipes its own
+    /// data either way.
+    pub async fn goodbye(&mut self) -> Result<(), SyncError> {
+        if self.revoked {
+            return Ok(());
+        }
+        self.send(&SyncMessage::Goodbye).await
+    }
+
     /// Says where the replica stands and resends unanswered commands. Call on every
     /// (re)connect; [`PhoneClient::run`] does.
     pub async fn hello(&mut self) -> Result<(), SyncError> {
