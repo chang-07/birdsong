@@ -161,14 +161,35 @@ fn disabled() -> bool {
     std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some() || std::env::var_os("BIRDSONG_BENCH_OUT").is_some() || std::env::var_os("BIRDSONG_NO_UPDATE_CHECK").is_some()
 }
 
-/// Registers the checker and runs the launch check when the last one is a day old.
+/// Registers the checker. It checks at launch, then once a day while Birdsong keeps
+/// running (it can stay in the menu bar for weeks), each time the last check is a
+/// day old.
 pub fn install(rt: tokio::runtime::Handle, cx: &mut App) {
     cx.set_global(Updates { rt, available: None });
     if disabled() {
         return;
     }
+    check_if_due(cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        loop {
+            cx.background_executor().timer(DUE_POLL).await;
+            cx.update(check_if_due);
+        }
+    })
+    .detach();
+}
+
+/// How often the app looks whether a daily check is due. The look is one read of
+/// the stored time; the network is used only when a check is due.
+const DUE_POLL: Duration = Duration::from_secs(60 * 60);
+
+fn is_due(now: f64, last: f64) -> bool {
+    now - last >= DAY_SECS
+}
+
+fn check_if_due(cx: &mut App) {
     let now = now_secs();
-    if now - defaults::last_check() < DAY_SECS {
+    if !is_due(now, defaults::last_check()) {
         return;
     }
     defaults::set_last_check(now);
@@ -320,6 +341,13 @@ mod tests {
     use ::core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn a_check_is_due_once_a_day() {
+        assert!(is_due(DAY_SECS, 0.));
+        assert!(is_due(10. * DAY_SECS, 9. * DAY_SECS));
+        assert!(!is_due(10. * DAY_SECS, 9.5 * DAY_SECS));
+    }
 
     #[test]
     fn newer_versions_are_detected() {

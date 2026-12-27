@@ -1099,8 +1099,8 @@ impl Workspace {
                 (None, Some(key)) => Some(div().flex_none().invisible().group_hover(group.clone(), |s| s.visible()).child(kbd(t, key)).into_any_element()),
                 (None, None) => None,
             };
-            div()
-                .id(id)
+            crate::components::with_a11y(div().id(id), t, label.clone())
+                .aria_selected(on)
                 .group(group)
                 .h(px(28.))
                 .flex_none()
@@ -1155,7 +1155,7 @@ impl Workspace {
             )
             .when(searching, |d| {
                 d.child(div().mb(px(8.)).flex_none().child(
-                    Input::new(&self.search).small().cleanable(true).prefix(svg().path("icons/search.svg").size(px(14.)).text_color(t.text3)),
+                    Input::new(&self.search).small().cleanable(true).aria_label("Search").prefix(svg().path("icons/search.svg").size(px(14.)).text_color(t.text3)),
                 ))
             })
             .children(views.into_iter().map(|(v, on, n)| {
@@ -1517,6 +1517,8 @@ impl Workspace {
         div()
             .id("list-pane")
             .key_context("ConversationList")
+            .role(Role::Group)
+            .aria_label("Conversations")
             .track_focus(&self.list_focus)
             .w(px(width))
             .flex_none()
@@ -1717,8 +1719,7 @@ impl Workspace {
         let hint = if email { "↵ to send" } else if chat { "@ to mention · : for emoji · ↵ to send" } else { "↵ to send" };
         let has_text = !self.composer.read(cx).value().trim().is_empty() || !m.attachments.is_empty();
         let footer_icon = |id: &'static str, icon: &'static str, tip: &'static str| {
-            div()
-                .id(id)
+            crate::components::with_a11y(div().id(id), t, tip)
                 .flex_none()
                 .size(px(28.))
                 .rounded(px(6.))
@@ -1742,7 +1743,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(6.))
-            .child(div().min_w_0().child(Textarea::new(&self.composer).appearance(false)))
+            .child(div().min_w_0().child(Textarea::new(&self.composer).appearance(false).aria_label("Message")))
             .child(
                 div()
                     .h(px(28.))
@@ -1770,8 +1771,7 @@ impl Workspace {
                     .child(div().flex_1())
                     .child(div().flex_none().mr(px(8.)).text_size(px(11.5)).text_color(t.text4).child(hint))
                     .child(
-                        div()
-                            .id("send")
+                        crate::components::with_a11y(div().id("send"), t, "Send")
                             .flex_none()
                             .size(px(28.))
                             .rounded_full()
@@ -1872,8 +1872,7 @@ impl Workspace {
                         .into_any_element()
                 })
                 .child(
-                    div()
-                        .id(SharedString::from(format!("detach-{i}")))
+                    crate::components::with_a11y(div().id(SharedString::from(format!("detach-{i}"))), t, "Remove attachment")
                         .absolute()
                         .top(px(-6.))
                         .right(px(-6.))
@@ -1897,7 +1896,7 @@ impl Workspace {
     fn reply_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let m = self.model.read(cx);
         let r = m.reply_to.as_ref()?;
-        let who = if r.outbound { "yourself".to_string() } else { r.sender_name.clone() };
+        let who = if r.outbound { "yourself".to_string() } else { crate::format::display_name(&r.sender_name).into_owned() };
         let (_, rest) = text::split_reply(&r.body);
         let snippet = text::plain(rest).replace('\n', " ");
         let snippet = if snippet.is_empty() && !r.attachments.is_empty() { "Attachment".to_string() } else { snippet };
@@ -1932,8 +1931,7 @@ impl Workspace {
                         .children(note.map(|n| div().text_size(px(11.)).text_color(t.text3).child(n))),
                 )
                 .child(
-                    div()
-                        .id("cancel-reply")
+                    crate::components::with_a11y(div().id("cancel-reply"), t, "Cancel reply")
                         .flex_none()
                         .px(px(6.))
                         .rounded(px(6.))
@@ -2154,8 +2152,7 @@ impl Workspace {
                     .child(div().text_size(px(12.5)).text_color(t.text3).child("Nothing is sent until you approve it.")),
             )
             .child(
-                div()
-                    .id("outbox-close")
+                crate::components::with_a11y(div().id("outbox-close"), t, "Close drafts to approve")
                     .size(px(28.))
                     .flex()
                     .items_center()
@@ -2237,7 +2234,7 @@ impl Workspace {
                     .border_color(t.accent.opacity(0.6))
                     .px(px(12.))
                     .py(px(10.))
-                    .child(Textarea::new(&state).appearance(false))
+                    .child(Textarea::new(&state).appearance(false).aria_label("Edit draft"))
                     .into_any_element(),
                 None if is_mail => div()
                     .rounded(px(12.))
@@ -2437,7 +2434,7 @@ fn tool_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let label = label.into();
-    div()
+    let el = div()
         .id(id)
         .flex_none()
         .size(px(28.))
@@ -2447,7 +2444,9 @@ fn tool_button(
         .rounded(px(6.))
         .hover(|s| s.bg(t.hover))
         .cursor_pointer()
-        .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3))
+        .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3));
+    let spoken = label.clone();
+    crate::components::with_a11y(el, t, spoken)
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx))
         .on_click(on_click)
 }
@@ -2468,7 +2467,7 @@ fn icon_button(
     label: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
         .flex_none()
         .size(px(28.))
@@ -2478,7 +2477,8 @@ fn icon_button(
         .rounded(px(6.))
         .hover(|s| s.bg(t.nav_hover))
         .cursor_pointer()
-        .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3))
+        .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3));
+    crate::components::with_a11y(el, t, label)
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
         .on_click(on_click)
 }
@@ -2511,7 +2511,7 @@ fn pill_button(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
+    let el = div()
         .id(id)
         .px(px(10.))
         .h(px(28.))
@@ -2523,8 +2523,8 @@ fn pill_button(
         .when(primary, |d| d.bg(t.primary).text_color(t.primary_fg).hover(|s| s.opacity(0.9)))
         .when(!primary, |d| d.border_1().border_color(t.border).text_color(t.text2).hover(|s| s.bg(t.hover)))
         .cursor_pointer()
-        .child(label)
-        .on_click(on_click)
+        .child(label);
+    crate::components::with_a11y(el, t, label).on_click(on_click)
 }
 
 /// How long the caret keeps blinking after the last keystroke, click or focus. Each
@@ -2573,13 +2573,23 @@ impl Render for ConversationList {
         crate::bench::LIST_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let theme = Theme::get(cx);
         let m = self.model.read(cx);
-        let count = if m.is_searching() { m.hits.len() } else { m.items.len() };
+        // One more row at the end when the list may have more: it loads the next page
+        // as soon as it scrolls into view, and can be clicked too.
+        let more = !m.is_searching() && m.feed_has_more();
+        let count = if m.is_searching() { m.hits.len() } else { m.items.len() + usize::from(more) };
         let model = self.model.clone();
         uniform_list("conversations", count, move |range, _, cx| {
+            let end = model.read(cx).items.len();
+            if more && range.contains(&end) {
+                let model = model.clone();
+                cx.defer(move |cx| model.update(cx, |m, cx| m.show_more(cx)));
+            }
             let m = model.read(cx);
             range
                 .filter_map(|ix| {
-                    if m.is_searching() {
+                    if more && ix == end {
+                        Some(show_more_row(&theme, model.clone()).into_any_element())
+                    } else if m.is_searching() {
                         m.hits.get(ix).map(|h| {
                             let sel = m.selected.as_deref() == Some(h.message.conversation_id.as_str());
                             search_row(&theme, h, sel, model.clone()).into_any_element()
@@ -2605,11 +2615,19 @@ fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Mo
     let unread = c.unread_count > 0;
     let body = text::plain(&item.preview);
     let (_, preview) = text::split_reply(&body);
-    let preview = if item.preview_sender.is_empty() { preview.to_string() } else { format!("{}: {preview}", item.preview_sender) };
+    let preview = if item.preview_sender.is_empty() {
+        preview.to_string()
+    } else {
+        format!("{}: {preview}", crate::format::display_name(&item.preview_sender))
+    };
     let id = c.id.clone();
+    let spoken = crate::components::row_label(&info.title, usize::try_from(c.unread_count).unwrap_or(0));
     list_slot(
         div()
             .id(SharedString::from(c.id.clone()))
+            .role(Role::ListItem)
+            .aria_label(spoken)
+            .aria_selected(selected)
             .size_full()
             .flex()
             .items_center()
@@ -2662,6 +2680,25 @@ fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Mo
 
 /// A list row's slot: its fixed height, with the list's side padding and the 1 pt gap
 /// under the row, so the rows can stay one uniform height.
+fn show_more_row(t: &Theme, model: Entity<Model>) -> impl IntoElement {
+    let el = div()
+        .id("feed-show-more")
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .text_size(px(12.5))
+        .text_color(t.text3)
+        .hover(|s| s.bg(t.hover).text_color(t.text))
+        .cursor_pointer()
+        .child("Show more");
+    list_slot(
+        crate::components::with_a11y(el, t, "Show more conversations")
+            .on_click(move |_, _, cx| model.update(cx, |m, cx| m.show_more(cx))),
+    )
+}
+
 fn list_slot(row: impl IntoElement) -> Div {
     div().h(px(ROW_HEIGHT)).w_full().px(px(6.)).pb(px(1.)).child(row)
 }
@@ -2697,7 +2734,7 @@ fn search_row(t: &Theme, h: &birdsong_core::SearchHit, selected: bool, model: En
                 div()
                     .truncate()
                     .text_color(t.text3)
-                    .child(format!("{}: {}", h.message.sender_name, crate::bubble::snippet(&h.message.body, 300))),
+                    .child(format!("{}: {}", crate::format::display_name(&h.message.sender_name), crate::bubble::snippet(&h.message.body, 300))),
             ),
     )
 }
@@ -2883,7 +2920,7 @@ fn chat_bubble(
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(sender_tint(&msg.sender_handle, t.dark).1)
-                    .child(msg.sender_name.clone()),
+                    .child(crate::format::display_name(&msg.sender_name).into_owned()),
             )
         })
         .child({
@@ -3044,11 +3081,32 @@ fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: b
                                         .flex()
                                         .gap(px(5.))
                                         .min_w_0()
-                                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(msg.sender_name.clone()))
-                                        .child(div().min_w_0().truncate().text_color(t.text3).child(msg.sender_handle.clone())),
+                                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(crate::format::display_name(&msg.sender_name).into_owned()))
+                                        .child(div().min_w_0().truncate().text_color(t.text3).child(crate::format::display_name(&msg.sender_handle).into_owned())),
                                 )
                                 .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(format::full(msg.sent_at))),
-                        ),
+                        )
+                        .when(!body.trim().is_empty(), |d| {
+                            let text = body.to_string();
+                            d.child(crate::components::with_a11y(
+                                div()
+                                    .id(SharedString::from(format!("copy-mail-{}", msg.id)))
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .text_size(px(11.5))
+                                    .text_color(t.text3)
+                                    .hover(|s| s.bg(t.hover).text_color(t.text))
+                                    .cursor_pointer()
+                                    .child("Copy text")
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))),
+                                t,
+                                "Copy the text of this message",
+                            ))
+                        }),
                 )
                 .child(
                     div()
@@ -3058,9 +3116,16 @@ fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: b
                         .gap(px(10.))
                         .child(match html {
                             Some(h) => gpui_kit::component::text::TextView::html(SharedString::from(format!("html-{}", msg.id)), h)
+                                .selectable(true)
                                 .text_size(px(13.5))
                                 .into_any_element(),
-                            None => div().text_size(px(13.5)).line_height(px(21.5)).text_color(t.text).child(body).into_any_element(),
+                            // Selectable, so the text can be copied with the mouse and ⌘C.
+                            None => div()
+                                .text_size(px(13.5))
+                                .line_height(px(21.5))
+                                .text_color(t.text)
+                                .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("body-{}", msg.id)), body))
+                                .into_any_element(),
                         })
                         .children(crate::media::attachments(t, &msg.id, &msg.attachments, false)),
                 ),

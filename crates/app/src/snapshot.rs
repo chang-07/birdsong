@@ -389,6 +389,17 @@ async fn settings_scenes(window: AnyWindowHandle, model: &Entity<Model>, shot: &
         wait(200).await;
         shot(name, cx);
     }
+    // Keyboard focus: Tab moves through the sheet, Space presses the focused button.
+    let m = model.clone();
+    cx.update(|cx| crate::settings::open(m, Section::General, cx));
+    wait(600).await;
+    for (i, key) in ["tab", "tab", "tab", "tab", "space", "shift-tab"].into_iter().enumerate() {
+        press_key(window, key, cx);
+        wait(250).await;
+        refresh(cx);
+        wait(150).await;
+        shot(&format!("focus-{}-{}", i + 1, key), cx);
+    }
     cx.update(crate::settings::close);
     model.update(cx, |m, cx| m.show_view(crate::views::View::Chats, cx));
     wait(400).await;
@@ -573,6 +584,17 @@ async fn click_probe(window: AnyWindowHandle, model: &Entity<Model>, cx: &mut As
         wait(300).await;
         report(&format!("after {s}"), cx);
     }
+}
+
+/// Presses and releases a key like a real keyboard: GPUI turns Space and Enter on a
+/// focused button into a click on key release.
+fn press_key(window: AnyWindowHandle, s: &'static str, cx: &mut AsyncApp) {
+    let Ok(k) = Keystroke::parse(s) else { return };
+    let _ = window.update(cx, move |_, w, cx| {
+        let down = w.dispatch_event(PlatformInput::KeyDown(KeyDownEvent { keystroke: k.clone(), is_held: false, prefer_character_input: false }), cx);
+        let up = w.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: k }), cx);
+        eprintln!("PRESS   key {s} down={down:?} up={up:?}");
+    });
 }
 
 fn probe_key(window: AnyWindowHandle, s: &'static str, cx: &mut AsyncApp) {

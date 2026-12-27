@@ -284,11 +284,24 @@ impl Onboarding {
             )
     }
 
+    /// The step dots. They must not shrink: a tall page would squeeze the row (and
+    /// each dot) to nothing, and the dots would run into each other and the page.
     fn dots(&self, t: &Theme) -> impl IntoElement {
-        div().pb(px(24.)).flex().justify_center().gap(px(6.)).children((0..=FINISH).map(|i| {
-            let on = i == self.step;
-            div().h(px(6.)).w(px(if on { 18. } else { 6. })).rounded_full().bg(if on { t.text } else { t.border })
-        }))
+        div()
+            .id("ob-dots")
+            .flex_none()
+            .pt(px(12.))
+            .pb(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .role(Role::ProgressIndicator)
+            .aria_label(format!("Step {} of {}", self.step + 1, FINISH + 1))
+            .children((0..=FINISH).map(|i| {
+                let on = i == self.step;
+                div().flex_none().h(px(6.)).w(px(if on { 18. } else { 6. })).rounded_full().bg(if on { t.text } else { t.border })
+            }))
     }
 }
 
@@ -303,8 +316,8 @@ fn section(t: &Theme, title: &'static str, choices: &[Choice], accounts: &[Accou
 }
 
 fn tile(t: &Theme, choice: Choice, connected: bool, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
-    div()
-        .id(SharedString::from(format!("tile-{}", choice.key())))
+    let label = if connected { format!("{}, connected", choice.title()) } else { format!("Connect {}", choice.title()) };
+    crate::components::with_a11y(div().id(SharedString::from(format!("tile-{}", choice.key()))), t, label)
         .w_full()
         .min_w_0()
         .p(px(10.))

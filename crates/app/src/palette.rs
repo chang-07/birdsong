@@ -313,7 +313,7 @@ impl Render for Palette {
                     .border_b_1()
                     .border_color(t.divider)
                     .child(svg().path("icons/search.svg").flex_none().size(px(16.)).text_color(t.text3))
-                    .child(div().flex_1().min_w_0().text_size(px(14.5)).child(Input::new(&self.input).appearance(false)))
+                    .child(div().flex_1().min_w_0().text_size(px(14.5)).child(Input::new(&self.input).appearance(false).aria_label("Search")))
                     .child(crate::workspace::kbd(&t, "esc")),
             )
             .child(

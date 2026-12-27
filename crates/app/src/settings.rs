@@ -2,6 +2,7 @@
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use gpui_kit::base::FocusTrapElement as _;
 
 #[allow(unused_imports)]
 use crate::zoom::px;
@@ -115,8 +116,9 @@ pub fn overlay(cx: &App) -> Option<AnyElement> {
 
 // ---------- small controls ----------
 
-fn switch(t: &Theme, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    div()
+/// `label` is the setting's title, which VoiceOver reads with the on or off state.
+fn switch(t: &Theme, id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
+    let el = div()
         .id(id)
         .flex_none()
         .w(px(36.))
@@ -127,11 +129,16 @@ fn switch(t: &Theme, id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .when(on, |d| d.justify_end().bg(t.accent))
         .when(!on, |d| d.justify_start().bg(t.muted).border_1().border_color(t.border))
         .cursor_pointer()
-        .child(div().size(px(16.)).rounded_full().bg(if on { t.primary_fg } else { t.text3 }).shadow_sm())
+        .child(div().size(px(16.)).rounded_full().bg(if on { t.primary_fg } else { t.text3 }).shadow_sm());
+    crate::components::focusable(el, t)
+        .role(Role::Switch)
+        .aria_label(label)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
 }
 
 fn small_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    div()
+    let label = label.into();
+    let el = div()
         .id(id)
         .flex_none()
         .h(px(28.))
@@ -144,7 +151,8 @@ fn small_button(t: &Theme, id: impl Into<ElementId>, label: impl Into<SharedStri
         .when(primary, |d| d.bg(t.primary).text_color(t.primary_fg))
         .when(!primary, |d| d.border_1().border_color(t.border).text_color(t.text).hover(|s| s.bg(t.hover)))
         .cursor_pointer()
-        .child(label.into())
+        .child(label.clone());
+    crate::components::with_a11y(el, t, label)
 }
 
 /// One setting: a title and a line of help on the left, the control on the right.
@@ -174,10 +182,11 @@ fn group_title(t: &Theme, text: &'static str) -> Div {
 }
 
 /// A small picture of a theme: its page, its sidebar, two lines of text and your bubble.
-fn theme_tile(theme: &Theme, selected: bool, ring: Hsla, id: impl Into<ElementId>) -> Stateful<Div> {
+fn theme_tile(theme: &Theme, label: &'static str, selected: bool, ring: Hsla, id: impl Into<ElementId>) -> Stateful<Div> {
     let line = |w: f32, c: Hsla| div().h(px(4.)).w(px(w)).rounded_full().bg(c);
-    div()
+    let el = div()
         .id(id)
+        .rounded(px(9.))
         .cursor_pointer()
         .child(
             div()
@@ -201,7 +210,8 @@ fn theme_tile(theme: &Theme, selected: bool, ring: Hsla, id: impl Into<ElementId
                         .child(line(30., theme.text3))
                         .child(div().flex().justify_end().mt(px(4.)).child(div().h(px(10.)).w(px(32.)).rounded(px(5.)).bg(theme.bubble_out))),
                 ),
-        )
+        );
+    crate::components::with_a11y(el, theme, label).aria_selected(selected)
 }
 
 impl SettingsSheet {
@@ -227,7 +237,7 @@ impl SettingsSheet {
                 t,
                 "Open at login",
                 Some("Start Birdsong in the background when you log in, so new messages keep arriving."),
-                switch(t, "s-login", login).on_click(cx.listener(move |this, _, _, cx| {
+                switch(t, "s-login", "Open at login", login).on_click(cx.listener(move |this, _, _, cx| {
                     if let Err(e) = crate::background::set_open_at_login(!login) {
                         tracing::warn!("open at login: {e}");
                         let msg = format!("Couldn't change open at login: {e}");
@@ -246,16 +256,16 @@ impl SettingsSheet {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(small_button(t, "s-zoom-out", "−", false).on_click(cx.listener(|_, _, _, cx| {
+                    .child(small_button(t, "s-zoom-out", "−", false).aria_label("Zoom out").on_click(cx.listener(|_, _, _, cx| {
                         crate::zoom::choose(crate::zoom::next(crate::zoom::factor(), false), cx);
                         cx.notify();
                     })))
                     .child(div().w(px(52.)).text_center().text_size(px(13.)).text_color(t.text).child(format!("{}%", (zoom * 100.).round())))
-                    .child(small_button(t, "s-zoom-in", "+", false).on_click(cx.listener(|_, _, _, cx| {
+                    .child(small_button(t, "s-zoom-in", "+", false).aria_label("Zoom in").on_click(cx.listener(|_, _, _, cx| {
                         crate::zoom::choose(crate::zoom::next(crate::zoom::factor(), true), cx);
                         cx.notify();
                     })))
-                    .child(small_button(t, "s-zoom-reset", "Reset", false).on_click(cx.listener(|_, _, _, cx| {
+                    .child(small_button(t, "s-zoom-reset", "Reset", false).aria_label("Actual size").on_click(cx.listener(|_, _, _, cx| {
                         crate::zoom::choose(1.0, cx);
                         cx.notify();
                     }))),
@@ -279,7 +289,7 @@ impl SettingsSheet {
         let a = Appearance::get(cx);
         let modes = div().flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(t.muted).children(Mode::ALL.into_iter().enumerate().map(|(i, m)| {
             let on = a.mode == m;
-            div()
+            let el = div()
                 .id(("s-mode", i))
                 .px(px(14.))
                 .h(px(26.))
@@ -291,7 +301,9 @@ impl SettingsSheet {
                 .when(on, |d| d.bg(t.page).text_color(t.text).shadow_sm())
                 .when(!on, |d| d.text_color(t.text2).hover(|s| s.text_color(t.text)))
                 .cursor_pointer()
-                .child(m.label())
+                .child(m.label());
+            crate::components::with_a11y(el, t, m.label())
+                .aria_selected(on)
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.mode = m, cx)))
         }));
         let ring = t.accent;
@@ -303,7 +315,7 @@ impl SettingsSheet {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(theme_tile(&theme, on, ring, ("s-dark", i)).on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.dark = d, cx))))
+                .child(theme_tile(&theme, d.label(), on, ring, ("s-dark", i)).on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.dark = d, cx))))
                 .child(label(d.label(), on))
         }));
         let light_tiles = div().flex().flex_wrap().gap(px(14.)).children(LightTheme::ALL.into_iter().enumerate().map(|(i, l)| {
@@ -313,13 +325,13 @@ impl SettingsSheet {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(theme_tile(&theme, on, ring, ("s-light", i)).on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.light = l, cx))))
+                .child(theme_tile(&theme, l.label(), on, ring, ("s-light", i)).on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.light = l, cx))))
                 .child(label(l.label(), on))
         }));
         let accents = div().flex().gap(px(10.)).children(Accent::ALL.into_iter().enumerate().map(|(i, ac)| {
             let color = ac.color(t.dark).unwrap_or(if t.dark { gpui_kit::rgb(0xF5F5F5).into() } else { gpui_kit::rgb(0x0A0A0A).into() });
             let on = a.accent == ac;
-            div()
+            let el = div()
                 .id(("s-accent", i))
                 .size(px(30.))
                 .rounded_full()
@@ -328,7 +340,9 @@ impl SettingsSheet {
                 .border_color(if on { color } else { gpui_kit::transparent_black() })
                 .cursor_pointer()
                 .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(ac.label()).build(window, cx))
-                .child(div().size_full().rounded_full().bg(color))
+                .child(div().size_full().rounded_full().bg(color));
+            crate::components::with_a11y(el, t, ac.label())
+                .aria_selected(on)
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.accent = ac, cx)))
         }));
         let backdrops = div().flex().flex_wrap().gap(px(14.)).children(crate::appearance::Backdrop::ALL.into_iter().enumerate().map(|(i, b)| {
@@ -339,7 +353,7 @@ impl SettingsSheet {
                 .flex_col()
                 .gap(px(6.))
                 .child(
-                    div()
+                    crate::components::with_a11y(div()
                         .id(("s-backdrop", i))
                         .w(px(128.))
                         .h(px(80.))
@@ -350,7 +364,8 @@ impl SettingsSheet {
                         .border_2()
                         .border_color(if on { ring } else { t.border })
                         .cursor_pointer()
-                        .child(crate::moonrise::background(sky, 14., 0., *t, b))
+                        .child(crate::moonrise::background(sky, 14., 0., *t, b)), t, b.label())
+                        .aria_selected(on)
                         .on_click(cx.listener(move |this, _, _, cx| this.choose(|a| a.backdrop = b, cx))),
                 )
                 .child(label(b.label(), on))
@@ -379,7 +394,7 @@ impl SettingsSheet {
                 t,
                 "Draft replies automatically",
                 Some("When a message arrives, Claude Code writes a reply for you to approve. The message text is sent to Anthropic."),
-                switch(t, "s-auto", auto).on_click(cx.listener(move |_, _, _, cx| {
+                switch(t, "s-auto", "Draft replies automatically", auto).on_click(cx.listener(move |_, _, _, cx| {
                     crate::agent::set_enabled(!auto, cx);
                     cx.notify();
                 })),
@@ -400,7 +415,7 @@ impl SettingsSheet {
                 t,
                 "Birdsong check-ins",
                 Some("A morning brief and nudges in the Birdsong chat, between 8:00 and 23:00."),
-                switch(t, "s-checkins", checkins).on_click(cx.listener(move |_, _, _, cx| {
+                switch(t, "s-checkins", "Birdsong check-ins", checkins).on_click(cx.listener(move |_, _, _, cx| {
                     crate::companion::set_checkins(&store, !checkins);
                     cx.notify();
                 })),
@@ -443,7 +458,7 @@ impl SettingsSheet {
                 t,
                 "Link previews",
                 Some("Fetch a preview for links you receive. The link's site sees your IP address."),
-                switch(t, "s-previews", previews).on_click(cx.listener(move |_, _, _, cx| {
+                switch(t, "s-previews", "Link previews", previews).on_click(cx.listener(move |_, _, _, cx| {
                     crate::embeds::choose(!previews, cx);
                     cx.notify();
                 })),
@@ -599,10 +614,13 @@ impl Render for SettingsSheet {
             Section::Shortcuts => self.render_shortcuts(&t, cx),
             Section::About => self.render_about(&t, cx),
         };
+        // GPUI clips children to a rectangle, so the sidebar fill must round its own
+        // outer corners to follow the sheet's.
         let nav = div()
             .w(px(184.))
             .flex_none()
             .h_full()
+            .rounded_l(px(13.))
             .bg(t.sidebar)
             .border_r_1()
             .border_color(t.divider)
@@ -614,7 +632,7 @@ impl Render for SettingsSheet {
             .child(div().px(px(10.)).pb(px(12.)).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Settings"))
             .children(Section::ALL.into_iter().enumerate().map(|(i, s)| {
                 let on = s == section;
-                div()
+                let el = div()
                     .id(("s-nav", i))
                     .h(px(32.))
                     .px(px(10.))
@@ -625,7 +643,9 @@ impl Render for SettingsSheet {
                     .when(on, |d| d.bg(t.selected).text_color(t.text).font_weight(FontWeight::MEDIUM))
                     .when(!on, |d| d.text_color(t.text2).hover(|st| st.bg(t.hover).text_color(t.text)))
                     .cursor_pointer()
-                    .child(s.label())
+                    .child(s.label());
+                crate::components::with_a11y(el, &t, s.label())
+                    .aria_selected(on)
                     .on_click(cx.listener(move |this, _, _, cx| this.set_section(s, cx)))
             }));
         let content = div()
@@ -645,7 +665,7 @@ impl Render for SettingsSheet {
                     .border_color(t.divider)
                     .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(section.label()))
                     .child(
-                        div()
+                        crate::components::with_a11y(div()
                             .id("s-close")
                             .size(px(26.))
                             .flex()
@@ -655,7 +675,7 @@ impl Render for SettingsSheet {
                             .text_color(t.text3)
                             .hover(|s| s.bg(t.hover).text_color(t.text))
                             .cursor_pointer()
-                            .child("✕")
+                            .child("✕"), &t, "Close settings")
                             .on_click(|_, _, cx| close(cx)),
                     ),
             )
@@ -663,7 +683,8 @@ impl Render for SettingsSheet {
         div()
             .id("settings-sheet")
             .key_context("SettingsSheet")
-            .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .aria_label("Settings")
             .on_action(cx.listener(|_, _: &CloseSettings, _, cx| close(cx)))
             .w(px(780f32.min(vw - 32.).max(0.)))
             .h(px(560f32.min(vh - 32.).max(0.)))
@@ -676,6 +697,8 @@ impl Render for SettingsSheet {
             .flex()
             .child(nav)
             .child(content)
+            // Tab and Shift-Tab stay inside the sheet.
+            .focus_trap("settings-trap", &self.focus)
     }
 }
 

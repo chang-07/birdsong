@@ -114,6 +114,21 @@ impl Theme {
         }
     }
 
+    /// The theme for macOS Increase Contrast: each secondary text level moves one step
+    /// up (text3 becomes what text2 was, and so on), and lines are twice as strong.
+    pub fn high_contrast(mut self) -> Self {
+        let stronger = |mut c: Hsla| {
+            c.a = (c.a * 2.).min(1.);
+            c
+        };
+        self.text4 = self.text3;
+        self.text3 = self.text2;
+        self.text2 = self.text;
+        self.divider = stronger(self.divider);
+        self.border = stronger(self.border);
+        self
+    }
+
     pub fn for_appearance(app: WindowAppearance) -> Self {
         match app {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(),
@@ -153,5 +168,26 @@ pub fn sender_tint(handle: &str, dark: bool) -> (Hsla, Hsla) {
         (gpui_kit::hsla(h, 0.32, 0.22, 1.), gpui_kit::hsla(h, 0.6, 0.8, 1.))
     } else {
         (gpui_kit::hsla(h, 0.5, 0.9, 1.), gpui_kit::hsla(h, 0.45, 0.3, 1.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::prelude::v1::test;
+
+    use super::Theme;
+
+    #[test]
+    fn high_contrast_moves_text_up_one_step_and_strengthens_lines() {
+        for base in [Theme::light(), Theme::dark()] {
+            let high = base.high_contrast();
+            assert_eq!(high.text, base.text);
+            assert_eq!(high.text2, base.text);
+            assert_eq!(high.text3, base.text2);
+            assert_eq!(high.text4, base.text3);
+            assert!(high.border.a > base.border.a && high.border.a <= 1.);
+            assert!(high.divider.a > base.divider.a && high.divider.a <= 1.);
+            assert_eq!(high.page, base.page);
+        }
     }
 }

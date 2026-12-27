@@ -476,8 +476,10 @@ pub fn apply(window: &Window, cx: &mut App) {
     set(theme, cx);
 }
 
-/// Sets an explicit theme (the snapshot runs use this).
+/// Sets an explicit theme (the snapshot runs use this). With macOS Increase Contrast
+/// on, the stronger text and line tokens are used.
 pub fn set(theme: Theme, cx: &mut App) {
+    let theme = if crate::a11y::display(cx).increase_contrast { theme.high_contrast() } else { theme };
     sync_kit(&theme, cx);
     cx.set_global(theme);
     cx.refresh_windows();

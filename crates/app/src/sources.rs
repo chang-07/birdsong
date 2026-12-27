@@ -25,7 +25,11 @@ const NETWORKS: &[(&str, &str, &str, &str)] = &[
 ];
 
 impl SourceInfo {
+    /// Names come from other people, so bidi control characters are removed before
+    /// they are shown (see `format::display_name`).
     pub fn of(title: &str, kind: AccountKind, account_label: &str, account_color: &str) -> Self {
+        let title = &*crate::format::display_name(title);
+        let account_label = &*crate::format::display_name(account_label);
         if kind == AccountKind::Email {
             return Self { name: account_label.into(), color: account_color.into(), glyph: "@", title: title.into() };
         }
