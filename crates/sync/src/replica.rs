@@ -449,6 +449,30 @@ impl<R: ReplicaStore, T: Transport> PhoneClient<R, T> {
         id
     }
 
+    /// Like [`PhoneClient::send_command`], with an id and issue time the caller
+    /// chose. A phone that keeps its own command queue uses its stable queue ids, so
+    /// a command resent after an app restart is still carried out once. A command
+    /// already pending under `id` is not queued twice.
+    pub async fn send_command_with_id(&mut self, id: String, issued_at: Millis, command: Command) {
+        if self.pending.contains_key(&id) {
+            return;
+        }
+        let message = SyncMessage::Command { id: id.clone(), issued_at, command };
+        let sent = self.send(&message).await.is_ok();
+        self.pending.insert(id, PendingCommand { message, last_sent: sent.then(Instant::now) });
+    }
+
+    /// Whether a command with this id waits for its result.
+    pub fn is_pending(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+    }
+
+    /// Resends commands with no result whose last send is 30 seconds old or more.
+    /// [`PhoneClient::run`] does this on its own; a caller with its own loop calls it.
+    pub async fn retry_commands(&mut self) {
+        self.resend_commands(Duration::from_secs(30)).await;
+    }
+
     fn emit(&self, e: PhoneEvent, out: &mut Vec<PhoneEvent>) {
         let _ = self.events.send(e.clone());
         out.push(e);

@@ -31,6 +31,17 @@ final class SettingsViewModel {
         }
     }
 
+    /// Sets the relay for on-server sync. An empty text goes back to the Mac's relay.
+    func setRelayURL(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try await service.setRelayURL(trimmed.isEmpty ? nil : trimmed)
+            status = await service.syncStatus()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     /// Forgets the Mac. The app goes back to onboarding.
     func unpair() async -> Bool {
         isUnpairing = true

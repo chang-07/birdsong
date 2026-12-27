@@ -6,11 +6,15 @@
 //! deliver the commands through the boundary in [`sync`]. See README.md.
 
 mod commands;
+mod engine;
 mod notify;
 mod queries;
+mod replica_store;
 pub mod sync;
 mod types;
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +24,7 @@ use std::sync::Arc;
 use birdsong_core::{OutboxStatus, Store, paths, storage};
 use parking_lot::Mutex;
 
+pub use engine::{BirdsongSync, KeyStore, PairingCheck, SyncMode, SyncState, SyncStatus, SyncStatusListener};
 pub use notify::{ChangeListener, Subscription};
 pub use sync::SyncEngine;
 pub use types::*;
@@ -209,7 +214,10 @@ impl BirdsongReplica {
 
     /// Queues a failed command again. Returns false if it was not failed.
     pub fn retry_command(&self, id: String) -> MobileResult<bool> {
-        let moved = commands::transition(&self.store, &id, &[CommandStatus::Failed], CommandStatus::Queued, None)?;
+        if commands::get(&self.store, &id)?.is_none() {
+            return Err(MobileError::NotFound { id });
+        }
+        let moved = commands::requeue_failed(&self.store, &id)?;
         if moved {
             self.notifier.emit(vec![StoreChange::Commands, StoreChange::Drafts]);
             self.poke_sync();
@@ -238,6 +246,7 @@ impl BirdsongReplica {
     /// A replica on an already open store (tests, and the sync layer's own tools).
     pub fn with_store(store: Store) -> MobileResult<Self> {
         commands::install(&store)?;
+        replica_store::install(&store)?;
         Ok(Self { store, notifier: Arc::default(), sync: Mutex::new(None) })
     }
 

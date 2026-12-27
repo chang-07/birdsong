@@ -10,10 +10,9 @@ The Mac is the hub. The phone keeps a **replica** of the Mac's database
 - reads it for the UI: conversations, messages, search, drafts awaiting approval;
 - queues the phone's changes (send, approve, discard, mark read, archive, mute) in a
   local command table, `mobile_commands`;
-- tells the UI what changed, through a callback.
-
-It does **not** sync. `crates/sync` fills the replica and delivers the commands
-through the boundary that is described below.
+- tells the UI what changed, through a callback;
+- pairs with the Mac and syncs with it (`BirdsongSync`), end-to-end encrypted, with
+  `birdsong-sync`'s `PhoneClient`. See "Sync" below.
 
 ## Build for iOS
 
@@ -108,10 +107,59 @@ Rules for the Swift side:
 - **Approval.** Drafts are still approved only by a person. The phone approval
   is a command that the Mac carries out. The phone never sends anything itself.
 
+## Sync
+
+`BirdsongSync` (`src/engine.rs`) pairs this iPhone with the Mac and keeps the replica in
+sync. It owns a small Tokio runtime. The Swift names are shown.
+
+```swift
+let sync = try BirdsongSync(replica: replica, keystore: KeychainKeyStore())
+
+let check = try await sync.pair(payload: "BIRDSONG1:…", deviceName: "Chang's iPhone", mode: .relay)
+// show check.confirmationCode ("042917" → "042 917") next to the Mac's code
+try sync.confirmPairing(matches: true)   // false drops the pairing
+try sync.start()                         // and sync.stop()
+try sync.setMode(mode: .relay)           // .peerToPeer throws .Unavailable until the p2p transport lands
+try sync.setRelayUrl(url: nil)           // nil: the relay from the pairing code, else wss://relay.trybirdsong.org
+sync.syncStatus() -> SyncStatus          // state, mode, relayUrl, macName, macId, pairedAt, lastSync,
+                                         // pendingCommands, lastError
+sync.setStatusListener(listener: l)      // SyncStatusListener.onStatus(status:), on a background thread
+try sync.unpair()                        // stops, deletes keys and link, wipes replica and command queue
+try sync.registerPushToken(token: hex)   // APNs token, handed to the relay
+try await sync.syncNow(timeoutMs: 25_000) -> Bool   // for BGAppRefreshTask and silent pushes
+```
+
+- **Keys.** The device identity and the link keys (with the replay counters) go
+  through the Swift `KeyStore` callback (`load` / `store` / `remove`), which the app
+  implements with the Keychain. Nothing secret is written to a file. Keys:
+  `sync.identity`, `sync.hub-link`. A new identity is made after an unpair or a
+  rejected confirmation code.
+- **Confirmation.** `pair` runs the exchange and returns the 6-digit code. The link is
+  saved only after `confirmPairing(matches: true)`.
+- **Modes.** `SyncMode.relay` uses `birdsong-sync`'s relay client. `.peerToPeer` is in
+  the API for the iroh transport that is built in `crates/sync` behind a `p2p` feature;
+  until it is wired in `Shared::transport`, it returns `MobileError.Unavailable`.
+- **Data.** Records from the Mac go into the replica's own tables through
+  `src/replica_store.rs` (`ReplicaStore` for `birdsong-sync`): messages and email as
+  text, attachment metadata only, no calendar events. Each batch is one transaction
+  through `apply_remote`, so queued read, archive and mute commands stay applied.
+  Phone-only tables: `mobile_sync_entities` (the hub's `seq` per entity, and the
+  snapshot that named it) and `mobile_sync_meta` (cursor, last sync time, mode, relay
+  URL, push token).
+- **Commands.** Each queued command goes to the Mac under its queue id, which the Mac
+  uses as its idempotency key. A retried failed command goes out as `<id>#<attempt>`,
+  so the Mac runs it again instead of answering from its result cache. `Done` marks
+  the command delivered; `Failed` marks it failed with the Mac's message.
+- **Revocation.** When the Mac removes the phone, the engine wipes the replica, the
+  queue and the keys, and `syncStatus().state` becomes `.notPaired` with a `lastError`.
+- **Errors.** `MobileError` gained `.NotPaired`, `.Unavailable(message)`,
+  `.Sync(message)` and `.Keychain(message)`.
+
 ## The sync boundary
 
 The boundary is `src/sync.rs`. It is Rust only and is not exported to Swift.
-`crates/sync` links into the same static library.
+`crates/sync` links into the same static library. `src/engine.rs` is the engine that
+plugs into it.
 
 **Dependency direction.** `birdsong-mobile` will depend on `birdsong-sync`, not
 the other way. `crates/sync` should depend only on `birdsong-core`. The glue
@@ -129,9 +177,8 @@ pub trait SyncEngine: Send + Sync {
 replica.attach_sync(engine);   // Arc<BirdsongReplica>
 ```
 
-Later, Swift will start sync through a new exported call (for example
-`replica.startSync(config)`) that builds the engine and calls `attach_sync`. That
-call is not in v1, because pairing and transports belong to `crates/sync`.
+`BirdsongSync::new` attaches a small engine that wakes the sync task when a command
+is queued.
 
 ### In: apply remote changes
 
@@ -186,4 +233,7 @@ cargo test -p birdsong-mobile
 
 The tests use a temp replica with fixture accounts, conversations and messages.
 They cover paging, filters, search, drafts, the command queue, optimistic changes
-against stale snapshots, listeners and the sync hooks.
+against stale snapshots, listeners and the sync hooks. `src/sync_tests.rs` runs a real
+hub (`birdsong-sync`'s `Hub` on a `birdsong-core` store) against `BirdsongSync` on the
+in-memory transport: pair, confirm, snapshot, changes, a command round trip, a refused
+command and its retry, restart, revocation and unpair.

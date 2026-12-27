@@ -40,6 +40,8 @@ final class AppModel {
             }
         case let .draftsChanged(count):
             draftCount = count
+        case .reloadAll:
+            Task { draftCount = (try? await service.pendingDrafts().count) ?? 0 }
         default:
             break
         }

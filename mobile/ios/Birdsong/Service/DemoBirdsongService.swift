@@ -12,6 +12,7 @@ actor DemoBirdsongService: BirdsongService {
     private let latency: Duration
     private let clock: @Sendable () -> Date
     private var nextID = 0
+    private var pendingPair: (name: String, mode: SyncMode)?
 
     /// Every command performed, oldest first. Tests read it.
     private(set) var performed: [Command] = []
@@ -30,7 +31,7 @@ actor DemoBirdsongService: BirdsongService {
         status = paired
             ? SyncStatus(connection: .connected, mode: .onServer,
                          mac: PairedMac(id: "mac-demo", name: "Studio Mac", pairedAt: now.addingTimeInterval(-86_400 * 3)),
-                         lastSync: now)
+                         lastSync: now, relayURL: "wss://relay.trybirdsong.org")
             : .unpaired
     }
 
@@ -141,12 +142,22 @@ actor DemoBirdsongService: BirdsongService {
 
     func syncStatus() async -> SyncStatus { status }
 
-    func pair(code: PairingCode, mode: SyncMode) async throws -> PairedMac {
+    func pair(code: PairingCode, mode: SyncMode) async throws -> PairingConfirmation {
         try await wait()
-        // The demo refuses one code so the error path can be tried by hand.
-        guard code.value != "000000000000" else { throw BirdsongError.invalidPairingCode }
-        let mac = PairedMac(id: "mac-\(code.value.prefix(4).lowercased())", name: code.macName ?? "Studio Mac", pairedAt: clock())
-        status = SyncStatus(connection: .connected, mode: mode, mac: mac, lastSync: clock())
+        // The demo refuses expired codes, so the error path can be tried by hand.
+        guard !code.isExpired(now: clock()) else { throw BirdsongError.codeExpired }
+        pendingPair = (code.macName, mode)
+        return PairingConfirmation(macName: code.macName, code: "042917")
+    }
+
+    func confirmPairing(_ matches: Bool) async throws -> PairedMac? {
+        try await wait()
+        guard let pending = pendingPair else { throw BirdsongError.notPaired }
+        pendingPair = nil
+        guard matches else { return nil }
+        let mac = PairedMac(id: "mac-demo", name: pending.name, pairedAt: clock())
+        status = SyncStatus(connection: .connected, mode: pending.mode, mac: mac, lastSync: clock(),
+                            relayURL: "wss://relay.trybirdsong.org")
         emit(.syncStatus(status))
         return mac
     }
@@ -158,6 +169,18 @@ actor DemoBirdsongService: BirdsongService {
         status.lastSync = clock()
         emit(.syncStatus(status))
     }
+
+    func setRelayURL(_ url: String?) async throws {
+        try await wait()
+        status.relayURL = url ?? "wss://relay.trybirdsong.org"
+        emit(.syncStatus(status))
+    }
+
+    func registerPushToken(_ token: Data) async {}
+
+    func refreshInBackground() async -> Bool { status.mac != nil }
+
+    func setActive(_ active: Bool) async {}
 
     func unpair() async throws {
         try await wait()

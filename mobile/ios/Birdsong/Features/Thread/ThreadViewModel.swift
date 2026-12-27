@@ -81,7 +81,33 @@ final class ThreadViewModel {
     }
 
     func observe() async {
-        for await change in await service.changes() { apply(change) }
+        for await change in await service.changes() {
+            switch change {
+            case .reloadAll:
+                await refreshLatest()
+            case let .threadChanged(id) where id == conversationID:
+                await refreshLatest()
+            default:
+                apply(change)
+            }
+        }
+    }
+
+    /// Loads the newest messages again. Messages still on their way (pending or
+    /// failed) are replaced by what the service has now, so a delivered send turns
+    /// into the Mac's copy.
+    func refreshLatest() async {
+        do {
+            conversation = try await service.conversation(id: conversationID)
+            let page = try await service.messages(in: conversationID, before: nil, limit: pageSize)
+            messages.removeAll { $0.delivery != .sent }
+            for m in page.items {
+                if let i = messages.firstIndex(where: { $0.id == m.id }) { messages[i] = m }
+            }
+            merge(page.items)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func apply(_ change: Change) {

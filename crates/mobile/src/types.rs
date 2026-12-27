@@ -16,6 +16,30 @@ pub enum MobileError {
     /// The call is not valid (an empty body, a bad cursor, a draft that is no longer pending).
     #[error("invalid: {message}")]
     Invalid { message: String },
+    /// The call needs a paired Mac, and this iPhone has none.
+    #[error("not paired")]
+    NotPaired,
+    /// The feature is not in this build (for example peer-to-peer sync).
+    #[error("unavailable: {message}")]
+    Unavailable { message: String },
+    /// Pairing or sync failed (the Mac did not answer, the relay refused, a bad code).
+    #[error("sync: {message}")]
+    Sync { message: String },
+    /// The Keychain callback failed.
+    #[error("keychain: {message}")]
+    Keychain { message: String },
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for MobileError {
+    fn from(e: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::Keychain { message: e.reason }
+    }
+}
+
+impl From<birdsong_sync::SyncError> for MobileError {
+    fn from(e: birdsong_sync::SyncError) -> Self {
+        Self::Sync { message: e.to_string() }
+    }
 }
 
 impl From<StoreError> for MobileError {

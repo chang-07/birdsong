@@ -2,10 +2,13 @@ import SwiftUI
 
 struct OnboardingView: View {
     let model: AppModel
+    /// Switches the app to the demo service. `nil` hides the button.
+    let onTryDemo: (() -> Void)?
     @State private var vm: OnboardingViewModel
 
-    init(model: AppModel) {
+    init(model: AppModel, onTryDemo: (() -> Void)? = nil) {
         self.model = model
+        self.onTryDemo = onTryDemo
         _vm = State(initialValue: OnboardingViewModel(service: model.service))
     }
 
@@ -13,7 +16,7 @@ struct OnboardingView: View {
         NavigationStack {
             Group {
                 switch vm.step {
-                case .welcome: WelcomeStep(onContinue: vm.next)
+                case .welcome: WelcomeStep(onContinue: vm.next, onTryDemo: onTryDemo)
                 case .syncMode: SyncModeStep(vm: vm)
                 case .pair: PairStep(vm: vm, onPaired: { Task { await model.refreshStatus() } })
                 }
@@ -33,6 +36,7 @@ struct OnboardingView: View {
 
 private struct WelcomeStep: View {
     let onContinue: () -> Void
+    let onTryDemo: (() -> Void)?
     @Environment(\.accent) private var accent
 
     var body: some View {
@@ -62,6 +66,10 @@ private struct WelcomeStep: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            if let onTryDemo {
+                Button("Try the demo", action: onTryDemo)
+                    .accessibilityHint("Shows Birdsong with made-up messages, without a Mac.")
+            }
         }
         .padding(24)
     }
@@ -145,6 +153,16 @@ private struct PairStep: View {
     @FocusState private var codeFocused: Bool
 
     var body: some View {
+        if let confirmation = vm.confirmation {
+            ConfirmCodeView(confirmation: confirmation, isBusy: vm.isPairing) { matches in
+                Task { if await vm.confirm(matches) { onPaired() } }
+            }
+        } else {
+            pairing
+        }
+    }
+
+    private var pairing: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Pair with your Mac")
@@ -183,7 +201,7 @@ private struct PairStep: View {
         switch camera {
         case .available:
             QRScannerView { payload in
-                Task { if await vm.scanned(payload) { onPaired() } }
+                Task { _ = await vm.scanned(payload) }
             }
             .aspectRatio(1, contentMode: .fit)
             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -219,17 +237,16 @@ private struct PairStep: View {
     private var manualEntry: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Pairing code").font(.headline)
-            TextField("XXXX-XXXX-XXXX", text: $vm.manualCode)
-                .font(.title3.monospaced())
+            TextField("BIRDSONG1:…", text: $vm.manualCode, axis: .vertical)
+                .font(.body.monospaced())
+                .lineLimit(3...8)
                 .textInputAutocapitalization(.characters)
                 .autocorrectionDisabled()
                 .focused($codeFocused)
                 .padding(12)
                 .background(Palette.field, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .accessibilityLabel("Pairing code")
-                .accessibilityHint("Twelve letters and numbers, shown on your Mac.")
-                .submitLabel(.go)
-                .onSubmit(submit)
+                .accessibilityHint("The long code under the QR code on your Mac. It starts with BIRDSONG1.")
             Button(action: submit) {
                 Text("Pair").frame(maxWidth: .infinity)
             }
@@ -240,6 +257,49 @@ private struct PairStep: View {
     }
 
     private func submit() {
-        Task { if await vm.submitManualCode() { onPaired() } }
+        // On success the view shows the confirmation code; `onPaired` runs after it.
+        Task { _ = await vm.submitManualCode() }
+    }
+}
+
+/// Shows the 6-digit code after the Mac answered. The same code shows on the Mac.
+/// If they differ, someone else may have used the QR code.
+private struct ConfirmCodeView: View {
+    let confirmation: PairingConfirmation
+    let isBusy: Bool
+    let onAnswer: (Bool) -> Void
+    @Environment(\.accent) private var accent
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Spacer()
+            Image(systemName: "checkmark.shield")
+                .font(.system(size: 52))
+                .foregroundStyle(accent.color)
+                .accessibilityHidden(true)
+            Text("Check the code")
+                .font(.title.bold())
+            Text("\(confirmation.macName) shows a code now. It must be the same as this one.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(Palette.text2)
+            Text(confirmation.formattedCode)
+                .font(.system(size: 44, weight: .semibold, design: .monospaced))
+                .padding(.vertical, 12)
+                .padding(.horizontal, 24)
+                .background(Palette.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityLabel("Code \(confirmation.code.map(String.init).joined(separator: " "))")
+            Spacer()
+            Button {
+                onAnswer(true)
+            } label: {
+                Text("The Codes Match").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(isBusy)
+            Button("The Codes Are Different", role: .destructive) { onAnswer(false) }
+                .disabled(isBusy)
+        }
+        .padding(24)
     }
 }
