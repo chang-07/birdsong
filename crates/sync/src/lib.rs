@@ -4,7 +4,8 @@
 //! * [`frame`]: the sealed frame format and the per-link [`frame::SecureChannel`].
 //! * [`protocol`]: the messages inside frames (snapshot, changes, commands).
 //! * [`transport`]: the [`transport::Transport`] trait, an in-memory transport for
-//!   tests and the relay client.
+//!   tests, the relay client (feature `relay-client`), the iroh peer-to-peer
+//!   transport (feature `p2p`) and a fan-in that joins several.
 //! * [`hub`] (feature `hub`): the Mac side, reading `birdsong-core`'s store.
 //! * [`replica`]: the phone side.
 //! * [`relay_proto`]: the device ↔ relay wire protocol, shared with `birdsong-relay`.
@@ -30,4 +31,4 @@ pub use crypto::{DeviceId, Identity, PublicIdentity};
 pub use error::SyncError;
 pub use pairing::{PairingOffer, PairingSlot};
 pub use protocol::{Command, CommandOutcome, Cursor, PROTOCOL_VERSION, ReplicaPolicy};
-pub use transport::{ConnectionState, Inbound, Transport, TransportError, TransportEvent};
+pub use transport::{ConnectionState, Inbound, Transport, TransportError, TransportEvent, TransportMode};

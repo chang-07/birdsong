@@ -26,11 +26,9 @@
 //!   (the hub also drops it, so this is defence in depth);
 //! - never log frame contents.
 //!
-//! A P2P (iroh) transport maps a `DeviceId` to a node by the device's Ed25519 key:
-//! [`Identity::ed25519_secret`](crate::crypto::Identity::ed25519_secret) can be the
-//! iroh secret key, so the iroh `NodeId` equals the device's public signing key and
-//! the `DeviceId` is derived from it. Pairing hints travel in
-//! [`PairingOffer::p2p_hint`](crate::pairing::PairingOffer::p2p_hint).
+//! Implementations: [`memory`] (tests), `relay` (feature `relay-client`), `p2p`
+//! (feature `p2p`, iroh), and [`fanin::FanInTransport`], which joins several so a
+//! hub can listen in more than one [`TransportMode`] at once.
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -39,9 +37,15 @@ use tokio::sync::broadcast;
 use crate::crypto::DeviceId;
 use crate::pairing::PairingSlot;
 
+pub mod fanin;
 pub mod memory;
+pub mod mode;
+#[cfg(feature = "p2p")]
+pub mod p2p;
 #[cfg(feature = "relay-client")]
 pub mod relay;
+
+pub use mode::{TransportMode, TransportOptions, hub_transport, phone_transport};
 
 /// One frame that arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +144,13 @@ pub trait Transport: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Hub only: how a phone can reach this device directly, for
+    /// [`PairingOffer::p2p_hint`](crate::pairing::PairingOffer::p2p_hint). `None`
+    /// for transports that need no hint.
+    fn pairing_hint(&self) -> Option<String> {
+        None
+    }
+
     async fn close(&self);
 }
 
@@ -174,6 +185,9 @@ impl<T: Transport + ?Sized> Transport for std::sync::Arc<T> {
     }
     async fn register_push_token(&self, token: &str) -> Result<(), TransportError> {
         (**self).register_push_token(token).await
+    }
+    fn pairing_hint(&self) -> Option<String> {
+        (**self).pairing_hint()
     }
     async fn close(&self) {
         (**self).close().await
