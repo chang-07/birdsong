@@ -426,6 +426,7 @@ impl<T: Transport> Hub<T> {
     }
 
     /// Makes a pairing offer for the QR code and opens its slot on the transport.
+    /// Without a `p2p_hint`, the transport's own [`Transport::pairing_hint`] is used.
     pub async fn start_pairing(
         &mut self,
         relay_url: Option<String>,
@@ -433,6 +434,8 @@ impl<T: Transport> Hub<T> {
         ttl: Duration,
     ) -> Result<PairingOffer, SyncError> {
         self.pending.retain(|p| !p.offer.expired());
+        // A P2P transport fills in how the phone can dial this Mac.
+        let p2p_hint = p2p_hint.or_else(|| self.transport.pairing_hint());
         let offer = PairingOffer::new(&self.state.identity, &self.config.name, relay_url, p2p_hint, ttl.as_secs())?;
         self.transport.open_pairing(&offer.slot()?).await?;
         self.pending.push(PendingPairing::new(offer.clone()));

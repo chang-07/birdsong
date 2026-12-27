@@ -13,7 +13,7 @@ The stack, from the bottom:
 
 | Layer | What it does | Code |
 | --- | --- | --- |
-| Transport | Moves opaque frames between device ids. Relay (WebSocket) or P2P. | `transport/` |
+| Transport | Moves opaque frames between device ids. Relay (WebSocket) or P2P (iroh). | `transport/` |
 | Frame | Seals one payload for one peer: header, padding, XChaCha20-Poly1305. | `frame.rs` |
 | Link | Per-pair keys and replay protection (`SecureChannel`). | `frame.rs`, `pairing.rs` |
 | Sync messages | Hello, batches, acks, commands, results. JSON. | `protocol.rs` |
@@ -286,6 +286,7 @@ After that, frames from the phone fail at the relay (not authorized) and, if del
 - **Sync protocol version** (`PROTOCOL_VERSION`, now 1; `MIN_PROTOCOL_VERSION`, now 1). The phone sends `proto` (the newest it speaks) and `min_proto` (the oldest). The hub answers `error` / `unsupported_version` if the ranges do not overlap. The pair request and pair accept also carry `proto`.
 - **Offer version** is the first byte of the QR payload (`BIRDSONG1:` prefix).
 - **Relay protocol version** (`RELAY_PROTOCOL`, now 1) is in the relay's challenge and the client's auth.
+- **P2P wire version** is in the ALPN (`birdsong/sync/1`) and the pairing hint prefix (`iroh1`).
 - Adding optional fields, message types, command names or entity types does not need a version bump: older peers ignore them. Changing the meaning of an existing field does.
 
 ## The Transport trait (for transport implementers)
@@ -305,6 +306,7 @@ pub trait Transport: Send + Sync + 'static {
     async fn open_pairing(&self, slot: &PairingSlot) -> Result<(), TransportError>;
     async fn send_pairing(&self, to: DeviceId, slot: &PairingSlot, frame: Vec<u8>) -> Result<(), TransportError>;
     async fn register_push_token(&self, token: &str) -> Result<(), TransportError>;
+    fn pairing_hint(&self) -> Option<String>;               // hub: fills PairingOffer::p2p_hint
 
     async fn close(&self);
 }
@@ -334,16 +336,91 @@ A transport **must**:
 8. after `authorize_peer(p)`, carry frames between this device and `p` in both directions;
 9. never log frame bytes, push tokens or full device ids.
 
-Pairing: the hub calls `open_pairing(slot)` when it shows a QR code. The phone calls `send_pairing(hub, slot, frame)` to deliver its pair request before it is authorized. The hub then calls `authorize_peer(phone)` and sends the pair accept with plain `send`. A transport with no access control can ignore the slot and forward the frame.
+Pairing: the hub calls `open_pairing(slot)` when it shows a QR code. If the app passes no `p2p_hint` to `Hub::start_pairing`, the hub takes it from `Transport::pairing_hint`. The phone calls `send_pairing(hub, slot, frame)` to deliver its pair request before it is authorized. The hub then calls `authorize_peer(phone)` and sends the pair accept with plain `send`. A transport with no access control can ignore the slot and forward the frame.
 
-### Notes for a P2P (iroh) transport
+## Peer-to-peer transport (iroh)
 
-- **Identity.** iroh node keys are Ed25519 keys. Use `Identity::ed25519_secret()` as the iroh secret key. Then the iroh `NodeId` is the device's public signing key, and `DeviceId::from_sign_key(node_id_bytes)` gives the device id. The hub learns each phone's signing key at pairing (`DeviceRecord::public.sign`); the phone has the hub's from the QR code (`PairingOffer::hub.sign`). No extra key exchange is needed.
-- **Pairing hint.** Put the hub's iroh node ticket or relay URL in `PairingOffer::p2p_hint` when calling `Hub::start_pairing`. The phone reads it from the scanned offer and dials the hub.
-- **Access control.** Keep an allow-list of node ids: add on `authorize_peer`, remove on `revoke_peer`. Accept a connection from an unknown node only to receive one pair-request frame (kind 1), and only while a pairing slot is open.
-- **Framing.** On an iroh stream, send each frame with a length prefix (for example u32 BE). One bidirectional stream per peer is enough; reopen it on failure. Frames over 1 MiB are a protocol error.
-- **State events.** Emit `Connected` when a path to at least one paired peer is up (or, for the hub, when the endpoint is listening), and `PeerOnline` / `PeerOffline` per peer.
-- **No store and forward.** A direct link cannot deliver to a sleeping phone. That is fine: the phone sends `hello` when it reconnects and the hub resumes from its cursor. Commands the phone sends while the hub is offline are retried by the phone. A transport may combine P2P and the relay (try direct, fall back to the relay); replay protection and the cursor checks make duplicates harmless.
+Feature `p2p` of `birdsong-sync` (off by default). Code: `transport/p2p.rs` (`IrohTransport`), `transport/fanin.rs`, `transport/mode.rs`. It uses [iroh](https://iroh.computer) 1.7.
+
+"Peer-to-peer" means a direct QUIC connection between the Mac and the phone: on the same Wi-Fi, and across the internet with NAT hole punching. A relay helps only to set up the connection, or carries it when no direct path works. A relay then sees QUIC packets it cannot decrypt (iroh's TLS 1.3), and inside them Birdsong's own sealed frames.
+
+### Identity
+
+The iroh secret key is `Identity::ed25519_secret()`. The iroh `EndpointId` is then the device's public signing key, and `DeviceId::from_sign_key(endpoint_id)` gives the device id. QUIC/TLS authenticates that key on every connection, so the transport knows which device is at the other end without an extra handshake. The hub learns each phone's key at pairing; the phone has the hub's key from the QR code.
+
+### Connections and wire format
+
+- ALPN: `birdsong/sync/1`.
+- The phone dials the hub and keeps one connection up. After a loss it retries with exponential backoff (250 ms up to 60 s, 25% jitter). If the hub refuses it (not authorized, revoked), it waits the full 60 s between tries.
+- The hub only listens. It does not dial phones.
+- Each side opens one unidirectional QUIC stream per connection and writes records:
+
+| Record | Layout |
+| --- | --- |
+| frame | `0x01`, u32 BE length, frame |
+| pair request | `0x02`, slot token (32 bytes), u32 BE length, frame |
+| welcome | `0x03` |
+
+- A length over 1 MiB (`MAX_FRAME_LEN`) or an unknown record type closes the connection.
+- The side that accepts the connection sends `welcome` first, once the peer is authorized. The dialer counts the link as up only when the welcome arrives. So a refused or revoked phone never reports a short `Connected`.
+- The sender id of an inbound frame is the authenticated peer of the connection, not the frame header.
+
+### Access control
+
+- The allow-list holds device ids. `authorize_peer` adds one; `revoke_peer` removes it and stops new frames. Frames already queued (the hub's `revoked` message) still go out; then the hub ends its stream, the phone closes the connection after it has read everything, and the hub closes with the "revoked" code if the phone has not closed within 2 seconds.
+- The allow-list is in memory. A hub must authorize its paired devices again at every start; `hub_transport` does this from the list it gets.
+- An unknown device may connect only while a pairing slot is open (`open_pairing`). On such a connection the hub accepts only `pair request` records with a valid, unexpired slot token, whose frame is a pair request (kind 1) from that device to the hub, at most 5 per connection. Any data frame closes the connection. If the hub does not authorize the device within 2 minutes, it closes the connection.
+- The phone authorizes its hub with `IrohTransport::add_peer(hub_sign_key, hint)`, which also starts the dialer.
+
+### Pairing hint
+
+The hub puts its addresses in `PairingOffer::p2p_hint` (`IrohTransport::pairing_hint`):
+
+```
+iroh1;r=https://euc1-1.relay.n0.iroh.link./;a=192.168.1.20:51820;a=[2001:db8::5]:51820
+```
+
+`r` is the hub's home relay, `a` a direct address (at most 6). The endpoint id is not in the hint: it is the hub signing key, which the offer carries. Unknown fields are ignored. The phone stores the hint in `HubLink::p2p_hint` and uses it after restarts too. Call `IrohTransport::wait_online` before making the offer, so the hint holds the relay URL. Addresses in the hint can go stale; discovery (below) finds the hub again.
+
+### Discovery and relays
+
+| Mechanism | Hub | Phone | Setting |
+| --- | --- | --- | --- |
+| mDNS on the LAN, service `birdsong-sync` | announces | browses only | `IrohConfig::local_discovery` |
+| n0 DNS (signed pkarr records at `dns.iroh.link`) | publishes | looks up | `IrohConfig::dns_discovery` |
+| Relays | yes | yes | `IrohConfig::relays` |
+| Port mapping (UPnP, NAT-PMP, PCP) | yes | yes | `IrohConfig::port_mapping` |
+
+`RelayChoice::Public` (the default) uses iroh's public relays. **number 0** (n0.computer), the company that develops iroh, runs them in North America, Europe and Asia-Pacific (`use1-1`, `usw1-1`, `euc1-1`, `aps1-1` `.relay.n0.iroh.link`). `RelayChoice::Custom(urls)` uses self-hosted `iroh-relay` servers instead; the Birdsong project may host one next to `birdsong-relay` later. `RelayChoice::Disabled` allows direct paths only. DNS discovery uses n0's DNS service also when the relays are custom: turn it off to keep all traffic off n0's servers.
+
+What these services can see: a relay sees the endpoint ids (public signing keys) and IP addresses of the two devices, and the size and timing of encrypted packets. n0's DNS service stores the hub's endpoint id, home relay and IP addresses. mDNS shows the hub's endpoint id and LAN addresses to devices on the same network. None of them sees frame content.
+
+### State events
+
+- A device that dials no one (the hub) is `Connected` once it listens. It emits `PeerOnline` / `PeerOffline` per phone.
+- A phone is `Connecting` until the first welcome, `Connected` while the link to the hub is up, and `Disconnected` after a loss. Each reconnect emits `Connected` again, so the phone sends `hello`.
+
+### No store and forward
+
+A direct link cannot deliver to a sleeping phone or a Mac that is off. `send` then returns `NotConnected`. That is fine: the phone sends `hello` when it reconnects and the hub resumes from its cursor; the phone retries unanswered commands. Push wake-ups need the relay mode.
+
+### Choosing the transport
+
+`TransportMode` is `Relay` or `PeerToPeer` (serde: `relay`, `peer_to_peer`).
+
+- `phone_transport(mode, identity, hub_public, p2p_hint, options)` builds the phone's transport.
+- `hub_transport(modes, identity, paired_devices, options)` builds the hub's. With more than one mode it returns a `FanInTransport`, so the hub listens on the relay and on P2P at the same time and phones in either mode reach it.
+
+`FanInTransport`:
+
+- merges inbound frames from all parts;
+- sends on the part the peer was last heard on; if that fails or the peer was never heard, it tries every part. A duplicate is harmless (replay protection);
+- sends `authorize_peer`, `revoke_peer` and `open_pairing` to every part;
+- reports the best state of its parts and passes on every `Connected`.
+
+### Tests
+
+`crates/sync/tests/p2p.rs` runs two endpoints in one process over loopback, with relays, DNS discovery, mDNS and port mapping off (`IrohConfig::loopback()`): pairing, full sync, a command round trip, live changes, resume after a hub restart and after a phone restart, a revoked phone refused, and transport-level access control.
 
 ## What a relay or network observer can see
 
@@ -352,6 +429,7 @@ Pairing: the hub calls `open_pairing(slot)` when it shows a QR code. The phone c
 | Device ids, and which devices are paired with each other | Names of people, devices, accounts or conversations |
 | Frame count, padded size and time | Message text, subjects, contacts, attachments |
 | IP addresses of connecting devices | Which conversation or command a frame carries |
+| P2P: endpoint ids (public signing keys) of both devices, to an iroh relay, n0's DNS service and the LAN (mDNS) | |
 | APNs push token, if the phone registers one | Keys (link keys never leave the devices) |
 | `SHA-256` of a pairing token, then the token itself | The pairing secret or anything derived from it except the token |
 
