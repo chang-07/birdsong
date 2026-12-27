@@ -5,6 +5,7 @@ struct SettingsView: View {
     @State private var vm: SettingsViewModel
     @State private var confirmUnpair = false
     @State private var showModeSheet = false
+    @State private var relayText = ""
     @AppStorage(StorageKey.appearance) private var appearance: AppearanceChoice = .system
     @AppStorage(StorageKey.accent) private var accent: AccentChoice = .sky
 
@@ -31,7 +32,10 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
-            .task { await vm.load() }
+            .task {
+                await vm.load()
+                relayText = vm.status.relayURL ?? ""
+            }
             .task { await vm.observe() }
             .sheet(isPresented: $showModeSheet) {
                 SyncModeSheet(current: vm.status.mode ?? .onServer) { mode in
@@ -58,6 +62,15 @@ struct SettingsView: View {
             if let paired = vm.status.mac?.pairedAt {
                 LabeledContent("Paired", value: paired.formatted(date: .abbreviated, time: .omitted))
             }
+            if vm.status.pendingCommands > 0 {
+                LabeledContent("Waiting to send", value: "\(vm.status.pendingCommands)")
+                    .accessibilityHint("Changes from this iPhone that your Mac has not confirmed yet.")
+            }
+            if let problem = vm.status.lastError {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.text2)
+            }
         }
     }
 
@@ -76,6 +89,16 @@ struct SettingsView: View {
             }
             .foregroundStyle(Palette.text)
             .accessibilityHint("Choose on-server sync or peer-to-peer.")
+            if vm.status.mode == .onServer {
+                TextField("Relay address", text: $relayText, prompt: Text("wss://relay.trybirdsong.org"))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.done)
+                    .onSubmit { Task { await vm.setRelayURL(relayText) } }
+                    .accessibilityLabel("Relay address")
+                    .accessibilityHint("Leave it empty to use the relay your Mac uses.")
+            }
         } header: {
             Text("Sync")
         } footer: {
@@ -161,7 +184,7 @@ struct LicensesView: View {
                 Text("Birdsong").font(.headline)
                 Text(licenseText).font(.footnote.monospaced()).textSelection(.enabled)
                 Text("Third-party code").font(.headline)
-                Text("Birdsong for iPhone uses only Apple frameworks today. The notices for the Rust core will be listed here when it is added.")
+                Text("Birdsong for iPhone includes the Birdsong Rust core, which uses open-source Rust crates. Their licenses are listed in THIRD_PARTY_NOTICES in the Birdsong source.")
                     .font(.footnote)
                     .foregroundStyle(Palette.text2)
             }

@@ -89,7 +89,9 @@ final class InboxViewModel {
     // MARK: Changes
 
     func observe() async {
-        for await change in await service.changes() { apply(change) }
+        for await change in await service.changes() {
+            if case .reloadAll = change { await reload() } else { apply(change) }
+        }
     }
 
     func apply(_ change: Change) {

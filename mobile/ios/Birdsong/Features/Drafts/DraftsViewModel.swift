@@ -53,7 +53,10 @@ final class DraftsViewModel {
 
     func observe() async {
         for await change in await service.changes() {
-            if case .draftsChanged = change { await load() }
+            switch change {
+            case .draftsChanged, .reloadAll: await load()
+            default: break
+            }
         }
     }
 }

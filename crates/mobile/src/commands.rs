@@ -68,9 +68,61 @@ fn decode(rows: Vec<(QueuedCommandRow, String)>) -> Vec<QueuedCommand> {
 }
 
 pub(crate) fn install(store: &Store) -> MobileResult<()> {
-    store.write(|c| Ok(c.execute_batch(SCHEMA)?))?;
+    store.write(|c| {
+        c.execute_batch(SCHEMA)?;
+        // `attempt` counts retries of a failed command. The Mac remembers results by
+        // command id, so each retry goes out under a new wire id (see `wire_id`).
+        let has_attempt: bool = c.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('mobile_commands') WHERE name = 'attempt')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_attempt {
+            c.execute_batch("ALTER TABLE mobile_commands ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0")?;
+        }
+        Ok(())
+    })?;
     Ok(())
 }
+
+/// The id a command carries to the Mac: the queue id, plus `#<attempt>` after a retry.
+pub(crate) fn wire_id(id: &str, attempt: i64) -> String {
+    if attempt == 0 { id.to_string() } else { format!("{id}#{attempt}") }
+}
+
+/// The queue id inside a wire id.
+pub(crate) fn queue_id(wire_id: &str) -> &str {
+    wire_id.split_once('#').map_or(wire_id, |(id, _)| id)
+}
+
+/// Queued commands with their attempt number, oldest first, for the sync engine.
+pub(crate) fn queued_for_wire(store: &Store, limit: u32) -> MobileResult<Vec<(QueuedCommand, i64)>> {
+    let commands = queued(store, limit)?;
+    let attempts: std::collections::HashMap<String, i64> = store.read(|c| {
+        let mut s = c.prepare_cached("SELECT id, attempt FROM mobile_commands WHERE status = 'queued'")?;
+        Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    })?;
+    Ok(commands
+        .into_iter()
+        .map(|q| {
+            let attempt = attempts.get(&q.id).copied().unwrap_or(0);
+            (q, attempt)
+        })
+        .collect())
+}
+
+/// Moves a failed command back to queued with the next attempt number.
+pub(crate) fn requeue_failed(store: &Store, id: &str) -> MobileResult<bool> {
+    let n = store.write(|c| {
+        Ok(c.execute(
+            "UPDATE mobile_commands SET status = 'queued', error = NULL, attempt = attempt + 1
+             WHERE id = ?1 AND status = 'failed'",
+            [id],
+        )?)
+    })?;
+    Ok(n == 1)
+}
+
 
 pub(crate) fn insert(store: &Store, command: &OutboxCommand) -> MobileResult<String> {
     let id = uuid::Uuid::new_v4().to_string().to_uppercase();

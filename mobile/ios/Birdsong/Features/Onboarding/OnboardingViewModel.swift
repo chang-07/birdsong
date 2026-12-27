@@ -15,6 +15,8 @@ final class OnboardingViewModel {
     private(set) var isPairing = false
     var errorMessage: String?
     private(set) var pairedMac: PairedMac?
+    /// Set after the Mac answered: the code to compare with the Mac's.
+    private(set) var confirmation: PairingConfirmation?
 
     init(service: any BirdsongService) {
         self.service = service
@@ -33,9 +35,10 @@ final class OnboardingViewModel {
         step = p
     }
 
-    /// A QR payload came from the camera.
+    /// A QR payload came from the camera. Returns true when the Mac answered and
+    /// the confirmation code is ready to compare.
     func scanned(_ payload: String) async -> Bool {
-        guard !isPairing else { return false }
+        guard !isPairing, confirmation == nil else { return false }
         return await pair(text: payload)
     }
 
@@ -52,9 +55,28 @@ final class OnboardingViewModel {
         errorMessage = nil
         defer { isPairing = false }
         do {
-            pairedMac = try await service.pair(code: code, mode: syncMode)
+            confirmation = try await service.pair(code: code, mode: syncMode)
             return true
         } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// The user compared the codes. Returns true when the pairing is kept.
+    func confirm(_ matches: Bool) async -> Bool {
+        guard confirmation != nil, !isPairing else { return false }
+        isPairing = true
+        defer { isPairing = false }
+        do {
+            pairedMac = try await service.confirmPairing(matches)
+            confirmation = nil
+            if !matches {
+                errorMessage = "Pairing cancelled. On your Mac, remove the new iPhone from Settings › iPhone, then try again."
+            }
+            return pairedMac != nil
+        } catch {
+            confirmation = nil
             errorMessage = error.localizedDescription
             return false
         }

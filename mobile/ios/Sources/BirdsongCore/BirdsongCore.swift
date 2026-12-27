@@ -510,6 +510,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
+    typealias FfiType = UInt64
+    typealias SwiftType = UInt64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
     typealias FfiType = Int64
     typealias SwiftType = Int64
@@ -590,6 +606,24 @@ fileprivate struct FfiConverterString: FfiConverter {
         let len = Int32(value.utf8.count)
         writeInt(&buf, len)
         writeBytes(&buf, value.utf8)
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
     }
 }
 
@@ -1049,6 +1083,341 @@ public func FfiConverterTypeBirdsongReplica_lift(_ handle: UInt64) throws -> Bir
 
 
 /**
+ * Pairs this iPhone with a Mac and keeps the replica in sync with it.
+ */
+public protocol BirdsongSyncProtocol: AnyObject, Sendable {
+    
+    /**
+     * `matches = true` keeps the pairing from `pair` and saves its keys. `false`
+     * drops it; the person should then remove this iPhone on the Mac.
+     */
+    func confirmPairing(matches: Bool) throws 
+    
+    /**
+     * Pairs with the Mac whose code is `payload` (the `BIRDSONG1:` text from the
+     * QR code, or typed). Returns the confirmation code; show it and ask the
+     * person whether it matches the Mac's, then call `confirm_pairing`.
+     */
+    func pair(payload: String, deviceName: String, mode: SyncMode) async throws  -> PairingCheck
+    
+    /**
+     * Saves the APNs device token (hex) and gives it to the relay, so the relay
+     * can wake the app when a frame waits.
+     */
+    func registerPushToken(token: String) throws 
+    
+    /**
+     * Changes how the phone reaches the Mac. The pairing stays. Sync restarts
+     * when it was running. Peer-to-peer fails with `Unavailable` until it lands.
+     */
+    func setMode(mode: SyncMode) throws 
+    
+    /**
+     * Sets the relay for on-server sync; `None` goes back to the Mac's relay
+     * (from the pairing code) or Birdsong's own.
+     */
+    func setRelayUrl(url: String?) throws 
+    
+    /**
+     * Calls `listener` after every status change; `None` stops the calls.
+     */
+    func setStatusListener(listener: SyncStatusListener?) 
+    
+    /**
+     * Starts syncing with the paired Mac. Does nothing when sync already runs.
+     */
+    func start() throws 
+    
+    /**
+     * Stops syncing. Queued commands stay queued.
+     */
+    func stop() 
+    
+    /**
+     * For a background refresh: starts sync if needed and waits up to
+     * `timeout_ms` for the replica to catch up. Returns whether it did.
+     */
+    func syncNow(timeoutMs: UInt64) async throws  -> Bool
+    
+    func syncStatus()  -> SyncStatus
+    
+    /**
+     * Forgets the Mac: stops sync, deletes the keys and the link from the
+     * Keychain, and deletes every synced message and queued command. The Mac
+     * still lists this iPhone until someone removes it there.
+     */
+    func unpair() throws 
+    
+}
+/**
+ * Pairs this iPhone with a Mac and keeps the replica in sync with it.
+ */
+open class BirdsongSync: BirdsongSyncProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_birdsong_mobile_fn_clone_birdsongsync(self.handle, $0) }
+    }
+    /**
+     * Opens the engine on `replica`. Keys go through `keystore`.
+     */
+public convenience init(replica: BirdsongReplica, keystore: KeyStore)throws  {
+    let handle =
+        try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_constructor_birdsongsync_new(
+        FfiConverterTypeBirdsongReplica_lower(replica),
+        FfiConverterTypeKeyStore_lower(keystore),uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_birdsong_mobile_fn_free_birdsongsync(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * `matches = true` keeps the pairing from `pair` and saves its keys. `false`
+     * drops it; the person should then remove this iPhone on the Mac.
+     */
+open func confirmPairing(matches: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_confirm_pairing(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(matches),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Pairs with the Mac whose code is `payload` (the `BIRDSONG1:` text from the
+     * QR code, or typed). Returns the confirmation code; show it and ask the
+     * person whether it matches the Mac's, then call `confirm_pairing`.
+     */
+open func pair(payload: String, deviceName: String, mode: SyncMode)async throws  -> PairingCheck  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_birdsong_mobile_fn_method_birdsongsync_pair(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(payload),FfiConverterString.lower(deviceName),FfiConverterTypeSyncMode_lower(mode)
+                )
+            },
+            pollFunc: ffi_birdsong_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_birdsong_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_birdsong_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePairingCheck_lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+    /**
+     * Saves the APNs device token (hex) and gives it to the relay, so the relay
+     * can wake the app when a frame waits.
+     */
+open func registerPushToken(token: String)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_register_push_token(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(token),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Changes how the phone reaches the Mac. The pairing stays. Sync restarts
+     * when it was running. Peer-to-peer fails with `Unavailable` until it lands.
+     */
+open func setMode(mode: SyncMode)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_set_mode(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeSyncMode_lower(mode),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Sets the relay for on-server sync; `None` goes back to the Mac's relay
+     * (from the pairing code) or Birdsong's own.
+     */
+open func setRelayUrl(url: String?)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_set_relay_url(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionString.lower(url),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Calls `listener` after every status change; `None` stops the calls.
+     */
+open func setStatusListener(listener: SyncStatusListener?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_set_status_listener(
+            self.uniffiCloneHandle(),
+        FfiConverterOptionTypeSyncStatusListener.lower(listener),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Starts syncing with the paired Mac. Does nothing when sync already runs.
+     */
+open func start()throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_start(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Stops syncing. Queued commands stay queued.
+     */
+open func stop()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_stop(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * For a background refresh: starts sync if needed and waits up to
+     * `timeout_ms` for the replica to catch up. Returns whether it did.
+     */
+open func syncNow(timeoutMs: UInt64)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_birdsong_mobile_fn_method_birdsongsync_sync_now(
+                        self.uniffiCloneHandle(),FfiConverterUInt64.lower(timeoutMs)
+                )
+            },
+            pollFunc: ffi_birdsong_mobile_rust_future_poll_i8,
+            completeFunc: ffi_birdsong_mobile_rust_future_complete_i8,
+            freeFunc: ffi_birdsong_mobile_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypeMobileError_lift
+        )
+}
+    
+open func syncStatus() -> SyncStatus  {
+    return try!  FfiConverterTypeSyncStatus_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_sync_status(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Forgets the Mac: stops sync, deletes the keys and the link from the
+     * Keychain, and deletes every synced message and queued command. The Mac
+     * still lists this iPhone until someone removes it there.
+     */
+open func unpair()throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_birdsongsync_unpair(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBirdsongSync: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = BirdsongSync
+
+    public static func lift(_ handle: UInt64) throws -> BirdsongSync {
+        return BirdsongSync(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: BirdsongSync) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BirdsongSync {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: BirdsongSync, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBirdsongSync_lift(_ handle: UInt64) throws -> BirdsongSync {
+    return try FfiConverterTypeBirdsongSync.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeBirdsongSync_lower(_ value: BirdsongSync) -> UInt64 {
+    return FfiConverterTypeBirdsongSync.lower(value)
+}
+
+
+
+
+
+
+/**
  * Implemented in Swift. Called on the thread that made the change (a UI
  * call, or the sync layer's thread), so the Swift side must move to the main
  * actor before it touches views. It must not block.
@@ -1259,6 +1628,314 @@ public func FfiConverterTypeChangeListener_lift(_ handle: UInt64) throws -> Chan
 
 
 /**
+ * Implemented in Swift with the Keychain. Holds the device identity and the
+ * link keys. Values are opaque bytes. Calls come from a background thread.
+ */
+public protocol KeyStore: AnyObject, Sendable {
+    
+    /**
+     * The value for `key`, or `None` when there is none.
+     */
+    func load(key: String) throws  -> Data?
+    
+    /**
+     * Saves `value` for `key`, replacing an old value.
+     */
+    func store(key: String, value: Data) throws 
+    
+    /**
+     * Deletes `key`. Deleting a missing key is not an error.
+     */
+    func remove(key: String) throws 
+    
+}
+/**
+ * Implemented in Swift with the Keychain. Holds the device identity and the
+ * link keys. Values are opaque bytes. Calls come from a background thread.
+ */
+open class KeyStoreImpl: KeyStore, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_birdsong_mobile_fn_clone_keystore(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_birdsong_mobile_fn_free_keystore(handle, $0) }
+    }
+
+    
+
+    
+    /**
+     * The value for `key`, or `None` when there is none.
+     */
+open func load(key: String)throws  -> Data?  {
+    return try  FfiConverterOptionData.lift(try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_keystore_load(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Saves `value` for `key`, replacing an old value.
+     */
+open func store(key: String, value: Data)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_keystore_store(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),
+        FfiConverterData.lower(value),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Deletes `key`. Deleting a missing key is not an error.
+     */
+open func remove(key: String)throws   {try rustCallWithError(FfiConverterTypeMobileError_lift) {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_keystore_remove(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(key),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceKeyStore {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceKeyStore = UniffiVTableCallbackInterfaceKeyStore(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeKeyStore.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface KeyStore: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeKeyStore.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface KeyStore: handle missing in uniffiClone")
+            }
+        },
+        load: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            uniffiOutReturn: UnsafeMutablePointer<RustBuffer>,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> Data? = {
+                () throws -> Data? in
+                guard let uniffiObj = try? FfiConverterTypeKeyStore.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.load(
+                     key: try FfiConverterString.lift(key)
+                )
+            }
+
+            
+            let writeReturn = { uniffiOutReturn.pointee = FfiConverterOptionData.lower($0) }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileError_lower
+            )
+        },
+        store: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            value: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let key = key
+            nonisolated(unsafe) let value = value
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeKeyStore.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.store(
+                     key: try FfiConverterString.lift(key),
+                     value: try FfiConverterData.lift(value)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileError_lower
+            )
+        },
+        remove: { (
+            uniffiHandle: UInt64,
+            key: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let key = key
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeKeyStore.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return try uniffiObj.remove(
+                     key: try FfiConverterString.lift(key)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCallWithError(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn,
+                lowerError: FfiConverterTypeMobileError_lower
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceKeyStore> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceKeyStore>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitKeyStore() {
+    uniffi_birdsong_mobile_fn_init_callback_vtable_keystore(UniffiCallbackInterfaceKeyStore.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKeyStore: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<KeyStore>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = KeyStore
+
+    public static func lift(_ handle: UInt64) throws -> KeyStore {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return KeyStoreImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: KeyStore) -> UInt64 {
+         if let rustImpl = value as? KeyStoreImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KeyStore {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: KeyStore, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeyStore_lift(_ handle: UInt64) throws -> KeyStore {
+    return try FfiConverterTypeKeyStore.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeKeyStore_lower(_ value: KeyStore) -> UInt64 {
+    return FfiConverterTypeKeyStore.lower(value)
+}
+
+
+
+
+
+
+/**
  * Keeps a listener subscribed while Swift holds it. `cancel()` or releasing
  * the object stops the calls.
  */
@@ -1375,6 +2052,212 @@ public func FfiConverterTypeSubscription_lift(_ handle: UInt64) throws -> Subscr
 #endif
 @Sendable public func FfiConverterTypeSubscription_lower(_ value: Subscription) -> UInt64 {
     return FfiConverterTypeSubscription.lower(value)
+}
+
+
+
+
+
+
+/**
+ * Implemented in Swift. Called on a background thread after every status change.
+ */
+public protocol SyncStatusListener: AnyObject, Sendable {
+    
+    func onStatus(status: SyncStatus) 
+    
+}
+/**
+ * Implemented in Swift. Called on a background thread after every status change.
+ */
+open class SyncStatusListenerImpl: SyncStatusListener, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_birdsong_mobile_fn_clone_syncstatuslistener(self.handle, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_birdsong_mobile_fn_free_syncstatuslistener(handle, $0) }
+    }
+
+    
+
+    
+open func onStatus(status: SyncStatus)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_birdsong_mobile_fn_method_syncstatuslistener_on_status(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeSyncStatus_lower(status),uniffiCallStatus
+    )
+}
+}
+    
+
+    
+}
+
+
+
+// Put the implementation in a struct so we don't pollute the top-level namespace
+fileprivate struct UniffiCallbackInterfaceSyncStatusListener {
+
+    // Create the VTable using a series of closures.
+    // Swift automatically converts these into C callback functions.
+    //
+    // Store the vtable directly.
+    static let vtable: UniffiVTableCallbackInterfaceSyncStatusListener = UniffiVTableCallbackInterfaceSyncStatusListener(
+        uniffiFree: { (uniffiHandle: UInt64) -> () in
+            do {
+                try FfiConverterTypeSyncStatusListener.handleMap.remove(handle: uniffiHandle)
+            } catch {
+                print("Uniffi callback interface SyncStatusListener: handle missing in uniffiFree")
+            }
+        },
+        uniffiClone: { (uniffiHandle: UInt64) -> UInt64 in
+            do {
+                return try FfiConverterTypeSyncStatusListener.handleMap.clone(handle: uniffiHandle)
+            } catch {
+                fatalError("Uniffi callback interface SyncStatusListener: handle missing in uniffiClone")
+            }
+        },
+        onStatus: { (
+            uniffiHandle: UInt64,
+            status: RustBuffer,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            nonisolated(unsafe) let status = status
+
+            let makeCall: @Sendable () throws -> () = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeSyncStatusListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onStatus(
+                     status: try FfiConverterTypeSyncStatus_lift(status)
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        }
+    )
+
+    // Rust stores this pointer for future callback invocations, so it must live
+    // for the process lifetime (not just for the init function call).
+    //
+    // `nonisolated(unsafe)` is needed under Swift 6 strict concurrency.
+    // This is safe because the pointee is initialized once during static init
+    // and never mutated by either side of the FFI.  Its fields are C function pointers.
+    nonisolated(unsafe) static let vtablePtr: UnsafePointer<UniffiVTableCallbackInterfaceSyncStatusListener> = {
+        let ptr = UnsafeMutablePointer<UniffiVTableCallbackInterfaceSyncStatusListener>.allocate(capacity: 1)
+        ptr.initialize(to: vtable)
+        return UnsafePointer(ptr)
+    }()
+}
+
+private func uniffiCallbackInitSyncStatusListener() {
+    uniffi_birdsong_mobile_fn_init_callback_vtable_syncstatuslistener(UniffiCallbackInterfaceSyncStatusListener.vtablePtr)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncStatusListener: FfiConverter {
+    fileprivate static let handleMap = UniffiHandleMap<SyncStatusListener>()
+
+    typealias FfiType = UInt64
+    typealias SwiftType = SyncStatusListener
+
+    public static func lift(_ handle: UInt64) throws -> SyncStatusListener {
+        if ((handle & 1) == 0) {
+            // Rust-generated handle, construct a new class that uses the handle to implement the
+            // interface
+            return SyncStatusListenerImpl(unsafeFromHandle: handle)
+        } else {
+            // Swift-generated handle, get the object from the handle map
+            return try handleMap.remove(handle: handle)
+        }
+    }
+
+    public static func lower(_ value: SyncStatusListener) -> UInt64 {
+         if let rustImpl = value as? SyncStatusListenerImpl {
+             // Rust-implemented object.  Clone the handle and return it
+            return rustImpl.uniffiCloneHandle()
+         } else {
+            // Swift object, generate a new vtable handle and return that.
+            return handleMap.insert(obj: value)
+         }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncStatusListener {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: SyncStatusListener, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncStatusListener_lift(_ handle: UInt64) throws -> SyncStatusListener {
+    return try FfiConverterTypeSyncStatusListener.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSyncStatusListener_lower(_ value: SyncStatusListener) -> UInt64 {
+    return FfiConverterTypeSyncStatusListener.lower(value)
 }
 
 
@@ -2013,6 +2896,69 @@ public func FfiConverterTypeMessagePage_lift(_ buf: RustBuffer) throws -> Messag
 }
 
 
+/**
+ * What `pair` returns: show the code next to the Mac's and ask if they match.
+ */
+public struct PairingCheck: Equatable, Hashable {
+    public var macName: String
+    /**
+     * Six digits, for example "042917". Show it as "042 917".
+     */
+    public var confirmationCode: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(macName: String, 
+        /**
+         * Six digits, for example "042917". Show it as "042 917".
+         */confirmationCode: String) {
+        self.macName = macName
+        self.confirmationCode = confirmationCode
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PairingCheck: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePairingCheck: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PairingCheck {
+        return
+            try PairingCheck(
+                macName: FfiConverterString.read(from: &buf), 
+                confirmationCode: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PairingCheck, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.macName, into: &buf)
+        FfiConverterString.write(value.confirmationCode, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePairingCheck_lift(_ buf: RustBuffer) throws -> PairingCheck {
+    return try FfiConverterTypePairingCheck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePairingCheck_lower(_ value: PairingCheck) -> RustBuffer {
+    return FfiConverterTypePairingCheck.lower(value)
+}
+
+
 public struct QueuedCommand: Equatable, Hashable {
     public var id: String
     /**
@@ -2152,6 +3098,124 @@ public func FfiConverterTypeSearchResult_lift(_ buf: RustBuffer) throws -> Searc
 #endif
 @Sendable public func FfiConverterTypeSearchResult_lower(_ value: SearchResult) -> RustBuffer {
     return FfiConverterTypeSearchResult.lower(value)
+}
+
+
+public struct SyncStatus: Equatable, Hashable {
+    public var state: SyncState
+    public var mode: SyncMode
+    /**
+     * The relay in use (or used when sync starts).
+     */
+    public var relayUrl: String
+    /**
+     * The paired Mac's name and id (hex), when paired.
+     */
+    public var macName: String?
+    public var macId: String?
+    /**
+     * Milliseconds since 1970.
+     */
+    public var pairedAt: Int64?
+    /**
+     * When the replica last reached the Mac's state. Milliseconds since 1970.
+     */
+    public var lastSync: Int64?
+    /**
+     * Commands queued on the phone that the Mac has not answered yet.
+     */
+    public var pendingCommands: UInt32
+    /**
+     * The last problem, for the Settings screen. Cleared on the next success.
+     */
+    public var lastError: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(state: SyncState, mode: SyncMode, 
+        /**
+         * The relay in use (or used when sync starts).
+         */relayUrl: String, 
+        /**
+         * The paired Mac's name and id (hex), when paired.
+         */macName: String?, macId: String?, 
+        /**
+         * Milliseconds since 1970.
+         */pairedAt: Int64?, 
+        /**
+         * When the replica last reached the Mac's state. Milliseconds since 1970.
+         */lastSync: Int64?, 
+        /**
+         * Commands queued on the phone that the Mac has not answered yet.
+         */pendingCommands: UInt32, 
+        /**
+         * The last problem, for the Settings screen. Cleared on the next success.
+         */lastError: String?) {
+        self.state = state
+        self.mode = mode
+        self.relayUrl = relayUrl
+        self.macName = macName
+        self.macId = macId
+        self.pairedAt = pairedAt
+        self.lastSync = lastSync
+        self.pendingCommands = pendingCommands
+        self.lastError = lastError
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SyncStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncStatus {
+        return
+            try SyncStatus(
+                state: FfiConverterTypeSyncState.read(from: &buf), 
+                mode: FfiConverterTypeSyncMode.read(from: &buf), 
+                relayUrl: FfiConverterString.read(from: &buf), 
+                macName: FfiConverterOptionString.read(from: &buf), 
+                macId: FfiConverterOptionString.read(from: &buf), 
+                pairedAt: FfiConverterOptionInt64.read(from: &buf), 
+                lastSync: FfiConverterOptionInt64.read(from: &buf), 
+                pendingCommands: FfiConverterUInt32.read(from: &buf), 
+                lastError: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SyncStatus, into buf: inout [UInt8]) {
+        FfiConverterTypeSyncState.write(value.state, into: &buf)
+        FfiConverterTypeSyncMode.write(value.mode, into: &buf)
+        FfiConverterString.write(value.relayUrl, into: &buf)
+        FfiConverterOptionString.write(value.macName, into: &buf)
+        FfiConverterOptionString.write(value.macId, into: &buf)
+        FfiConverterOptionInt64.write(value.pairedAt, into: &buf)
+        FfiConverterOptionInt64.write(value.lastSync, into: &buf)
+        FfiConverterUInt32.write(value.pendingCommands, into: &buf)
+        FfiConverterOptionString.write(value.lastError, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncStatus_lift(_ buf: RustBuffer) throws -> SyncStatus {
+    return try FfiConverterTypeSyncStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSyncStatus_lower(_ value: SyncStatus) -> RustBuffer {
+    return FfiConverterTypeSyncStatus.lower(value)
 }
 
 
@@ -2487,6 +3551,25 @@ enum MobileError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case Invalid(message: String
     )
+    /**
+     * The call needs a paired Mac, and this iPhone has none.
+     */
+    case NotPaired
+    /**
+     * The feature is not in this build (for example peer-to-peer sync).
+     */
+    case Unavailable(message: String
+    )
+    /**
+     * Pairing or sync failed (the Mac did not answer, the relay refused, a bad code).
+     */
+    case Sync(message: String
+    )
+    /**
+     * The Keychain callback failed.
+     */
+    case Keychain(message: String
+    )
 
     
 
@@ -2525,6 +3608,16 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
         case 3: return .Invalid(
             message: try FfiConverterString.read(from: &buf)
             )
+        case 4: return .NotPaired
+        case 5: return .Unavailable(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .Sync(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .Keychain(
+            message: try FfiConverterString.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2549,6 +3642,25 @@ public struct FfiConverterTypeMobileError: FfiConverterRustBuffer {
         
         case let .Invalid(message):
             writeInt(&buf, Int32(3))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .NotPaired:
+            writeInt(&buf, Int32(4))
+        
+        
+        case let .Unavailable(message):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Sync(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Keychain(message):
+            writeInt(&buf, Int32(7))
             FfiConverterString.write(message, into: &buf)
             
         }
@@ -2809,6 +3921,217 @@ public func FfiConverterTypeStoreChange_lift(_ buf: RustBuffer) throws -> StoreC
 }
 
 
+
+/**
+ * How the phone reaches the Mac.
+ */
+
+public enum SyncMode: Equatable, Hashable {
+    
+    /**
+     * Through the Birdsong relay (end-to-end encrypted). The default.
+     */
+    case relay
+    /**
+     * Straight to the Mac with iroh. Not in this build yet.
+     */
+    case peerToPeer
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SyncMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncMode: FfiConverterRustBuffer {
+    typealias SwiftType = SyncMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .relay
+        
+        case 2: return .peerToPeer
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SyncMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .relay:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .peerToPeer:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncMode_lift(_ buf: RustBuffer) throws -> SyncMode {
+    return try FfiConverterTypeSyncMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSyncMode_lower(_ value: SyncMode) -> RustBuffer {
+    return FfiConverterTypeSyncMode.lower(value)
+}
+
+
+
+
+public enum SyncState: Equatable, Hashable {
+    
+    /**
+     * No Mac is paired.
+     */
+    case notPaired
+    /**
+     * `pair` succeeded; the person must compare the codes and call `confirm_pairing`.
+     */
+    case awaitingConfirmation
+    /**
+     * Paired, and sync is not running.
+     */
+    case stopped
+    /**
+     * Sync runs and is trying to reach the relay or the Mac.
+     */
+    case connecting
+    /**
+     * Connected; frames flow.
+     */
+    case online
+    /**
+     * Sync runs, but the network is down. It retries on its own.
+     */
+    case offline
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension SyncState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSyncState: FfiConverterRustBuffer {
+    typealias SwiftType = SyncState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SyncState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notPaired
+        
+        case 2: return .awaitingConfirmation
+        
+        case 3: return .stopped
+        
+        case 4: return .connecting
+        
+        case 5: return .online
+        
+        case 6: return .offline
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: SyncState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notPaired:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .awaitingConfirmation:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .stopped:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .connecting:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .online:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .offline:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSyncState_lift(_ buf: RustBuffer) throws -> SyncState {
+    return try FfiConverterTypeSyncState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSyncState_lower(_ value: SyncState) -> RustBuffer {
+    return FfiConverterTypeSyncState.lower(value)
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
+    typealias SwiftType = Int64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
@@ -2828,6 +4151,54 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionData: FfiConverterRustBuffer {
+    typealias SwiftType = Data?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterData.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterData.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeSyncStatusListener: FfiConverterRustBuffer {
+    typealias SwiftType = SyncStatusListener?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeSyncStatusListener.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeSyncStatusListener.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -3081,6 +4452,54 @@ fileprivate struct FfiConverterSequenceTypeStoreChange: FfiConverterRustBuffer {
         return seq
     }
 }
+private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
+private let UNIFFI_RUST_FUTURE_POLL_WAKE: Int8 = 1
+
+fileprivate let uniffiContinuationHandleMap = UniffiHandleMap<UnsafeContinuation<Int8, Never>>()
+
+fileprivate func uniffiRustCallAsync<F, T>(
+    rustFutureFunc: () -> UInt64,
+    pollFunc: (UInt64, @escaping UniffiRustFutureContinuationCallback, UInt64) -> (),
+    completeFunc: (UInt64, UnsafeMutablePointer<RustCallStatus>) -> F,
+    freeFunc: (UInt64) -> (),
+    liftFunc: (F) throws -> T,
+    errorHandler: ((RustBuffer) throws -> Swift.Error)?
+) async throws -> T {
+    // Make sure to call the ensure init function since future creation doesn't have a
+    // RustCallStatus param, so doesn't use makeRustCall()
+    uniffiEnsureBirdsongMobileInitialized()
+    let rustFuture = rustFutureFunc()
+    defer {
+        freeFunc(rustFuture)
+    }
+    var pollResult: Int8;
+    repeat {
+        pollResult = await withUnsafeContinuation {
+            pollFunc(
+                rustFuture,
+                { handle, pollResult in
+                    uniffiFutureContinuationCallback(handle: handle, pollResult: pollResult)
+                },
+                uniffiContinuationHandleMap.insert(obj: $0)
+            )
+        }
+    } while pollResult != UNIFFI_RUST_FUTURE_POLL_READY
+
+    return try liftFunc(makeRustCall(
+        { completeFunc(rustFuture, $0) },
+        errorHandler: errorHandler
+    ))
+}
+
+// Callback handlers for an async calls.  These are invoked by Rust when the future is ready.  They
+// lift the return value or error and resume the suspended function.
+fileprivate func uniffiFutureContinuationCallback(handle: UInt64, pollResult: Int8) {
+    if let continuation = try? uniffiContinuationHandleMap.remove(handle: handle) {
+        continuation.resume(returning: pollResult)
+    } else {
+        print("uniffiFutureContinuationCallback invalid handle")
+    }
+}
 
 private enum InitializationResult {
     case ok
@@ -3154,6 +4573,51 @@ private let initializationResult: InitializationResult = {
     if (uniffi_birdsong_mobile_checksum_method_birdsongreplica_subscribe() != 49364) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_confirm_pairing() != 58175) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_pair() != 52602) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_register_push_token() != 62918) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_mode() != 54576) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_relay_url() != 34829) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_set_status_listener() != 30744) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_start() != 49381) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_stop() != 60438) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_sync_now() != 49851) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_sync_status() != 2471) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_birdsongsync_unpair() != 41146) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_keystore_load() != 61250) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_keystore_store() != 16118) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_keystore_remove() != 58531) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_birdsong_mobile_checksum_method_syncstatuslistener_on_status() != 18250) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_birdsong_mobile_checksum_method_changelistener_on_change() != 16896) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3163,8 +4627,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_birdsong_mobile_checksum_constructor_birdsongreplica_open() != 9556) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_birdsong_mobile_checksum_constructor_birdsongsync_new() != 15415) {
+        return InitializationResult.apiChecksumMismatch
+    }
 
     uniffiCallbackInitChangeListener()
+    uniffiCallbackInitKeyStore()
+    uniffiCallbackInitSyncStatusListener()
     return InitializationResult.ok
 }()
 

@@ -269,42 +269,59 @@ final class OnboardingViewModelTests: XCTestCase {
         XCTAssertEqual(vm.step, .syncMode)
     }
 
-    func testManualCodePairsWithChosenMode() async {
+    func testManualCodePairsAfterConfirmation() async {
         let service = makeService(paired: false)
         let vm = OnboardingViewModel(service: service)
         vm.syncMode = .peerToPeer
-        vm.manualCode = "k7qm-2xpa-9hfd"
+        // A typed code may be lower case, with spaces and line breaks.
+        vm.manualCode = samplePairingPayload.lowercased().replacingOccurrences(of: "aaaa", with: "aaaa \n")
         XCTAssertTrue(vm.manualCodeIsComplete)
         let ok = await vm.submitManualCode()
         XCTAssertTrue(ok)
         XCTAssertNil(vm.errorMessage)
-        let status = await service.syncStatus()
+        XCTAssertEqual(vm.confirmation?.macName, "Studio Mac")
+        XCTAssertEqual(vm.confirmation?.formattedCode, "042 917")
+        // Not paired until the codes are confirmed.
+        var status = await service.syncStatus()
+        XCTAssertEqual(status.connection, .notPaired)
+
+        let kept = await vm.confirm(true)
+        XCTAssertTrue(kept)
+        XCTAssertNil(vm.confirmation)
+        XCTAssertEqual(vm.pairedMac?.name, "Studio Mac")
+        status = await service.syncStatus()
         XCTAssertEqual(status.mode, .peerToPeer)
         XCTAssertEqual(status.connection, .connected)
     }
 
-    func testScannedQRUsesMacName() async {
-        let vm = OnboardingViewModel(service: makeService(paired: false))
-        let ok = await vm.scanned("birdsong://pair?v=1&code=K7QM2XPA9HFD&mac=Office%20iMac")
+    func testCodesThatDifferCancelThePairing() async {
+        let service = makeService(paired: false)
+        let vm = OnboardingViewModel(service: service)
+        let ok = await vm.scanned(samplePairingPayload)
         XCTAssertTrue(ok)
-        XCTAssertEqual(vm.pairedMac?.name, "Office iMac")
+        let kept = await vm.confirm(false)
+        XCTAssertFalse(kept)
+        XCTAssertNil(vm.pairedMac)
+        XCTAssertNotNil(vm.errorMessage)
+        let status = await service.syncStatus()
+        XCTAssertEqual(status.connection, .notPaired)
     }
 
     func testInvalidCodeShowsError() async {
         let vm = OnboardingViewModel(service: makeService(paired: false))
-        vm.manualCode = "1234"
+        vm.manualCode = "K7QM-2XPA-9HFD"
         XCTAssertFalse(vm.manualCodeIsComplete)
         let ok = await vm.submitManualCode()
         XCTAssertFalse(ok)
         XCTAssertEqual(vm.errorMessage, BirdsongError.invalidPairingCode.errorDescription)
     }
 
-    func testRefusedCodeShowsError() async {
+    func testExpiredCodeShowsError() async {
         let vm = OnboardingViewModel(service: makeService(paired: false))
-        vm.manualCode = "0000-0000-0000"
+        vm.manualCode = expiredPairingPayload
         let ok = await vm.submitManualCode()
         XCTAssertFalse(ok)
-        XCTAssertNotNil(vm.errorMessage)
+        XCTAssertEqual(vm.errorMessage, BirdsongError.codeExpired.errorDescription)
         XCTAssertNil(vm.pairedMac)
     }
 }
@@ -325,7 +342,8 @@ final class AppModelTests: XCTestCase {
         let model = AppModel(service: service)
         await model.load()
         XCTAssertFalse(model.isPaired)
-        _ = try await service.pair(code: XCTUnwrap(PairingCode.parse("K7QM2XPA9HFD")), mode: .onServer)
+        _ = try await service.pair(code: XCTUnwrap(PairingCode.parse(samplePairingPayload)), mode: .onServer)
+        _ = try await service.confirmPairing(true)
         await model.refreshStatus()
         XCTAssertTrue(model.isPaired)
         XCTAssertEqual(model.draftCount, 3)

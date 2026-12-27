@@ -16,7 +16,30 @@ settings:
     DEVELOPMENT_TEAM: ""
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     SWIFT_EMIT_LOC_STRINGS: YES
+    # The Rust simulator slice is arm64 only (scripts/build-ios-ffi.sh). On an Intel
+    # Mac, build it with BIRDSONG_IOS_SIM_X86=1 and remove this line.
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 targets:
+  # The UniFFI bindings (Sources/BirdsongCore, generated) as their own Swift module, so
+  # their names (SyncStatus, ConversationKind, …) do not clash with the app's.
+  # Build the xcframework first: scripts/build-ios-ffi.sh in the repository root.
+  BirdsongCore:
+    type: framework.static
+    platform: iOS
+    sources:
+      - path: Sources/BirdsongCore
+    dependencies:
+      - framework: Frameworks/BirdsongCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: work.chang.birdsong.ios.core
+        PRODUCT_NAME: BirdsongCore
+        GENERATE_INFOPLIST_FILE: YES
+        # Generated code: Swift 5 mode, as scripts/build-ios-ffi.sh type-checks it.
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        SKIP_INSTALL: YES
   Birdsong:
     type: application
     platform: iOS
@@ -24,6 +47,19 @@ targets:
       - path: Birdsong
       - path: ../../LICENSE
         buildPhase: resources
+    dependencies:
+      - target: BirdsongCore
+        embed: false
+      # The static Rust library itself. Static libraries do not link into a static
+      # framework, so the app links it.
+      - framework: Frameworks/BirdsongCore.xcframework
+        embed: false
+      - sdk: BackgroundTasks.framework
+      - sdk: UserNotifications.framework
+    entitlements:
+      path: Birdsong/Resources/Birdsong.entitlements
+      properties:
+        aps-environment: development
     info:
       path: Birdsong/Resources/Info.plist
       properties:
@@ -39,6 +75,11 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: Birdsong uses the camera only to scan the pairing code that your Mac shows.
+        UIBackgroundModes:
+          - fetch
+          - remote-notification
+        BGTaskSchedulerPermittedIdentifiers:
+          - work.chang.birdsong.ios.refresh
         ITSAppUsesNonExemptEncryption: false
     settings:
       base:

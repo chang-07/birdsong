@@ -30,9 +30,13 @@ parking_lot.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 uniffi = "0.33"
+# The phone side of sync and the relay client. `hub` (the Mac side) is for tests only.
+birdsong-sync = { path = "../sync", default-features = false, features = ["relay-client"] }
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+birdsong-sync = { path = "../sync", features = ["hub"] }
 
 [lints]
 workspace = true

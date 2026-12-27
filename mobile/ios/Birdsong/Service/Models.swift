@@ -277,6 +277,12 @@ struct SyncStatus: Sendable, Hashable {
     var mode: SyncMode?
     var mac: PairedMac?
     var lastSync: Date?
+    /// The relay for on-server sync.
+    var relayURL: String? = nil
+    /// Commands queued on the phone that the Mac has not answered yet.
+    var pendingCommands: Int = 0
+    /// The last sync problem, in plain words. `nil` after the next success.
+    var lastError: String? = nil
 
     static let unpaired = SyncStatus(connection: .notPaired, mode: nil, mac: nil, lastSync: nil)
 }
@@ -289,6 +295,11 @@ enum Change: Sendable, Hashable {
     case messageUpdated(Message)
     case draftsChanged(count: Int)
     case syncStatus(SyncStatus)
+    /// Messages of this conversation changed in a way the app cannot list one by one
+    /// (a queued send was delivered or failed). Load its newest messages again.
+    case threadChanged(conversationID: String)
+    /// Too much changed to list (first sync, a reset). Load everything on screen again.
+    case reloadAll
 }
 
 enum BirdsongError: Error, Sendable, Equatable, LocalizedError {
@@ -297,6 +308,9 @@ enum BirdsongError: Error, Sendable, Equatable, LocalizedError {
     case notFound
     case emptyMessage
     case offline
+    case codeExpired
+    case unavailable(String)
+    case syncFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -305,6 +319,9 @@ enum BirdsongError: Error, Sendable, Equatable, LocalizedError {
         case .notFound: "This item is not on your Mac any more."
         case .emptyMessage: "Type a message first."
         case .offline: "Your Mac cannot be reached. Try again when it is online."
+        case .codeExpired: "This code has expired. Show a new code on your Mac and scan it again."
+        case let .unavailable(message): message
+        case let .syncFailed(message): message
         }
     }
 }

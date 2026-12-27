@@ -1,60 +1,98 @@
 import Foundation
 
-/// The code the Mac shows to pair a phone.
+/// The pairing code the Mac shows, as a QR code and as text under it.
 ///
-/// The Mac shows it two ways: as a QR code that holds
-/// `birdsong://pair?v=1&code=K7QM-2XPA-9HFD&mac=Studio%20Mac`, and as the
-/// 12-character code itself for typing in. The code uses Crockford base 32
-/// (no I, L, O or U), so a mistyped O or I is read as 0 or 1.
+/// The format comes from the sync layer (`crates/sync/src/pairing.rs`,
+/// docs/sync-protocol.md): `BIRDSONG1:` and the RFC 4648 base32 (no padding) of
 ///
-/// This is a placeholder format for the app shell. The sync layer owns the real
-/// format (key material, relay address) and will replace `parse`.
+///     version (1) | pairing id (16) | secret (32) | hub sign key (32) | hub dh key (32)
+///     | expires at (8, big endian, unix seconds)
+///     | relay URL, P2P hint, Mac name (each u16 big-endian length + UTF-8)
+///
+/// The app reads it here only to check it and to show the Mac's name. The Rust core
+/// decodes it again and does the pairing. The code holds a one-time secret, so the
+/// app never logs or stores it.
 struct PairingCode: Sendable, Hashable {
-    static let length = 12
-    private static let alphabet = Set("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    static let prefix = "BIRDSONG1:"
+    private static let fixedLength = 1 + 16 + 32 + 32 + 32 + 8
 
-    /// Twelve characters, upper case, no separators.
-    let value: String
-    /// The Mac's name when the QR code carries it.
-    let macName: String?
+    /// The cleaned text to hand to the core: prefix, then upper-case base32.
+    let payload: String
+    /// The Mac's name, shown while pairing.
+    let macName: String
+    /// The relay the Mac uses, or `nil` when it set none.
+    let relayURL: String?
+    let expiresAt: Date
 
-    /// "K7QM-2XPA-9HFD".
-    var formatted: String {
-        stride(from: 0, to: value.count, by: 4).map { i in
-            let start = value.index(value.startIndex, offsetBy: i)
-            let end = value.index(start, offsetBy: 4, limitedBy: value.endIndex) ?? value.endIndex
-            return String(value[start..<end])
-        }.joined(separator: "-")
-    }
+    func isExpired(now: Date = .now) -> Bool { now > expiresAt }
 
-    /// Reads a scanned QR payload or a typed code. Returns `nil` when it is neither.
+    /// Reads a scanned QR payload or a typed code. Lower case, spaces, line breaks
+    /// and dashes are accepted. Returns `nil` when the text is not a Birdsong code.
     static func parse(_ text: String) -> PairingCode? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("birdsong://") {
-            guard let comps = URLComponents(string: trimmed), comps.host == "pair",
-                  let raw = comps.queryItems?.first(where: { $0.name == "code" })?.value,
-                  let code = normalize(raw)
-            else { return nil }
-            let mac = comps.queryItems?.first(where: { $0.name == "mac" })?.value
-            return PairingCode(value: code, macName: mac?.isEmpty == false ? mac : nil)
+        guard trimmed.uppercased().hasPrefix(prefix) else { return nil }
+        let body = trimmed.dropFirst(prefix.count)
+            .filter { !$0.isWhitespace && $0 != "-" && $0 != "\u{2010}" && $0 != "\u{2013}" }
+            .uppercased()
+        guard let bytes = base32Decode(body), bytes.count >= fixedLength + 6, bytes[0] == 1 else { return nil }
+        var at = 1 + 16 + 32 + 32 + 32
+        var expires: UInt64 = 0
+        for _ in 0..<8 {
+            expires = expires << 8 | UInt64(bytes[at])
+            at += 1
         }
-        guard let code = normalize(trimmed) else { return nil }
-        return PairingCode(value: code, macName: nil)
+        var strings: [String] = []
+        for _ in 0..<3 {
+            guard at + 2 <= bytes.count else { return nil }
+            let len = Int(bytes[at]) << 8 | Int(bytes[at + 1])
+            at += 2
+            guard at + len <= bytes.count, let s = String(bytes: bytes[at..<at + len], encoding: .utf8) else { return nil }
+            strings.append(s)
+            at += len
+        }
+        let name = strings[2].trimmingCharacters(in: .whitespacesAndNewlines)
+        return PairingCode(payload: prefix + body,
+                           macName: name.isEmpty ? "your Mac" : name,
+                           relayURL: strings[0].isEmpty ? nil : strings[0],
+                           expiresAt: Date(timeIntervalSince1970: TimeInterval(expires)))
     }
 
-    /// Upper case, separators removed, O→0 and I/L→1. `nil` if the result is not a code.
-    static func normalize(_ raw: String) -> String? {
-        var out = ""
-        for ch in raw.uppercased() {
-            switch ch {
-            case "-", " ", "\u{2010}", "\u{2013}": continue
-            case "O": out.append("0")
-            case "I", "L": out.append("1")
-            default:
-                guard alphabet.contains(ch) else { return nil }
-                out.append(ch)
+    /// RFC 4648 base32 without padding. `nil` on a character outside the alphabet
+    /// or a length no encoder makes.
+    static func base32Decode(_ text: String) -> [UInt8]? {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".utf8)
+        var lookup = [UInt8](repeating: 0xFF, count: 256)
+        for (i, c) in alphabet.enumerated() { lookup[Int(c)] = UInt8(i) }
+        var out: [UInt8] = []
+        out.reserveCapacity(text.utf8.count * 5 / 8)
+        var buffer: UInt32 = 0
+        var bits = 0
+        for c in text.utf8 {
+            let v = lookup[Int(c)]
+            guard v != 0xFF else { return nil }
+            buffer = buffer << 5 | UInt32(v)
+            bits += 5
+            if bits >= 8 {
+                bits -= 8
+                out.append(UInt8((buffer >> UInt32(bits)) & 0xFF))
             }
         }
-        return out.count == length ? out : nil
+        // Leftover bits must be padding zeros, and fewer than 5.
+        guard bits < 5, buffer & ((1 << UInt32(bits)) - 1) == 0 else { return nil }
+        return out
+    }
+}
+
+/// What the app shows after the exchange with the Mac: compare `code` with the
+/// code on the Mac, then confirm or cancel.
+struct PairingConfirmation: Sendable, Hashable {
+    var macName: String
+    /// Six digits.
+    var code: String
+
+    /// "123 456".
+    var formattedCode: String {
+        guard code.count == 6 else { return code }
+        return "\(code.prefix(3)) \(code.suffix(3))"
     }
 }
