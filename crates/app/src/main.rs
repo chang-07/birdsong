@@ -19,6 +19,7 @@ mod format;
 #[cfg(test)]
 mod footprint;
 mod image_lru;
+mod iphone;
 mod keymap;
 mod keys;
 mod logging;
@@ -75,6 +76,7 @@ struct Booted {
     /// Set when config.json could not be read: the app runs without accounts and
     /// refuses to save until the file is fixed.
     config_problem: Option<String>,
+    sync: birdsong_core::SyncConfig,
 }
 
 /// A native alert, so a launch from Finder doesn't just vanish. `osascript` gets the
@@ -138,7 +140,8 @@ fn boot() -> anyhow::Result<Booted> {
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }
     });
-    Ok(Booted { engine, events, rt, config_problem })
+    let sync = config.sync.clone();
+    Ok(Booted { engine, events, rt, config_problem, sync })
 }
 
 /// Another Birdsong holds the lock: bring it forward and leave. `BIRDSONG_ACTIVATING`
@@ -182,7 +185,7 @@ fn main() {
         }
     };
     migrate::after_lock(_instance.is_some());
-    let Booted { engine, events, rt, config_problem } = match boot() {
+    let Booted { engine, events, rt, config_problem, sync } = match boot() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Birdsong couldn't start: {e:#}");
@@ -331,6 +334,7 @@ fn main() {
         agent::install(&model, cx);
         companion::install(&model, cx);
         update::install(app_engine.runtime().clone(), cx);
+        iphone::install(app_engine.clone(), sync.clone(), cx);
         open_main_window(model, true, cx);
         cx.activate(true);
     });

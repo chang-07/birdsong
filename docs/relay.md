@@ -2,7 +2,7 @@
 
 `birdsong-relay` (`crates/relay`) is the small server behind **On-server sync**. Phones and the Mac connect to it over a WebSocket. It stores sealed frames for devices that are offline and forwards them when they connect. It cannot read them. The protocol is in [sync-protocol.md](sync-protocol.md).
 
-Birdsong hosts one relay for all users. The planned address is `wss://relay.trybirdsong.org` (the default in `RelayConfig`). The domain is not bought yet, so every file in the deploy kit takes the hostname from a variable (`RELAY_HOST`, the Fly app's certificate). Anyone can also run their own relay and put its URL in the Mac's sync settings; the URL travels to the phone in the pairing QR code.
+Birdsong hosts one relay for all users. The planned address is `wss://relay.trybirdsong.org` (the default in `RelayConfig`). The domain is not bought yet, so every file in the deploy kit takes the hostname from a variable (`RELAY_HOST`, the Fly app's certificate). Anyone can also run their own relay and put its URL in the Mac's `config.json` (`"sync": {"relayUrl": "wss://relay.example.org"}`, then turn iPhone sync off and on in Settings › iPhone); the URL travels to the phone in the pairing QR code.
 
 ## What the relay can and cannot see
 

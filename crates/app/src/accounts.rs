@@ -63,8 +63,17 @@ impl AccountBook {
         }
     }
 
+    /// Takes the sync settings from the file on disk: the iPhone page may have
+    /// changed them since this book was loaded.
+    fn keep_disk_sync(&mut self) {
+        if let Ok(disk) = Configuration::load(&self.path) {
+            self.config.sync = disk.sync;
+        }
+    }
+
     pub fn upsert(&mut self, account: AccountConfig) -> anyhow::Result<()> {
         self.ready_to_save()?;
+        self.keep_disk_sync();
         self.config.accounts.retain(|a| a.id != account.id);
         self.config.accounts.push(account);
         self.config.write(&self.path)
@@ -72,6 +81,7 @@ impl AccountBook {
 
     pub fn remove(&mut self, id: &str) -> anyhow::Result<Option<AccountConfig>> {
         self.ready_to_save()?;
+        self.keep_disk_sync();
         let removed = self.config.accounts.iter().position(|a| a.id == id).map(|i| self.config.accounts.remove(i));
         self.config.write(&self.path)?;
         Ok(removed)

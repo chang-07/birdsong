@@ -67,6 +67,15 @@ struct World {
 }
 
 fn world_with(store: Arc<Store>, handler: Option<Arc<dyn CommandHandler>>, state: Option<HubState>) -> World {
+    world_saved(store, handler, state, None)
+}
+
+fn world_saved(
+    store: Arc<Store>,
+    handler: Option<Arc<dyn CommandHandler>>,
+    state: Option<HubState>,
+    state_path: Option<std::path::PathBuf>,
+) -> World {
     let net = MemoryNetwork::new();
     let state = state.unwrap_or_else(|| HubState::new().unwrap());
     let hub_t = Arc::new(net.connect(state.identity.device_id()));
@@ -76,7 +85,7 @@ fn world_with(store: Arc<Store>, handler: Option<Arc<dyn CommandHandler>>, state
         hub_t.clone(),
         handler,
         state,
-        None,
+        state_path,
         HubConfig { name: "Test Mac".into(), ..Default::default() },
     )
     .unwrap();
@@ -515,6 +524,72 @@ async fn duplicate_command_frames_run_once() {
     assert_eq!(phone.client.pending_commands(), 0);
     assert_eq!(handler.calls.load(Ordering::SeqCst), 1, "the hub ran the command once");
     assert!(store.conversation_meta(&t1).unwrap().unwrap().muted);
+}
+
+/// Counts sends and never finishes them: the Mac "crashes" in the middle of a send.
+struct StuckSender {
+    calls: Arc<AtomicUsize>,
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Dispatcher for StuckSender {
+    async fn send_approved(&self, _outbox_id: &str, _approver: &str) -> Result<(), String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.notify_one();
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_send_cut_off_by_a_crash_is_reported_unknown_and_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.json");
+    let store = store();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let stuck = Arc::new(StuckSender { calls: calls.clone(), started: started.clone() });
+    let handler: Arc<dyn CommandHandler> = Arc::new(StoreCommandHandler::new(store.clone(), Some(stuck)));
+    let state = HubState::new().unwrap();
+    state.save(&path).unwrap();
+    let mut w = world_saved(store.clone(), Some(handler), Some(state), Some(path.clone()));
+    let mut phone = w.pair("p").await;
+    let conv = store.recent_conversation_ids(0, 10).unwrap()[0].clone();
+    let id = phone.client.send_command(Command::SendMessage { conversation_id: conv.clone(), body: "once".into() }).await;
+    let frame = w.hub_t.try_recv().unwrap();
+
+    // Run the command until the send starts, then stop the hub without saving a result.
+    let mut hub = w.hub;
+    let task = tokio::spawn(async move {
+        let _ = hub.handle_frame(frame.from, &frame.frame).await;
+    });
+    started.notified().await;
+    task.abort();
+    let _ = task.await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Restart from the saved state. The phone retries the command on its next Hello.
+    let saved = HubState::load_or_create(&path).unwrap();
+    let after = Arc::new(Counting {
+        inner: StoreCommandHandler::new(store.clone(), Some(Arc::new(FakeSender { store: store.clone() }))),
+        calls: AtomicUsize::new(0),
+    });
+    w.hub = Hub::new(store.clone(), w.hub_t.clone(), after.clone(), saved, Some(path.clone()), HubConfig::default()).unwrap();
+    phone.client.hello().await.unwrap();
+    let events = w.settle(&mut [&mut phone]).await;
+    assert!(events.iter().any(|e| matches!(e,
+        PhoneEvent::CommandResult { id: i, outcome: CommandOutcome::Failed { code: CommandError::OutcomeUnknown, .. } } if *i == id)));
+    assert_eq!(after.calls.load(Ordering::SeqCst), 0, "the send did not run again");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(store.outbox(Some(OutboxStatus::Sent)).unwrap().is_empty());
+    assert_eq!(phone.client.pending_commands(), 0);
+
+    // A later command runs normally, and the saved state has no command left in progress.
+    phone.client.send_command(Command::Mute { conversation_id: conv.clone(), muted: true }).await;
+    w.settle(&mut [&mut phone]).await;
+    assert_eq!(after.calls.load(Ordering::SeqCst), 1);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("in_progress"));
 }
 
 #[tokio::test]

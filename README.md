@@ -139,6 +139,13 @@ macOS asks for most of these when the app first needs them:
 
 Birdsong has no server of its own and no telemetry. It does not collect analytics or crash reports and sends nothing to its authors.
 
+**iPhone sync.** iPhone sync is **off by default**. Turn it on in Settings › iPhone. Your iPhone then gets a copy of your recent chats, mail and drafts from this Mac, and it sends your actions (send, approve, mark read, archive, mute) back to this Mac. Birdsong still has no server for your accounts: only this Mac talks to your mail and chat services. All data between this Mac and your iPhone is end-to-end encrypted with keys that never leave the two devices. You choose how the devices connect:
+
+- **On-server sync**: the Birdsong relay (`wss://relay.trybirdsong.org`, or your own relay in `config.json` under `sync.relayUrl`) forwards the encrypted data and keeps it for a device that is offline. The relay cannot read it. It can see device IDs, data sizes and times, and the IP addresses that connect. [docs/relay.md](docs/relay.md) gives the full list.
+- **Peer-to-peer**: the devices connect directly. Public relays can help to set up the connection; that data is encrypted too.
+
+The sync keys and the list of paired phones are in `secrets/sync-hub.json` (mode 0600). Settings › iPhone › Remove cuts a phone off at once.
+
 **What stays on your Mac.** All of your data: the message store, the outbox, the account list, caches and logs are in `~/Library/Application Support/Birdsong/` and `~/Library/Logs/Birdsong/`. Passwords, OAuth refresh tokens and session keys are files in `secrets/` with mode 0600, readable only by your user. The passphrase of the encrypted Matrix store and the Beeper Desktop token are in your login Keychain.
 
 **What Birdsong connects to.** Only the services you add, directly from your Mac:
@@ -168,7 +175,7 @@ iMessage, WhatsApp and Apple Mail are read from the files those apps keep on you
 | `crates/local` | iMessage, WhatsApp (local), contacts, calendar, demo accounts. |
 | `crates/chats` | Telegram, Slack, Microsoft Teams and Google Chat connectors (Beta). |
 | `crates/cli` | The `birdsong` command and MCP server. |
-| `crates/sync` | End-to-end encrypted sync with paired phones: pairing, protocol, transports ([docs/sync-protocol.md](docs/sync-protocol.md)). Not wired into the app yet. |
+| `crates/sync` | End-to-end encrypted sync with paired phones: pairing, protocol, transports ([docs/sync-protocol.md](docs/sync-protocol.md)). The app runs it from Settings › iPhone (`crates/app/src/iphone.rs`). |
 | `crates/relay` | The store-and-forward relay server for on-server sync ([docs/relay.md](docs/relay.md)). |
 | `crates/app` | The GPUI app. |
 

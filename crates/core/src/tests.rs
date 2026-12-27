@@ -137,6 +137,32 @@ fn config_round_trips_swift_keys() {
     assert!(serde_json::to_string(&c).unwrap().contains("oauthClientID"));
 }
 
+#[test]
+fn sync_settings_parse_and_default_off() {
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[]}"#).unwrap();
+    assert!(!c.sync.enabled);
+    assert_eq!(c.sync.mode, SyncMode::OnServer);
+    assert!(!serde_json::to_string(&c).unwrap().contains("sync"), "default sync settings are not written");
+
+    let c: Configuration =
+        serde_json::from_str(r#"{"accounts":[],"sync":{"enabled":true,"mode":"p2p","relayUrl":"wss://relay.example.org"}}"#).unwrap();
+    assert!(c.sync.enabled);
+    assert_eq!(c.sync.mode, SyncMode::PeerToPeer);
+    assert_eq!(c.sync.relay_url_or("wss://default"), "wss://relay.example.org");
+    let json = serde_json::to_string(&c).unwrap();
+    assert!(json.contains(r#""mode":"peer-to-peer""#) && json.contains(r#""relayUrl""#));
+
+    // An unknown mode is On-server; a bad URL falls back to the default.
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[],"sync":{"mode":"carrier-pigeon","relayUrl":"http://x"}}"#).unwrap();
+    assert_eq!(c.sync.mode, SyncMode::OnServer);
+    assert_eq!(c.sync.relay_url_or("wss://default"), "wss://default");
+
+    // A broken sync value never stops the accounts from loading.
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[{"id":"x","kind":"demo","label":"L","address":"a"}],"sync":"yes"}"#).unwrap();
+    assert_eq!(c.accounts.len(), 1);
+    assert!(c.sync.is_default());
+}
+
 mod engine_restart {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

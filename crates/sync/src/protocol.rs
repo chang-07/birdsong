@@ -269,6 +269,9 @@ pub enum CommandError {
     Unsupported,
     SendFailed,
     Internal,
+    /// The Mac stopped while running this send. It may or may not have gone out;
+    /// the phone should tell the person to check the chat instead of retrying.
+    OutcomeUnknown,
     #[serde(other)]
     Other,
 }
