@@ -1,0 +1,4 @@
+relay.env
+secrets/*
+!secrets/README.md
+*.p8

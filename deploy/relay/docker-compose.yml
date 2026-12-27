@@ -1,0 +1,79 @@
+# birdsong-relay on one VPS: the relay plus Caddy for automatic TLS.
+#
+#   cp relay.env.example relay.env   # edit RELAY_HOST, ACME_EMAIL, secrets
+#   docker compose --env-file relay.env up -d --build
+#
+# Optional iroh relay for P2P mode: COMPOSE_PROFILES=iroh and IROH_RELAY_HOST in relay.env.
+# See docs/relay.md for the runbook.
+name: birdsong-relay
+
+services:
+  relay:
+    image: ${RELAY_IMAGE:-birdsong-relay:local}
+    build:
+      context: ../..
+      dockerfile: crates/relay/Dockerfile
+    restart: unless-stopped
+    env_file: relay.env
+    environment:
+      BIRDSONG_RELAY_LISTEN: 0.0.0.0:8443
+      BIRDSONG_RELAY_DB: /data/relay.sqlite
+      BIRDSONG_RELAY_TRUST_PROXY: "1"
+      # Private metrics for a Prometheus on this host (published to 127.0.0.1 only).
+      BIRDSONG_RELAY_METRICS_LISTEN: 0.0.0.0:9091
+    volumes:
+      - relay-data:/data
+      - ./secrets:/run/secrets:ro
+    ports:
+      - "127.0.0.1:9091:9091"
+    expose:
+      - "8443"
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    stop_grace_period: 15s
+    logging:
+      driver: local
+      options: { max-size: "20m", max-file: "5" }
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [relay]
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      RELAY_HOST: ${RELAY_HOST:?set RELAY_HOST in relay.env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in relay.env}
+      # iroh.localhost: a placeholder site that never asks Let's Encrypt.
+      IROH_RELAY_HOST: ${IROH_RELAY_HOST:-iroh.localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: local
+      options: { max-size: "20m", max-file: "5" }
+
+  # iroh's relay server, so P2P mode can use Birdsong's relay instead of the public
+  # n0 relays. Off unless COMPOSE_PROFILES=iroh.
+  iroh-relay:
+    profiles: [iroh]
+    image: ${IROH_RELAY_IMAGE:-birdsong-iroh-relay:local}
+    build:
+      context: ./iroh
+      args:
+        IROH_RELAY_VERSION: ${IROH_RELAY_VERSION:-1.7.0}
+    restart: unless-stopped
+    environment:
+      IROH_RELAY_HOST: ${IROH_RELAY_HOST:-}   # required with the iroh profile
+    expose:
+      - "3340"
+    logging:
+      driver: local
+      options: { max-size: "20m", max-file: "5" }
+
+volumes:
+  relay-data:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,29 @@
+# TLS termination for birdsong-relay (and, optionally, iroh-relay).
+# Caddy gets and renews Let's Encrypt certificates on its own.
+{
+	email {$ACME_EMAIL}
+	servers {
+		# No HTTP/3: UDP 443 is not published, and devices use HTTP/1.1 WebSockets.
+		protocols h1 h2
+		timeouts {
+			# Slow-loris guard in front of the relay's own.
+			read_header 10s
+		}
+	}
+}
+
+{$RELAY_HOST} {
+	reverse_proxy {$RELAY_UPSTREAM:relay:8443} {
+		# Keep WebSockets open across `caddy reload` instead of cutting every device.
+		stream_close_delay 10m
+	}
+	# No access log: client addresses are personal data and not needed.
+}
+
+# Optional iroh relay (COMPOSE_PROFILES=iroh). With IROH_RELAY_HOST unset this site
+# is iroh.localhost, which uses Caddy's internal CA and never asks Let's Encrypt.
+{$IROH_RELAY_HOST:iroh.localhost} {
+	reverse_proxy {$IROH_RELAY_UPSTREAM:iroh-relay:3340} {
+		stream_close_delay 10m
+	}
+}

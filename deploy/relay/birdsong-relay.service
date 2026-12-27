@@ -1,0 +1,52 @@
+# systemd unit for birdsong-relay without Docker. Install:
+#
+#   sudo install -m 755 birdsong-relay /usr/local/bin/
+#   sudo install -d -m 750 /etc/birdsong-relay
+#   sudo install -m 640 relay.env /etc/birdsong-relay/relay.env      # BIRDSONG_RELAY_* only
+#   sudo install -m 600 apns.p8 metrics_token /etc/birdsong-relay/   # optional
+#   sudo install -m 644 birdsong-relay.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now birdsong-relay
+#
+# Put Caddy (apt install caddy) in front with deploy/relay/Caddyfile and
+# RELAY_UPSTREAM=127.0.0.1:8443 (Environment= in caddy.service, or edit the file).
+[Unit]
+Description=Birdsong sync relay (end-to-end encrypted store-and-forward)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/birdsong-relay
+EnvironmentFile=/etc/birdsong-relay/relay.env
+Environment=BIRDSONG_RELAY_LISTEN=127.0.0.1:8443
+Environment=BIRDSONG_RELAY_DB=/var/lib/birdsong-relay/relay.sqlite
+Environment=BIRDSONG_RELAY_TRUST_PROXY=1
+# Secrets reach the service as credentials, readable only by it. Remove the lines
+# for files you do not have (a missing file stops the unit from starting).
+LoadCredential=apns.p8:/etc/birdsong-relay/apns.p8
+LoadCredential=metrics_token:/etc/birdsong-relay/metrics_token
+Environment=BIRDSONG_RELAY_APNS_KEY_FILE=/run/credentials/birdsong-relay.service/apns.p8
+Environment=BIRDSONG_RELAY_METRICS_TOKEN_FILE=/run/credentials/birdsong-relay.service/metrics_token
+DynamicUser=yes
+StateDirectory=birdsong-relay
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+LimitNOFILE=65536
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

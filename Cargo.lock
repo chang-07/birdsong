@@ -710,28 +710,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum-server"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1ab4a3ec9ea8a657c72d99a03a824af695bd0fb5ec639ccbd9cd3543b41a5f9"
-dependencies = [
- "arc-swap",
- "bytes",
- "fs-err",
- "http",
- "http-body",
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls",
- "tower-service",
-]
-
-[[package]]
 name = "backtrace"
 version = "0.3.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1032,20 +1010,27 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "axum-server",
+ "base64 0.22.1",
  "birdsong-core",
  "birdsong-sync",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "parking_lot",
+ "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.26.2",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2821,7 +2806,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8facec013726209d526295c247544b8a279dc184aaa6e483c7d3903c20ee1f0f"
 dependencies = [
  "autocfg",
- "tokio",
 ]
 
 [[package]]
@@ -7446,6 +7430,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

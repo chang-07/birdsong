@@ -4,3 +4,8 @@
 /.git/
 /Vendor/matrix-rust-sdk/
 *.app
+/vendor/matrix-rust-sdk/
+/mobile/
+/deploy/relay/*.env
+/deploy/relay/secrets/
+**/*.p8

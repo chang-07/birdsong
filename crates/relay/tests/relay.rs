@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use birdsong_core::{Account, AccountKind, IncomingMessage, Store};
-use birdsong_relay::{AppState, Config, build_state, push, serve_plain};
+use birdsong_relay::{AppState, Config, build_state, config, push, serve_plain};
 use birdsong_sync::frame::{FrameKind, seal_frame};
 use birdsong_sync::hub::{Hub, HubConfig, HubEvent, HubState, StoreCommandHandler};
 use birdsong_sync::pairing::PhonePairing;
@@ -23,12 +23,17 @@ const WAIT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct RecordingNotifier {
     woken: Mutex<Vec<(DeviceId, String)>>,
+    /// Tokens the fake push service calls unregistered (APNs 410).
+    gone: Mutex<Vec<String>>,
 }
 
 #[async_trait]
 impl push::WakeNotifier for RecordingNotifier {
-    async fn wake(&self, device: DeviceId, token: &str) -> Result<(), String> {
+    async fn wake(&self, device: DeviceId, token: &str) -> Result<(), push::WakeError> {
         self.woken.lock().push((device, token.to_string()));
+        if self.gone.lock().iter().any(|t| t == token) {
+            return Err(push::WakeError::Unregistered);
+        }
         Ok(())
     }
 }
@@ -398,4 +403,146 @@ async fn relay_never_stores_plaintext() {
     let bytes = &stored[0].1;
     assert!(!bytes.windows(secret.len()).any(|w| w == secret));
     assert_eq!((bytes.len() - 66 - 16) % 256, 0, "padded to a bucket");
+}
+
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !f() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// Hub and phone linked; the phone registered `token` and then went offline.
+async fn offline_phone(r: &Relay, token: &str) -> (Identity, Arc<RelayTransport>, Identity) {
+    let (hub_id, phone_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let hub = client(r, &hub_id);
+    let phone = client(r, &phone_id);
+    connected(&hub).await;
+    connected(&phone).await;
+    link(&hub_id, &hub, &phone_id, &phone).await;
+    phone.register_push_token(token).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    phone.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    (hub_id, hub, phone_id)
+}
+
+#[tokio::test]
+async fn wakes_coalesce_into_one_trailing_push() {
+    let r = start_with(Config { wake_interval: Duration::from_millis(800), ..Config::default() }).await;
+    let (hub_id, hub, phone_id) = offline_phone(&r, "tok1").await;
+    for n in 1..=5 {
+        hub.send(phone_id.device_id(), data_frame(&hub_id, &phone_id, n)).await.unwrap();
+    }
+    wait_until("first push", || r.notifier.woken.lock().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(r.notifier.woken.lock().len(), 1, "nothing more inside the interval");
+    wait_until("trailing push", || r.notifier.woken.lock().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(r.notifier.woken.lock().len(), 2, "five frames, two pushes");
+    let m = r.state.render_metrics();
+    assert!(m.contains("birdsong_relay_pushes_sent_total 2\n"), "{m}");
+    assert!(m.contains("birdsong_relay_pushes_coalesced_total 4\n"), "{m}");
+}
+
+#[tokio::test]
+async fn unregistered_push_tokens_are_dropped() {
+    let r = start().await;
+    r.notifier.gone.lock().push("deadtoken".into());
+    let (hub_id, hub, phone_id) = offline_phone(&r, "deadtoken").await;
+    assert_eq!(r.state.db.push_token(&phone_id.device_id()).unwrap().as_deref(), Some("deadtoken"));
+    hub.send(phone_id.device_id(), data_frame(&hub_id, &phone_id, 1)).await.unwrap();
+    wait_until("token dropped", || r.state.db.push_token(&phone_id.device_id()).unwrap().is_none()).await;
+    assert!(r.state.render_metrics().contains("birdsong_relay_push_tokens_dropped_total 1\n"));
+}
+
+async fn http_get_with(addr: std::net::SocketAddr, path: &str, extra: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: relay\r\n{extra}Connection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    out
+}
+
+#[tokio::test]
+async fn metrics_need_the_token_and_carry_no_device_data() {
+    let r = start().await;
+    assert!(http_get(r.addr, "/metrics").await.starts_with("HTTP/1.1 404"), "off without a token");
+
+    let r = start_with(Config { metrics_token: Some(config::Secret::new("s3cret")), ..Config::default() }).await;
+    let id = Identity::generate().unwrap();
+    assert!(matches!(raw_login(&r, &id, false).await, ServerMsg::Ready { .. }));
+    assert!(http_get(r.addr, "/metrics").await.starts_with("HTTP/1.1 401"));
+    assert!(http_get_with(r.addr, "/metrics", "Authorization: Bearer nope\r\n").await.starts_with("HTTP/1.1 401"));
+    let ok = http_get_with(r.addr, "/metrics", "Authorization: Bearer s3cret\r\n").await;
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    assert!(ok.contains("birdsong_relay_logins_total 1\n"), "{ok}");
+    assert!(ok.contains("birdsong_relay_devices 1\n"), "{ok}");
+    assert!(!ok.to_lowercase().contains(&id.device_id().to_hex()), "no device ids");
+    assert!(!ok.contains("127.0.0.1"), "no addresses");
+}
+
+#[tokio::test]
+async fn session_caps_refuse_extra_connections() {
+    let r = start_with(Config { max_connections_per_ip: 2, ..Config::default() }).await;
+    let url = format!("{}/v1/ws", r.url);
+    let a = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    let b = tokio_tungstenite::connect_async(url.as_str()).await.unwrap();
+    match tokio_tungstenite::connect_async(url.as_str()).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), 503),
+        other => panic!("expected 503, got {other:?}"),
+    }
+    drop(a);
+    wait_until("slot freed", || r.state.sessions() < 2).await;
+    assert!(tokio_tungstenite::connect_async(url.as_str()).await.is_ok(), "a closed session frees its slot");
+    drop(b);
+}
+
+#[tokio::test]
+async fn slow_request_heads_are_cut_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let r = start_with(Config { header_timeout: Duration::from_millis(300), ..Config::default() }).await;
+    let mut s = tokio::net::TcpStream::connect(r.addr).await.unwrap();
+    s.write_all(b"GET /healthz HTTP/1.1\r\nHost: re").await.unwrap();
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut buf)).await;
+    assert!(read.is_ok(), "the relay closed the slow connection");
+    wait_until("pending drained", || r.state.render_metrics().contains("birdsong_relay_pending_connections 0\n")).await;
+}
+
+#[tokio::test]
+async fn new_device_registrations_are_rate_limited_per_ip() {
+    let r = start_with(Config { registrations_per_hour: 2, ..Config::default() }).await;
+    let ids: Vec<Identity> = (0..3).map(|_| Identity::generate().unwrap()).collect();
+    assert!(matches!(raw_login(&r, &ids[0], false).await, ServerMsg::Ready { .. }));
+    assert!(matches!(raw_login(&r, &ids[1], false).await, ServerMsg::Ready { .. }));
+    assert!(matches!(
+        raw_login(&r, &ids[2], false).await,
+        ServerMsg::Error { code: RelayErrorCode::RateLimited, .. }
+    ));
+    // Known devices still log in.
+    assert!(matches!(raw_login(&r, &ids[0], false).await, ServerMsg::Ready { .. }));
+}
+
+#[tokio::test]
+async fn store_limit_refuses_frames() {
+    let r = start_with(Config { store_max_bytes: 600, ..Config::default() }).await;
+    let (hub_id, phone_id) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let hub = client(&r, &hub_id);
+    let phone = client(&r, &phone_id);
+    connected(&hub).await;
+    connected(&phone).await;
+    link(&hub_id, &hub, &phone_id, &phone).await;
+    phone.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut events = hub.subscribe();
+    for n in 1..=4 {
+        hub.send(phone_id.device_id(), data_frame(&hub_id, &phone_id, n)).await.unwrap();
+    }
+    assert!(rejected(&mut events).await.contains("storage is full"));
+    assert!(r.state.db.totals().1 <= 600);
 }

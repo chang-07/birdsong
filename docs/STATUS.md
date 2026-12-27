@@ -43,6 +43,7 @@ Birdsong is a Rust workspace (`crates/*`) with a GPUI macOS app and a command-li
 - **Secrets are files, not Keychain items.** They are in `secrets/` with mode 0600. The CLI can still read an older Keychain entry and copies it into the files.
 
 - **Mobile sync is a library only.** `crates/sync` (pairing, encrypted frames, snapshot and incremental replication, phone commands, in-memory and relay transports) and `crates/relay` (the relay server) are built and tested, but the Mac app does not start a hub yet and there is no iPhone app. The store's change log (`crates/core/src/changes.rs`) is off until a hub turns it on. The P2P (iroh) transport is not written yet. See [sync-protocol.md](sync-protocol.md) and [relay.md](relay.md).
+- **The hosted relay is not deployed.** `crates/relay` has APNs wake pushes, abuse limits and metrics, and `deploy/relay` has a Fly.io config and a Docker Compose + Caddy kit, but no server runs yet and the `trybirdsong.org` domain is not bought.
 
 ## Not planned here
 

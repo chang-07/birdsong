@@ -2,6 +2,7 @@
 //! mailboxes of sealed frames. Nothing here can be decrypted by the relay.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use birdsong_sync::DeviceId;
 use parking_lot::Mutex;
@@ -63,6 +64,9 @@ pub enum DbError {
     /// The recipient's mailbox is full.
     #[error("mailbox full")]
     Quota,
+    /// All mailboxes together reached the store limit.
+    #[error("relay storage full")]
+    StoreFull,
     /// The device id is registered with another key.
     #[error("device id registered with another key")]
     KeyMismatch,
@@ -85,6 +89,25 @@ pub struct SweepStats {
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// Frames and bytes in all mailboxes, kept in step with every insert and delete.
+    total_frames: AtomicU64,
+    total_bytes: AtomicU64,
+}
+
+fn to_u64(n: i64) -> u64 {
+    u64::try_from(n).unwrap_or(0)
+}
+
+/// Runs a `DELETE ... RETURNING size` statement and returns (rows, bytes).
+fn delete_sized(c: &Connection, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<(u64, u64)> {
+    let mut s = c.prepare_cached(sql)?;
+    let mut rows = s.query(params)?;
+    let (mut n, mut bytes) = (0u64, 0u64);
+    while let Some(r) = rows.next()? {
+        n = n.saturating_add(1);
+        bytes = bytes.saturating_add(to_u64(r.get::<_, i64>(0)?));
+    }
+    Ok((n, bytes))
 }
 
 impl Db {
@@ -92,7 +115,36 @@ impl Db {
         let conn = if path.as_os_str() == ":memory:" { Connection::open_in_memory()? } else { Connection::open(path)? };
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn: Mutex::new(conn) })
+        let (frames, bytes): (i64, i64) =
+            conn.query_row("SELECT COUNT(*), COALESCE(SUM(size), 0) FROM mailbox", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            total_frames: AtomicU64::new(to_u64(frames)),
+            total_bytes: AtomicU64::new(to_u64(bytes)),
+        })
+    }
+
+    /// Frames and bytes waiting in all mailboxes.
+    pub fn totals(&self) -> (u64, u64) {
+        (self.total_frames.load(Ordering::Relaxed), self.total_bytes.load(Ordering::Relaxed))
+    }
+
+    fn removed(&self, (frames, bytes): (u64, u64)) {
+        // Callers hold the connection lock, so no other update races this one.
+        let sub = |a: &AtomicU64, n: u64| a.store(a.load(Ordering::Relaxed).saturating_sub(n), Ordering::Relaxed);
+        sub(&self.total_frames, frames);
+        sub(&self.total_bytes, bytes);
+    }
+
+    /// Registered devices.
+    pub fn device_count(&self) -> Result<u64> {
+        let n: i64 = self.conn.lock().query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))?;
+        Ok(to_u64(n))
+    }
+
+    /// Whether `id` has logged in before.
+    pub fn is_known(&self, id: &DeviceId) -> Result<bool> {
+        Ok(self.conn.lock().query_row("SELECT EXISTS (SELECT 1 FROM devices WHERE id = ?1)", [&id.0[..]], |r| r.get(0))?)
     }
 
     /// Registers a device on first login, or checks its key on later ones.
@@ -128,6 +180,15 @@ impl Db {
             .query_row("SELECT push_token FROM devices WHERE id = ?1", [&id.0[..]], |r| r.get(0))
             .optional()?
             .flatten())
+    }
+
+    /// Clears `id`'s push token if it is still `token` (APNs said it is no longer valid).
+    pub fn drop_push_token(&self, id: &DeviceId, token: &str) -> Result<bool> {
+        let n = self
+            .conn
+            .lock()
+            .execute("UPDATE devices SET push_token = NULL WHERE id = ?1 AND push_token = ?2", params![&id.0[..], token])?;
+        Ok(n > 0)
     }
 
     pub fn authorized(&self, a: &DeviceId, b: &DeviceId) -> Result<bool> {
@@ -166,7 +227,12 @@ impl Db {
         let (x, y) = pair(me, peer);
         let c = self.conn.lock();
         c.execute("DELETE FROM grants WHERE a = ?1 AND b = ?2", params![&x[..], &y[..]])?;
-        c.execute("DELETE FROM mailbox WHERE recipient = ?1 AND sender = ?2", params![&me.0[..], &peer.0[..]])?;
+        let gone = delete_sized(
+            &c,
+            "DELETE FROM mailbox WHERE recipient = ?1 AND sender = ?2 RETURNING size",
+            params![&me.0[..], &peer.0[..]],
+        )?;
+        self.removed(gone);
         Ok(())
     }
 
@@ -218,6 +284,26 @@ impl Db {
         max_bytes: u64,
         max_frames: u64,
     ) -> Result<u64> {
+        self.enqueue_capped(recipient, sender, frame, expires_at, max_bytes, max_frames, u64::MAX)
+    }
+
+    /// [`Db::enqueue`] that also refuses the frame when all mailboxes together would
+    /// pass `store_max_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_capped(
+        &self,
+        recipient: &DeviceId,
+        sender: &DeviceId,
+        frame: &[u8],
+        expires_at: i64,
+        max_bytes: u64,
+        max_frames: u64,
+        store_max_bytes: u64,
+    ) -> Result<u64> {
+        let len = u64::try_from(frame.len()).unwrap_or(u64::MAX);
+        if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > store_max_bytes {
+            return Err(DbError::StoreFull);
+        }
         let c = self.conn.lock();
         let (count, bytes): (i64, i64) = c.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM mailbox WHERE recipient = ?1",
@@ -234,6 +320,8 @@ impl Db {
             "INSERT INTO mailbox (recipient, sender, frame, size, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![&recipient.0[..], &sender.0[..], frame, size, expires_at],
         )?;
+        self.total_frames.fetch_add(1, Ordering::Relaxed);
+        self.total_bytes.fetch_add(len, Ordering::Relaxed);
         Ok(u64::try_from(c.last_insert_rowid()).unwrap_or(0))
     }
 
@@ -260,10 +348,19 @@ impl Db {
     /// Deletes delivered frames. Only the recipient can ack its own frames.
     pub fn ack(&self, recipient: &DeviceId, ids: &[u64]) -> Result<()> {
         let c = self.conn.lock();
-        let mut s = c.prepare_cached("DELETE FROM mailbox WHERE recipient = ?1 AND id = ?2")?;
+        // One commit for the whole batch instead of one per id.
+        let tx = c.unchecked_transaction()?;
+        let mut gone = (0u64, 0u64);
         for id in ids {
-            s.execute(params![&recipient.0[..], i64::try_from(*id).unwrap_or(-1)])?;
+            let (n, b) = delete_sized(
+                &c,
+                "DELETE FROM mailbox WHERE recipient = ?1 AND id = ?2 RETURNING size",
+                params![&recipient.0[..], i64::try_from(*id).unwrap_or(-1)],
+            )?;
+            gone = (gone.0.saturating_add(n), gone.1.saturating_add(b));
         }
+        tx.commit()?;
+        self.removed(gone);
         Ok(())
     }
 
@@ -271,7 +368,9 @@ impl Db {
     /// grants and no frames.
     pub fn sweep(&self, now: i64, idle_before: i64) -> Result<SweepStats> {
         let c = self.conn.lock();
-        let frames = c.execute("DELETE FROM mailbox WHERE expires_at < ?1", [now])?;
+        let gone = delete_sized(&c, "DELETE FROM mailbox WHERE expires_at < ?1 RETURNING size", [now])?;
+        self.removed(gone);
+        let frames = usize::try_from(gone.0).unwrap_or(usize::MAX);
         let slots = c.execute("DELETE FROM slots WHERE expires_at < ?1", [now])?;
         c.execute("DELETE FROM pair_posts WHERE expires_at < ?1", [now])?;
         let devices = c.execute(
@@ -336,9 +435,38 @@ mod tests {
         assert_eq!(db.queued(&a).unwrap(), 2);
         db.ack(&a, &[i1]).unwrap();
         assert_eq!(db.queued(&a).unwrap(), 1);
+        assert_eq!(db.totals(), (1, 10));
         let s = db.sweep(60, 0).unwrap();
         assert_eq!(s.frames, 1);
+        assert_eq!(db.totals(), (0, 0));
         assert!(db.fetch(&a, 0, 10, 0).unwrap().iter().all(|(id, _)| *id != i2));
+    }
+
+    #[test]
+    fn store_cap_and_totals_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.sqlite");
+        let db = Db::open(&path).unwrap();
+        let (a, b) = (id(1), id(2));
+        db.enqueue_capped(&a, &b, &[0; 10], 100, 1000, 100, 25).unwrap();
+        db.enqueue_capped(&a, &b, &[0; 10], 100, 1000, 100, 25).unwrap();
+        assert!(matches!(db.enqueue_capped(&a, &b, &[0; 10], 100, 1000, 100, 25), Err(DbError::StoreFull)));
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.totals(), (2, 20));
+        db.revoke(&a, &b).unwrap();
+        assert_eq!(db.totals(), (0, 0));
+    }
+
+    #[test]
+    fn push_token_is_dropped_only_if_unchanged() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        db.login(&id(1), &[1; 32], 0).unwrap();
+        db.set_push_token(&id(1), Some("new")).unwrap();
+        assert!(!db.drop_push_token(&id(1), "old").unwrap());
+        assert_eq!(db.push_token(&id(1)).unwrap().as_deref(), Some("new"));
+        assert!(db.drop_push_token(&id(1), "new").unwrap());
+        assert_eq!(db.push_token(&id(1)).unwrap(), None);
     }
 
     #[test]
