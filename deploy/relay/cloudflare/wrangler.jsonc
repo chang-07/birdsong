@@ -1,0 +1,53 @@
+// birdsong-relay on Cloudflare Workers + Durable Objects. See README.md.
+//
+// Secrets are never in this file. Set them with `wrangler secret put` (README):
+//   BIRDSONG_RELAY_METRICS_TOKEN   bearer token for GET /metrics (unset: 404)
+//   BIRDSONG_RELAY_APNS_KEY        the .p8 key's PEM text (unset: no wake pushes)
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "birdsong-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  // Serve the relay on its own hostname. The zone must be on the same Cloudflare
+  // account. Uncomment when the domain is set up.
+  // "routes": [{ "pattern": "relay.trybirdsong.org", "custom_domain": true }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "SESSIONS", "class_name": "Session" },
+      { "name": "DEVICES", "class_name": "Device" },
+      { "name": "SLOTS", "class_name": "Slot" },
+      { "name": "LIMITERS", "class_name": "Limiter" },
+      { "name": "METRICS", "class_name": "MetricsStore" },
+      { "name": "APNS_TOKENS", "class_name": "ApnsTokens" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["Session", "Device", "Slot", "Limiter", "MetricsStore", "ApnsTokens"]
+    }
+  ],
+  // The Rust relay's environment variables, with its defaults. Unset = default.
+  "vars": {
+    "BIRDSONG_RELAY_TTL_DAYS": "30",
+    "BIRDSONG_RELAY_IDLE_DEVICE_DAYS": "180",
+    "BIRDSONG_RELAY_MAX_FRAME_BYTES": "1048576",
+    "BIRDSONG_RELAY_MAILBOX_BYTES": "67108864",
+    "BIRDSONG_RELAY_MAILBOX_FRAMES": "20000",
+    "BIRDSONG_RELAY_STORE_MAX_BYTES": "8589934592",
+    "BIRDSONG_RELAY_CONNECTS_PER_MINUTE": "30",
+    "BIRDSONG_RELAY_MAX_CONNECTIONS_PER_IP": "64",
+    "BIRDSONG_RELAY_REGISTRATIONS_PER_HOUR": "60",
+    "BIRDSONG_RELAY_FRAMES_PER_SECOND": "50",
+    "BIRDSONG_RELAY_BYTES_PER_SECOND": "4194304",
+    "BIRDSONG_RELAY_WAKE_INTERVAL_SECS": "60",
+    // APNs ids are not secret. Set both with the BIRDSONG_RELAY_APNS_KEY secret.
+    "BIRDSONG_RELAY_APNS_KEY_ID": "",
+    "BIRDSONG_RELAY_APNS_TEAM_ID": "",
+    "BIRDSONG_RELAY_APNS_TOPIC": "work.chang.birdsong.ios",
+    // "1": api.sandbox.push.apple.com (development builds of the iPhone app).
+    "BIRDSONG_RELAY_APNS_SANDBOX": ""
+  },
+  "observability": { "enabled": true }
+}
