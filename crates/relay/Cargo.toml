@@ -38,7 +38,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `p2p`: tests/modes.rs runs a hub that listens on this relay and on iroh at once.
 birdsong-sync = { path = "../sync", features = ["p2p"] }
 birdsong-core.workspace = true
-tokio-tungstenite = "0.26"
+# webpki roots: tests/external.rs also runs against a wss:// relay.
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tempfile = "3"
 # h2c mock APNs server in tests.
