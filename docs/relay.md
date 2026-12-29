@@ -141,7 +141,15 @@ Phones behind carrier-grade NAT share addresses. The per-IP limits are set high 
 
 ## Deploy
 
-Two supported options. Both terminate TLS in front of the relay and keep the SQLite file on a persistent volume. Run **exactly one** relay process per database: online sessions live in memory.
+Three supported options:
+
+| Option | What runs | Files |
+| --- | --- | --- |
+| [Fly.io](#flyio) | The Rust relay on one machine with a volume. | `deploy/relay/fly.toml` |
+| [VPS with Docker Compose and Caddy](#vps-with-docker-compose-and-caddy) (or [systemd](#vps-with-systemd-no-docker)) | The Rust relay, Caddy for TLS, optionally the iroh relay. | `deploy/relay/docker-compose.yml`, `Caddyfile` |
+| [Cloudflare Workers](#cloudflare-workers) | A TypeScript port of the relay on Workers and Durable Objects. No server to run. | `deploy/relay/cloudflare/` |
+
+Fly.io and the VPS kits terminate TLS in front of the relay and keep the SQLite file on a persistent volume. Run **exactly one** relay process per database: online sessions live in memory.
 
 **Backups are not needed.** The mailbox is ephemeral store-and-forward: frames wait at most until the device fetches them (or 30 days). The database also holds public keys and grants. If it is lost, devices register again on their next login, but each phone must pair again with its Mac. That costs users a QR scan, not data. Keep the volume across deploys and you will not see this.
 
@@ -185,6 +193,19 @@ Create the DNS `A`/`AAAA` records for `RELAY_HOST` before the first start, so Ca
 
 Files: `deploy/relay/birdsong-relay.service`. Build the binary with `deploy/relay/build-linux.sh`, copy it to `/usr/local/bin`, then follow the comments at the top of the unit. The unit runs as a dynamic user with a private state directory, reads secrets through `LoadCredential`, and has the usual hardening options. Put Caddy (`apt install caddy`) in front with the same `Caddyfile` and `RELAY_UPSTREAM=127.0.0.1:8443`.
 
+### Cloudflare Workers
+
+Files: `deploy/relay/cloudflare/` (its [README](../deploy/relay/cloudflare/README.md) has the deploy steps, the costs and every difference). The Worker speaks the same protocol as the Rust relay, so the apps need no change. Each device's mailbox is a SQLite-backed Durable Object; each connection is a Durable Object that uses the WebSocket Hibernation API, so an idle connection costs nothing; Durable Object alarms delete expired frames. It reads the same `BIRDSONG_RELAY_*` names as vars and secrets.
+
+```bash
+cd deploy/relay/cloudflare && npm ci
+npx wrangler login && npx wrangler deploy
+openssl rand -hex 32 | npx wrangler secret put BIRDSONG_RELAY_METRICS_TOKEN
+npx wrangler secret put BIRDSONG_RELAY_APNS_KEY < AuthKey_ABCDE12345.p8
+```
+
+Main differences: the runtime answers `{"t":"ping"}` ahead of earlier replies; the 120 s idle limit is checked only when a frame arrives for the device; there is no relay-wide connection cap; the store limit and the metrics lag by up to 30 s and 1 s; whether Cloudflare's `fetch()` reaches APNs over HTTP/2 (which Apple requires) must be checked once after the first deploy. Cloudflare cannot host the iroh relay below (it needs UDP and a long-running process).
+
 ### Optional: iroh relay for P2P mode
 
 P2P mode uses iroh. iroh needs relay servers for hole punching and as a fallback; by default it uses the public n0 relays. The compose file has an `iroh-relay` service behind the `iroh` profile, so Birdsong can run its own:
@@ -193,6 +214,8 @@ P2P mode uses iroh. iroh needs relay servers for hole punching and as a fallback
 # relay.env: IROH_RELAY_HOST=iroh.trybirdsong.org (and its DNS record)
 COMPOSE_PROFILES=iroh docker compose --env-file relay.env up -d --build
 ```
+
+The iroh relay cannot run on Cloudflare Workers: it is a long-running server that also needs UDP (QUIC). Run it on a VPS next to the Worker if Birdsong hosts its own.
 
 It builds `iroh-relay` (default version 1.7.0, `IROH_RELAY_VERSION` to change; it must speak the same relay protocol as the iroh version the app ships) and serves it behind Caddy at `https://$IROH_RELAY_HOST/`. Limits: 50 new connections per second (burst 200) and 2 MiB/s per client; see `deploy/relay/iroh/entrypoint.sh`. QUIC address discovery is off, because it needs iroh-relay's own TLS on UDP 7842; to turn it on, give iroh-relay a certificate (`cert_mode = "Manual"`) and publish 7842/udp. Access is open (`access = "everyone"`): iroh relays only forward end-to-end encrypted QUIC packets, and a shared token built into the app would not stay secret. The app then lists `https://$IROH_RELAY_HOST/` in its iroh `RelayMap`.
 
@@ -249,4 +272,5 @@ All 1000 devices log in in about 0.1–0.2 s; the container used about 135 MB RS
 ## Tests
 
 - `cargo test -p birdsong-relay`: unit tests (store, limits, coalescer, APNs with a mock transport and a local HTTP/2 server) and in-process integration tests over real WebSockets.
-- `crates/relay/tests/external.rs`: smoke tests against a running relay (a container or a staging host): `BIRDSONG_RELAY_URL=ws://127.0.0.1:8443 cargo test -p birdsong-relay --test external -- --ignored`.
+- `crates/relay/tests/external.rs`: black-box tests against a running relay (a container, a staging host, or the Cloudflare Worker under `wrangler dev`): `BIRDSONG_RELAY_URL=ws://127.0.0.1:8443 cargo test -p birdsong-relay --test external -- --ignored --test-threads 1`. Besides the client-library flows they speak the protocol by hand and check error codes and messages, login checks, revoke, redelivery and replaced logins. Both relays pass them.
+- `deploy/relay/cloudflare`: `npx vitest run` runs the Worker's own tests in workerd.
