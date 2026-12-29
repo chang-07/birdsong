@@ -115,7 +115,8 @@ keep_dsyms() {
     for name in birdsong-app birdsong; do
         if [ -d "$from/$name.dSYM" ]; then
             rm -rf "$to/$name.dSYM"
-            cp -R "$from/$name.dSYM" "$to/$name.dSYM"
+            # -L: cargo leaves name.dSYM as a link into deps/.
+            cp -RL "$from/$name.dSYM" "$to/$name.dSYM"
         else
             echo "warning: no $from/$name.dSYM; crash reports from this build cannot be symbolicated" >&2
         fi
