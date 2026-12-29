@@ -22,6 +22,10 @@
 #                           dist/latest.json is written for apps built with
 #                           BIRDSONG_UPDATE_URL pointing at the hosted copy of it:
 #                           { "version": "X.Y.Z", "url": "<base>/Birdsong-X.Y.Z.dmg", "notes": "…" }
+#   BIRDSONG_NOTARIZE=0     skip notarization: the DMG keeps the build signature from
+#                           scripts/bundle-rs.sh (Apple Development if there is one, else
+#                           ad hoc). Gatekeeper blocks it on first open; users click
+#                           Open Anyway in System Settings › Privacy & Security.
 #   The variables of scripts/bundle-rs.sh and scripts/notarize.sh are passed through.
 set -euo pipefail
 
@@ -90,7 +94,17 @@ rm -rf "$DIST/build"
 rm -f "$DIST/$DMG_NAME" "$DIST/$DMG_NAME.sha256" "$DIST/Birdsong-$VERSION-dSYMs.zip" "$DIST/notes-$VERSION.md" "$DIST/latest.json"
 
 BIRDSONG_ARCH=universal BIRDSONG_INSTALL=0 "$ROOT/scripts/bundle-rs.sh" "$DIST/build"
-"$ROOT/scripts/notarize.sh" "$DIST/build/Birdsong.app" "$DIST"
+if [ "${BIRDSONG_NOTARIZE:-1}" = 0 ]; then
+    echo "Building the DMG (not notarized)…"
+    codesign --verify --deep --strict "$DIST/build/Birdsong.app"
+    STAGE="$(mktemp -d)"
+    ditto "$DIST/build/Birdsong.app" "$STAGE/Birdsong.app"
+    ln -s /Applications "$STAGE/Applications"
+    hdiutil create -volname "Birdsong" -srcfolder "$STAGE" -fs HFS+ -format ULFO "$DIST/$DMG_NAME" >/dev/null
+    rm -rf "$STAGE"
+else
+    "$ROOT/scripts/notarize.sh" "$DIST/build/Birdsong.app" "$DIST"
+fi
 if [ ! -f "$DIST/$DMG_NAME" ]; then
     echo "error: notarize.sh did not produce $DIST/$DMG_NAME" >&2
     exit 1

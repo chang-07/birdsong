@@ -4,7 +4,7 @@ All notable changes to Birdsong are listed here. Versions follow [Semantic Versi
 
 ## [0.1.0] - Unreleased
 
-The first public release.
+The first public release. This build is not notarized: see Install in the README for the one-time Open Anyway step.
 
 ### Sources
 

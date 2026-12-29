@@ -30,7 +30,11 @@ Add accounts from **Birdsong › Accounts…** inside the app. All other prefere
 1. Download `Birdsong-X.Y.Z.dmg` from the release page. To check the download, compare `shasum -a 256 Birdsong-X.Y.Z.dmg` with the `.sha256` file of the release.
 2. Open the DMG.
 3. Drag **Birdsong** onto the **Applications** folder in the DMG window. Then eject the DMG.
-4. Open Birdsong from Applications. The app is notarized by Apple. macOS asks once if you want to open an app that you downloaded from the internet. Click **Open**.
+4. Open Birdsong from Applications. The app is not notarized by Apple yet, so macOS blocks it the first time:
+   1. Double-click Birdsong. macOS says it "cannot verify" the app. Click **Done**.
+   2. Open System Settings › Privacy & Security. Scroll down to the Security section.
+   3. Click **Open Anyway** next to the Birdsong message, then enter your password.
+   4. Click **Open Anyway** again in the next dialog. You do this only once.
 5. Give Birdsong **Full Disk Access**, so it can read iMessage, WhatsApp and Apple Mail data. Onboarding shows this step and checks it for you. To do it by hand: open System Settings › Privacy & Security › Full Disk Access, click **+**, select Birdsong in Applications, and turn it on. macOS does not show a prompt for this permission.
 6. Add your accounts in **Birdsong › Accounts…**.
 7. Approve your first reply. macOS then asks if Birdsong can control **Messages** (for iMessage and SMS) or **Mail** (for Apple Mail). Click **OK**. If you click **Don't Allow**, turn it on later in System Settings › Privacy & Security › Automation › Birdsong.
@@ -75,7 +79,7 @@ The script builds `crates/app` as the bundle executable (`Contents/MacOS/Birdson
 
 The script installs nothing outside the output folder. To also install the command-line tool as `~/.local/bin/birdsong` (with `~/.local/bin/omnibox` as a link to it), run it with `BIRDSONG_INSTALL=1`.
 
-`scripts/notarize.sh out/Birdsong.app` signs a built app with a Developer ID certificate, has Apple notarize it and wraps it in a DMG. `scripts/release.sh X.Y.Z` does a full release build: universal app, notarized DMG, checksum, debug symbols, release notes from [CHANGELOG.md](CHANGELOG.md) and a local tag. It pushes and publishes nothing; it prints the `gh release create --draft` command to run.
+`BIRDSONG_NOTARIZE=0 scripts/release.sh X.Y.Z` makes the same release without notarization. `scripts/notarize.sh out/Birdsong.app` signs a built app with a Developer ID certificate, has Apple notarize it and wraps it in a DMG. `scripts/release.sh X.Y.Z` does a full release build: universal app, notarized DMG, checksum, debug symbols, release notes from [CHANGELOG.md](CHANGELOG.md) and a local tag. It pushes and publishes nothing; it prints the `gh release create --draft` command to run.
 
 The update check reads the GitHub releases API by default. To use a JSON file on your own server instead, build with `BIRDSONG_UPDATE_URL=https://…/latest.json`. The file has the form `{ "version": "0.1.1", "url": "https://…/Birdsong-0.1.1.dmg", "notes": "…" }`; the download URL must be https. `scripts/release.sh` writes `dist/latest.json` when `BIRDSONG_DOWNLOAD_BASE` is set. `scripts/third-party-notices.sh` regenerates `THIRD_PARTY_NOTICES` with `cargo about` after a dependency change.
 
