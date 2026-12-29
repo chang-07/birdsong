@@ -1,0 +1,44 @@
+[package]
+name = "birdsong-mobile"
+description = "UniFFI surface of Birdsong for the iPhone app: the local replica store and its command queue."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# `staticlib` goes into BirdsongCore.xcframework; `lib` is for tests and for the
+# glue that will wire `crates/sync` in.
+crate-type = ["lib", "staticlib"]
+
+[[bin]]
+# The bindings generator, pinned to the same UniFFI version as the library.
+# Only built by scripts/build-ios-ffi.sh (`--features bindgen`).
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+birdsong-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+uniffi = "0.33"
+# The phone side of sync, the relay client (On-server sync) and iroh (Peer-to-peer).
+# `hub` (the Mac side) is for tests only.
+birdsong-sync = { path = "../sync", default-features = false, features = ["relay-client", "p2p"] }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+async-trait.workspace = true
+birdsong-sync = { path = "../sync", features = ["hub", "p2p"] }
+
+[lints]
+workspace = true

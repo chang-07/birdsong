@@ -143,6 +143,15 @@ macOS asks for most of these when the app first needs them:
 
 Birdsong has no server of its own and no telemetry. It does not collect analytics or crash reports and sends nothing to its authors.
 
+**iPhone sync.** iPhone sync is **off by default**. Turn it on in Settings › iPhone. Your iPhone then gets a copy of your recent chats, mail and drafts from this Mac, and it sends your actions (send, approve, mark read, archive, mute) back to this Mac. Birdsong still has no server for your accounts: only this Mac talks to your mail and chat services. All data between this Mac and your iPhone is end-to-end encrypted with keys that never leave the two devices. You choose how the devices connect:
+
+- **On-server sync**: the Birdsong relay (`wss://relay.trybirdsong.org`, or your own relay in `config.json` under `sync.relayUrl`) forwards the encrypted data and keeps it for a device that is offline. The relay cannot read it. It can see device IDs, data sizes and times, and the IP addresses that connect. [docs/relay.md](docs/relay.md) gives the full list.
+- **Peer-to-peer**: the devices connect directly (iroh over QUIC), on the same network or over the internet. No Birdsong server is used, but by default two services of **n0** (number 0, the company that makes iroh) help the devices find each other: n0's **public relays** (`*.relay.n0.iroh.link`) set up the connection through routers, and carry it when no direct path works; n0's **DNS discovery** (`dns.iroh.link`) stores this Mac's device key, home relay and IP addresses so your iPhone can find it after they change. They see device keys, IP addresses, data sizes and times, never the content. On the local network, this Mac also announces itself over mDNS. Turn on **Use only direct connections** (Settings › iPhone on the Mac, and Settings on the iPhone) to use neither service; the iPhone then reaches this Mac only on the same network or at a direct address.
+
+The Mac listens in the mode you choose and in the mode of each paired phone, so a phone paired in the other mode keeps working. Unpairing on the iPhone also removes it from the Mac when the Mac can be reached.
+
+The sync keys and the list of paired phones are in `secrets/sync-hub.json` (mode 0600). Settings › iPhone › Remove cuts a phone off at once.
+
 **What stays on your Mac.** All of your data: the message store, the outbox, the account list, caches and logs are in `~/Library/Application Support/Birdsong/` and `~/Library/Logs/Birdsong/`. Passwords, OAuth refresh tokens and session keys are files in `secrets/` with mode 0600, readable only by your user. The passphrase of the encrypted Matrix store and the Beeper Desktop token are in your login Keychain.
 
 **What Birdsong connects to.** Only the services you add, directly from your Mac:
@@ -152,6 +161,7 @@ Birdsong has no server of its own and no telemetry. It does not collect analytic
 - Matrix homeservers, and Beeper Desktop's local API on `localhost`;
 - Telegram, Slack, Microsoft Graph (Outlook, Teams, Outlook calendar) and Google APIs (Gmail, Google Chat, Google Calendar), when you add those accounts;
 - the sites of links you receive, for link previews. For x.com and twitter.com posts the preview comes from `api.fxtwitter.com` instead, which receives the post's URL. Link previews are off by default; turn them on or off in Settings › Privacy;
+- with iPhone sync in Peer-to-peer mode: n0's public iroh relays and DNS discovery service (see **iPhone sync** above), unless you turn on **Use only direct connections**; with On-server sync: the Birdsong relay;
 - GitHub (`api.github.com`), once a day and when you choose **Check for Updates…**, to see if a newer release exists. A build made with `BIRDSONG_UPDATE_URL` asks that address instead. The request carries no account or message data. Birdsong never downloads or installs updates by itself.
 
 iMessage, WhatsApp and Apple Mail are read from the files those apps keep on your Mac; Birdsong does not contact their servers.
@@ -172,6 +182,8 @@ iMessage, WhatsApp and Apple Mail are read from the files those apps keep on you
 | `crates/local` | iMessage, WhatsApp (local), contacts, calendar, demo accounts. |
 | `crates/chats` | Telegram, Slack, Microsoft Teams and Google Chat connectors (Beta). |
 | `crates/cli` | The `birdsong` command and MCP server. |
+| `crates/sync` | End-to-end encrypted sync with paired phones: pairing, protocol, transports ([docs/sync-protocol.md](docs/sync-protocol.md)). The app runs it from Settings › iPhone (`crates/app/src/iphone.rs`). |
+| `crates/relay` | The store-and-forward relay server for on-server sync ([docs/relay.md](docs/relay.md)). |
 | `crates/app` | The GPUI app. |
 
 ## Upgrading from the Omnibox build

@@ -1,0 +1,48 @@
+[package]
+name = "birdsong-relay"
+description = "Store-and-forward relay for Birdsong's end-to-end encrypted device sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "birdsong-relay"
+path = "src/main.rs"
+
+[dependencies]
+birdsong-sync = { path = "../sync", default-features = false }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+async-trait.workspace = true
+tracing.workspace = true
+hex.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "server", "http1"] }
+tower-service = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# APNs: ES256 provider tokens and an HTTP/2 client.
+ring = "0.17"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+# `p2p`: tests/modes.rs runs a hub that listens on this relay and on iroh at once.
+birdsong-sync = { path = "../sync", features = ["p2p"] }
+birdsong-core.workspace = true
+tokio-tungstenite = "0.26"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tempfile = "3"
+# h2c mock APNs server in tests.
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws", "json"] }
+
+[lints]
+workspace = true

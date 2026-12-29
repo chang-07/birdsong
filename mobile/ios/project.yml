@@ -1,0 +1,118 @@
+# XcodeGen spec for Birdsong for iPhone. Run `xcodegen generate` in this folder.
+# Birdsong.xcodeproj is generated from this file and is not committed.
+name: Birdsong
+options:
+  bundleIdPrefix: work.chang.birdsong
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: false
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    SWIFT_EMIT_LOC_STRINGS: YES
+    # The Rust simulator slice is arm64 only (scripts/build-ios-ffi.sh). On an Intel
+    # Mac, build it with BIRDSONG_IOS_SIM_X86=1 and remove this line.
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+targets:
+  # The UniFFI bindings (Sources/BirdsongCore, generated) as their own Swift module, so
+  # their names (SyncStatus, ConversationKind, …) do not clash with the app's.
+  # Build the xcframework first: scripts/build-ios-ffi.sh in the repository root.
+  BirdsongCore:
+    type: framework.static
+    platform: iOS
+    sources:
+      - path: Sources/BirdsongCore
+    dependencies:
+      - framework: Frameworks/BirdsongCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: work.chang.birdsong.ios.core
+        PRODUCT_NAME: BirdsongCore
+        GENERATE_INFOPLIST_FILE: YES
+        # Generated code: Swift 5 mode, as scripts/build-ios-ffi.sh type-checks it.
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: minimal
+        SKIP_INSTALL: YES
+  Birdsong:
+    type: application
+    platform: iOS
+    sources:
+      - path: Birdsong
+      - path: ../../LICENSE
+        buildPhase: resources
+    dependencies:
+      - target: BirdsongCore
+        embed: false
+      # The static Rust library itself. Static libraries do not link into a static
+      # framework, so the app links it.
+      - framework: Frameworks/BirdsongCore.xcframework
+        embed: false
+      - sdk: BackgroundTasks.framework
+      - sdk: UserNotifications.framework
+      # Used by iroh (Peer-to-peer): network interfaces and routes, DNS servers.
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
+    entitlements:
+      path: Birdsong/Resources/Birdsong.entitlements
+      properties:
+        aps-environment: development
+    info:
+      path: Birdsong/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: Birdsong
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Birdsong uses the camera only to scan the pairing code that your Mac shows.
+        NSLocalNetworkUsageDescription: With Peer-to-peer sync, Birdsong connects straight to your Mac on this network.
+        UIBackgroundModes:
+          - fetch
+          - remote-notification
+        BGTaskSchedulerPermittedIdentifiers:
+          - work.chang.birdsong.ios.refresh
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: work.chang.birdsong.ios
+        PRODUCT_NAME: Birdsong
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GENERATE_INFOPLIST_FILE: NO
+  BirdsongTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: BirdsongTests
+    dependencies:
+      - target: Birdsong
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: work.chang.birdsong.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Birdsong.app/Birdsong
+        BUNDLE_LOADER: $(TEST_HOST)
+schemes:
+  Birdsong:
+    build:
+      targets:
+        Birdsong: all
+        BirdsongTests: [test]
+    test:
+      targets:
+        - BirdsongTests
+      gatherCoverageData: true

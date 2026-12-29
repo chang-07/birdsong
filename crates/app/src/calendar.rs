@@ -428,7 +428,7 @@ impl CalendarView {
         let first = cx.background_executor().spawn({
             let store = store.clone();
             async move {
-                let config = Configuration::load(&paths::config()).unwrap_or(Configuration { accounts: vec![] });
+                let config = Configuration::load(&paths::config()).unwrap_or_default();
                 (calendar::access(), calendar::events(start..end), store.all(), config)
             }
         });

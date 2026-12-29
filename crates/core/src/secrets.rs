@@ -64,6 +64,12 @@ fn file(key: &str) -> PathBuf {
     dir().join(key.replace('/', "_"))
 }
 
+/// Where the secret `key` lives (in the 0600 `secrets` folder, which this creates).
+/// For state that a crate saves itself, such as the sync hub's keys.
+pub fn path(key: &str) -> PathBuf {
+    file(key)
+}
+
 pub fn get(key: &str) -> Option<String> {
     let s = fs::read_to_string(file(key)).ok()?;
     if s.is_empty() { None } else { Some(s) }

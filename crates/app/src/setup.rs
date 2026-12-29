@@ -1599,7 +1599,7 @@ mod tests {
     fn serde_json_roundtrip(c: &AccountConfig) -> AccountConfig {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        birdsong_core::Configuration { accounts: vec![c.clone()] }.write(&path).unwrap();
+        birdsong_core::Configuration { accounts: vec![c.clone()], ..Default::default() }.write(&path).unwrap();
         birdsong_core::Configuration::load(&path).unwrap().accounts.remove(0)
     }
 

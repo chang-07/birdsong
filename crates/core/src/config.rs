@@ -138,6 +138,90 @@ impl AccountConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Configuration {
     pub accounts: Vec<AccountConfig>,
+    /// iPhone sync. Missing or unreadable means off, so a bad value never stops the
+    /// accounts from loading.
+    #[serde(default, skip_serializing_if = "SyncConfig::is_default", deserialize_with = "lenient_sync")]
+    pub sync: SyncConfig,
+}
+
+/// How the Mac reaches paired phones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SyncMode {
+    /// Through the Birdsong relay (or one the user runs). Frames are end-to-end encrypted.
+    #[default]
+    OnServer,
+    /// Direct connections between the devices.
+    PeerToPeer,
+}
+
+impl SyncMode {
+    pub const ALL: [SyncMode; 2] = [SyncMode::OnServer, SyncMode::PeerToPeer];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OnServer => "on-server",
+            Self::PeerToPeer => "peer-to-peer",
+        }
+    }
+
+    /// Reads a saved value. Unknown values mean On-server sync.
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "peer-to-peer" | "p2p" | "peer_to_peer" | "direct" => Self::PeerToPeer,
+            _ => Self::OnServer,
+        }
+    }
+}
+
+impl Serialize for SyncMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SyncMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Ok(Self::parse(&s))
+    }
+}
+
+/// The `sync` key of config.json.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SyncConfig {
+    /// iPhone sync is on. Off by default.
+    pub enabled: bool,
+    pub mode: SyncMode,
+    /// The relay for On-server sync. `None` means the Birdsong relay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Peer-to-peer: use only direct connections, with no public relay and no DNS
+    /// discovery. Off by default.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct_only: bool,
+}
+
+impl SyncConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The relay to use: `relay_url` when it is a `wss://` or `ws://` URL, else `default`.
+    pub fn relay_url_or<'a>(&'a self, default: &'a str) -> &'a str {
+        match self.relay_url.as_deref().map(str::trim) {
+            Some(u) if (u.starts_with("wss://") || u.starts_with("ws://")) && u.len() > "wss://".len() => u,
+            _ => default,
+        }
+    }
+}
+
+fn lenient_sync<'de, D: serde::Deserializer<'de>>(d: D) -> Result<SyncConfig, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_else(|e| {
+        tracing::warn!("ignoring the sync settings in config.json: {e}");
+        SyncConfig::default()
+    }))
 }
 
 impl Configuration {

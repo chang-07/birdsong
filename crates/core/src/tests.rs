@@ -137,6 +137,36 @@ fn config_round_trips_swift_keys() {
     assert!(serde_json::to_string(&c).unwrap().contains("oauthClientID"));
 }
 
+#[test]
+fn sync_settings_parse_and_default_off() {
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[]}"#).unwrap();
+    assert!(!c.sync.enabled);
+    assert_eq!(c.sync.mode, SyncMode::OnServer);
+    assert!(!serde_json::to_string(&c).unwrap().contains("sync"), "default sync settings are not written");
+
+    let c: Configuration =
+        serde_json::from_str(r#"{"accounts":[],"sync":{"enabled":true,"mode":"p2p","relayUrl":"wss://relay.example.org"}}"#).unwrap();
+    assert!(c.sync.enabled);
+    assert_eq!(c.sync.mode, SyncMode::PeerToPeer);
+    assert_eq!(c.sync.relay_url_or("wss://default"), "wss://relay.example.org");
+    let json = serde_json::to_string(&c).unwrap();
+    assert!(json.contains(r#""mode":"peer-to-peer""#) && json.contains(r#""relayUrl""#));
+    assert!(!c.sync.direct_only && !json.contains("directOnly"), "direct-only is off and not written by default");
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[],"sync":{"mode":"p2p","directOnly":true}}"#).unwrap();
+    assert!(c.sync.direct_only);
+    assert!(serde_json::to_string(&c).unwrap().contains(r#""directOnly":true"#));
+
+    // An unknown mode is On-server; a bad URL falls back to the default.
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[],"sync":{"mode":"carrier-pigeon","relayUrl":"http://x"}}"#).unwrap();
+    assert_eq!(c.sync.mode, SyncMode::OnServer);
+    assert_eq!(c.sync.relay_url_or("wss://default"), "wss://default");
+
+    // A broken sync value never stops the accounts from loading.
+    let c: Configuration = serde_json::from_str(r#"{"accounts":[{"id":"x","kind":"demo","label":"L","address":"a"}],"sync":"yes"}"#).unwrap();
+    assert_eq!(c.accounts.len(), 1);
+    assert!(c.sync.is_default());
+}
+
 mod engine_restart {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -806,4 +836,115 @@ fn a_damaged_database_gives_a_clear_error_and_is_kept() {
     assert!(text.starts_with("The Birdsong database is damaged: "), "{text}");
     assert!(text.contains("birdsong.sqlite"), "{text}");
     assert_eq!(std::fs::read(&path).unwrap(), vec![0x5Au8; 8192], "nothing is deleted or rewritten");
+}
+
+mod change_log {
+    use super::*;
+    use ::core::prelude::v1::test;
+
+    fn kinds(s: &Store, after: i64) -> Vec<(ChangeKind, bool)> {
+        s.changes_since(after, 100).unwrap().into_iter().map(|c| (c.kind, c.deleted)).collect()
+    }
+
+    #[test]
+    fn off_by_default_and_logs_nothing() {
+        let s = store();
+        assert!(s.change_log_state().unwrap().is_none());
+        s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "hi")).unwrap();
+        assert!(s.changes_since(0, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn records_inserts_updates_and_deletes() {
+        let s = store();
+        let st = s.enable_change_log().unwrap();
+        assert_eq!(st.latest, 0);
+        let conv = s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "hi")).unwrap().unwrap();
+        let mid = Store::identifier(&["a", "m1"]);
+        let changes = s.changes_since(st.floor, 100).unwrap();
+        assert!(changes.iter().any(|c| c.kind == ChangeKind::Message && c.entity_id == mid && !c.deleted));
+        assert!(changes.iter().any(|c| c.kind == ChangeKind::Conversation));
+        // One row per entity: a second change replaces the row with a higher seq.
+        let before = s.change_log_state().unwrap().unwrap().latest;
+        s.mark_read(&conv, true).unwrap();
+        let after = s.changes_since(before, 100).unwrap();
+        assert!(after.iter().any(|c| c.kind == ChangeKind::Message && c.entity_id == mid));
+        let all = s.changes_since(0, 100).unwrap();
+        assert_eq!(all.iter().filter(|c| c.entity_id == mid).count(), 1);
+        // Deletes leave a tombstone.
+        s.remove_message("a", "m1").unwrap();
+        let tomb = s.changes_since(0, 100).unwrap();
+        assert!(tomb.iter().any(|c| c.entity_id == mid && c.deleted));
+    }
+
+    #[test]
+    fn outbox_and_accounts_are_logged() {
+        let s = store();
+        let st = s.enable_change_log().unwrap();
+        let item = s
+            .enqueue_draft(&Draft { account_id: "a".into(), conversation_id: "c".into(), body: "x".into(), ..Default::default() })
+            .unwrap();
+        assert!(kinds(&s, st.latest).contains(&(ChangeKind::Outbox, false)));
+        s.reject_draft(&item.id, "me").unwrap();
+        let c = s.changes_since(0, 100).unwrap();
+        assert_eq!(c.iter().filter(|c| c.entity_id == item.id).count(), 1);
+        s.upsert_account(&Account {
+            id: "b".into(),
+            kind: AccountKind::Matrix,
+            label: "M".into(),
+            self_handle: "@me:x".into(),
+            color_hex: "#000".into(),
+        })
+        .unwrap();
+        assert!(kinds(&s, 0).contains(&(ChangeKind::Account, false)));
+    }
+
+    #[test]
+    fn account_delete_cascades_into_tombstones() {
+        let s = store();
+        s.enable_change_log().unwrap();
+        s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "hi")).unwrap();
+        let mid = Store::identifier(&["a", "m1"]);
+        s.delete_account("a").unwrap();
+        let c = s.changes_since(0, 100).unwrap();
+        assert!(c.iter().any(|c| c.entity_id == mid && c.deleted));
+        assert!(c.iter().any(|c| c.kind == ChangeKind::Account && c.deleted));
+    }
+
+    #[test]
+    fn compaction_raises_floor_and_epoch_changes_on_restart() {
+        let s = store();
+        let st = s.enable_change_log().unwrap();
+        s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1_000, "hi")).unwrap();
+        s.ingest("a", AccountKind::Email, &msg("m2", "t1", 2_000, "yo")).unwrap();
+        let latest = s.change_log_state().unwrap().unwrap().latest;
+        assert!(s.compact_change_log(latest).unwrap() > 0);
+        let now = s.change_log_state().unwrap().unwrap();
+        assert_eq!(now.floor, latest);
+        assert_eq!(now.epoch, st.epoch);
+        assert!(s.changes_since(0, 100).unwrap().is_empty());
+        // Enabling again keeps the epoch; a restart after disable does not.
+        assert_eq!(s.enable_change_log().unwrap().epoch, st.epoch);
+        s.disable_change_log().unwrap();
+        assert!(s.change_log_state().unwrap().is_none());
+        let again = s.enable_change_log().unwrap();
+        assert_ne!(again.epoch, st.epoch);
+        assert!(again.floor >= latest);
+    }
+
+    #[test]
+    fn window_queries() {
+        let s = store();
+        for i in 0..5 {
+            s.ingest("a", AccountKind::Email, &msg(&format!("m{i}"), "t1", 1_000 * (i + 1), "x")).unwrap();
+        }
+        s.ingest("a", AccountKind::Email, &msg("old", "t2", 10, "x")).unwrap();
+        let ids = s.recent_conversation_ids(500, 10).unwrap();
+        assert_eq!(ids.len(), 1);
+        let msgs = s.messages_since(&ids[0], 2_000, 3).unwrap();
+        assert_eq!(msgs.iter().map(|m| m.sent_at).collect::<Vec<_>>(), vec![3_000, 4_000, 5_000]);
+        let convs = s.conversations_by_ids(&[ids[0].clone(), "nope".into()]).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].unread_count, 5);
+    }
 }

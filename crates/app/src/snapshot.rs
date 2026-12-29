@@ -389,6 +389,18 @@ async fn settings_scenes(window: AnyWindowHandle, model: &Entity<Model>, shot: &
         wait(200).await;
         shot(name, cx);
     }
+    // Settings ▸ iPhone in fixed states; no sync hub runs in snapshot runs.
+    for (name, scene) in [("26b-settings-iphone-off", "off"), ("26b-settings-iphone-on", "on"), ("26b-settings-iphone-qr", "qr"), ("26b-settings-iphone-pairing", "pairing")] {
+        cx.update(|cx| crate::iphone::preview(scene, cx));
+        let m = model.clone();
+        cx.update(|cx| crate::settings::open(m, Section::IPhone, cx));
+        wait(600).await;
+        refresh(cx);
+        wait(200).await;
+        shot(name, cx);
+    }
+    cx.update(|cx| crate::iphone::preview("off", cx));
+    cx.update(crate::settings::close);
     // Keyboard focus: Tab moves through the sheet, Space presses the focused button.
     let m = model.clone();
     cx.update(|cx| crate::settings::open(m, Section::General, cx));
