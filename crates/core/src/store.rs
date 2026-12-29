@@ -633,10 +633,17 @@ impl Store {
     }
 
     pub fn search(&self, text: &str, limit: i64) -> Result<Vec<SearchHit>> {
+        self.search_in(text, limit, None)
+    }
+
+    /// [`Store::search`] over the messages of `accounts` only; `None` for all accounts.
+    pub fn search_in(&self, text: &str, limit: i64, accounts: Option<&[String]>) -> Result<Vec<SearchHit>> {
         let m = match_query(text);
         if m.is_empty() {
             return Ok(vec![]);
         }
+        // A JSON array, so one cached statement serves any number of accounts.
+        let accounts = accounts.map(serde_json::to_string).transpose()?;
         self.read(|c| {
             let mut s = c.prepare_cached(concat!(
                 "SELECT ",
@@ -646,6 +653,7 @@ impl Store {
                  FROM (SELECT f.rowid AS rid, bm25(messages_fts, 4.0, 1.0, 2.0, 2.0) AS rank, s.sent_at AS at
                        FROM messages_fts f JOIN messages s ON s.rowid = f.rowid
                        WHERE messages_fts MATCH ?1
+                         AND (?3 IS NULL OR s.account_id IN (SELECT value FROM json_each(?3)))
                        ORDER BY rank, at DESC
                        LIMIT ?2) hit
                  JOIN messages m ON m.rowid = hit.rid
@@ -653,7 +661,7 @@ impl Store {
                  JOIN accounts a ON a.id = m.account_id
                  ORDER BY hit.rank, hit.at DESC"
             ))?;
-            let rows = s.query_map(params![m, limit.max(1)], |r| {
+            let rows = s.query_map(params![m, limit.max(1), accounts], |r| {
                 Ok(SearchHit {
                     message: message_row(r)?,
                     conversation_title: r.get("conversation_title")?,
@@ -668,16 +676,24 @@ impl Store {
     }
 
     pub fn counts(&self) -> Result<InboxCounts> {
+        self.counts_in(None)
+    }
+
+    /// [`Store::counts`] for the conversations of `accounts` only; `None` for all accounts.
+    pub fn counts_in(&self, accounts: Option<&[String]>) -> Result<InboxCounts> {
+        let accounts = accounts.map(serde_json::to_string).transpose()?;
         self.read(|c| {
             let (total, mail_total) = c.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations WHERE archived = 0",
-                [],
+                "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations
+                 WHERE archived = 0 AND (?1 IS NULL OR account_id IN (SELECT value FROM json_each(?1)))",
+                [&accounts],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let (unread, mail_unread) = c.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations c
-                 WHERE c.archived = 0 AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.read = 0)",
-                [],
+                 WHERE c.archived = 0 AND (?1 IS NULL OR c.account_id IN (SELECT value FROM json_each(?1)))
+                   AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.read = 0)",
+                [&accounts],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             Ok(InboxCounts { total, unread, mail_total, mail_unread })

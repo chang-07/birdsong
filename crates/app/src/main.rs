@@ -18,6 +18,9 @@ mod fixtures;
 mod format;
 #[cfg(test)]
 mod footprint;
+#[cfg(all(test, feature = "snapshot", target_os = "macos"))]
+#[allow(clippy::unwrap_used)]
+mod headless;
 mod image_lru;
 mod keymap;
 mod keys;

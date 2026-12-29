@@ -80,6 +80,7 @@ mod tests {
             homeserver: None,
             presents_as: None,
             live_interval: None,
+            space: None,
         };
         assert!(!needed(&[cfg(ConfigKind::Imap), cfg(ConfigKind::Beeper)]));
         assert!(needed(&[cfg(ConfigKind::Imap), cfg(ConfigKind::Imessage)]));

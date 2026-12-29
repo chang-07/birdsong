@@ -77,6 +77,7 @@ pub fn account_config(me: &Me, client_id: &str) -> AccountConfig {
         homeserver: None,
         presents_as: None,
         live_interval: None,
+        space: None,
     }
 }
 

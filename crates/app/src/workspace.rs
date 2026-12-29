@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use birdsong_core::{AccountKind, FeedFilter, FeedItem, Message, text};
+use birdsong_core::{AccountKind, FeedFilter, FeedItem, Message, Space, text};
 use gpui_kit::component::input::{Input, InputEditsEvent, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::*;
 
@@ -715,6 +715,7 @@ impl Workspace {
             }
             Command::OpenSession(id) => crate::assistant::open_session(&self.model, &id, cx),
             Command::View(v) => self.model.update(cx, |m, cx| m.show_view(v, cx)),
+            Command::Space(s) => self.model.update(cx, |m, cx| m.set_space(s, cx)),
             Command::Filter(f) => self.model.update(cx, |m, cx| m.set_filter(f, cx)),
             Command::Approvals => self.model.update(cx, |m, cx| {
                 m.outbox_open = true;
@@ -1074,13 +1075,14 @@ impl Workspace {
         let views: Vec<(View, bool, usize)> = View::ALL.into_iter().map(|v| (v, m.showing(v) && !companion_open, m.view_unread(v))).collect();
         let pending = m.pending_outbox().count();
         let accounts: Vec<(String, String, String)> =
-            m.statuses.iter().map(|s| (s.account.id.clone(), s.account.label.clone(), s.account.color_hex.clone())).collect();
+            m.statuses.iter().filter(|s| m.in_space(&s.account.id)).map(|s| (s.account.id.clone(), s.account.label.clone(), s.account.color_hex.clone())).collect();
+        let space = m.has_spaces().then_some(m.space);
         let account_filter = m.account_filter.clone();
         let searching = self.search_open || !m.search.is_empty();
         let search_tip = with_key("Search", hint(crate::keymap::ShortcutAction::Search));
         let model = self.model.clone();
         let workspace = cx.entity().downgrade();
-        let new_ask_hint = hint(crate::keymap::ShortcutAction::NewAsk);
+        let new_ask_tip = with_key("New ask", hint(crate::keymap::ShortcutAction::NewAsk));
         // A nav row: icon, label, then a count that gives way to the row's key while hovered.
         let row = |id: &'static str, icon: &'static str, label: SharedString, on: bool, trailing: Option<AnyElement>, key: Option<String>| {
             let group = SharedString::new_static(id);
@@ -1140,23 +1142,34 @@ impl Workspace {
                     .justify_end()
                     .gap(px(2.))
                     .when(!searching, |d| {
-                        d.child(icon_button(t, "nav-search", "search", "Search", cx.listener(|this, _, w, cx| this.run(Command::Search, w, cx))).tooltip(
-                            move |w, cx| gpui_kit::component::tooltip::Tooltip::new(search_tip.clone()).build(w, cx),
-                        ))
+                        d.child(icon_button(t, "nav-search", "search", "Search", search_tip, cx.listener(|this, _, w, cx| this.run(Command::Search, w, cx))))
                     })
-                    .child(icon_button(t, "nav-new-ask", "square-pen", "New ask", cx.listener(|this, _, w, cx| this.run(Command::NewAsk, w, cx))).when_some(
-                        new_ask_hint,
-                        |d, h| {
-                            let tip = SharedString::from(format!("New ask  {h}"));
-                            d.tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-                        },
-                    ))
-                    .child(icon_button(t, "hide-sidebar", "panel-left", "Hide sidebar", cx.listener(|this, _, w, cx| this.run(Command::ToggleSidebar, w, cx)))),
+                    .child(icon_button(t, "nav-new-ask", "square-pen", "New ask", new_ask_tip, cx.listener(|this, _, w, cx| this.run(Command::NewAsk, w, cx))))
+                    .child(icon_button(t, "hide-sidebar", "panel-left", "Hide sidebar", "Hide sidebar", cx.listener(|this, _, w, cx| this.run(Command::ToggleSidebar, w, cx)))),
             )
             .when(searching, |d| {
                 d.child(div().mb(px(8.)).flex_none().child(
                     Input::new(&self.search).small().cleanable(true).aria_label("Search").prefix(svg().path("icons/search.svg").size(px(14.)).text_color(t.text3)),
                 ))
+            })
+            .when_some(space, |d, current| {
+                let choice = |id: &'static str, text: &'static str, s: Option<Space>| {
+                    crate::accounts::segment(t, id, text, format!("Show {} accounts", text.to_lowercase()), s == current)
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, w, cx| this.run(Command::Space(s), w, cx)))
+                };
+                d.child(
+                    div()
+                        .mb(px(8.))
+                        .p(px(2.))
+                        .flex_none()
+                        .flex()
+                        .rounded(px(7.))
+                        .bg(t.nav_hover)
+                        .child(choice("space-all", "All", None))
+                        .child(choice("space-personal", "Personal", Some(Space::Personal)))
+                        .child(choice("space-work", "Work", Some(Space::Work))),
+                )
             })
             .children(views.into_iter().map(|(v, on, n)| {
                 let (id, key) = match v {
@@ -1351,7 +1364,7 @@ impl Workspace {
             .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(heading))
             .children(quiet_count.map(|w| div().text_size(px(12.)).text_color(t.text3).child(w)))
             .when(m.sidebar_hidden, |d| {
-                d.child(div().flex_1()).child(icon_button(t, "show-sidebar", "panel-left", "Show sidebar", cx.listener(
+                d.child(div().flex_1()).child(icon_button(t, "show-sidebar", "panel-left", "Show sidebar", "Show sidebar", cx.listener(
                     |this, _, w, cx| this.run(Command::ToggleSidebar, w, cx),
                 )))
             })
@@ -1498,6 +1511,11 @@ impl Workspace {
         let count = if searching { m.hits.len() } else { m.items.len() };
         let empty = m.is_loaded() && count == 0;
         let filtered = m.account_filter.is_some() || m.filter != FeedFilter::All;
+        let whose = match m.space {
+            None => "all your",
+            Some(Space::Personal) => "your personal",
+            Some(Space::Work) => "your work",
+        };
         let (empty_icon, empty_text) = if searching {
             ("search-x", ("No matches".to_string(), format!("Nothing found for “{}”.", m.search.trim())))
         } else if m.filter == FeedFilter::Archived {
@@ -1508,10 +1526,13 @@ impl Workspace {
             match m.view {
                 View::Inbox => (
                     "check",
-                    ("You are all caught up".into(), "Unread chats and mail from all accounts show here. Read conversations stay in Chats and Mail.".into()),
+                    (
+                        "You are all caught up".into(),
+                        format!("Unread chats and mail from {whose} accounts show here. Read conversations stay in Chats and Mail."),
+                    ),
                 ),
-                View::Chats => ("message-circle", ("No chats yet".into(), "Chats from all your chat accounts show here.".into())),
-                View::Mail => ("mail", ("No mail yet".into(), "Mail from all your mail accounts shows here.".into())),
+                View::Chats => ("message-circle", ("No chats yet".into(), format!("Chats from {whose} chat accounts show here."))),
+                View::Mail => ("mail", ("No mail yet".into(), format!("Mail from {whose} mail accounts shows here."))),
             }
         };
         div()
@@ -2495,8 +2516,10 @@ fn icon_button(
     id: &'static str,
     icon: &'static str,
     label: &'static str,
+    tip: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let tip = tip.into();
     let el = div()
         .id(id)
         .flex_none()
@@ -2509,7 +2532,7 @@ fn icon_button(
         .cursor_pointer()
         .child(svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(t.text3));
     crate::components::with_a11y(el, t, label)
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
         .on_click(on_click)
 }
 

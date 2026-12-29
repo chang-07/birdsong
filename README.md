@@ -35,7 +35,7 @@ Add accounts from **Birdsong › Accounts…** inside the app. All other prefere
    2. Open System Settings › Privacy & Security. Scroll down to the Security section.
    3. Click **Open Anyway** next to the Birdsong message, then enter your password.
    4. Click **Open Anyway** again in the next dialog. You do this only once.
-5. Give Birdsong **Full Disk Access**, so it can read iMessage, WhatsApp and Apple Mail data. Onboarding shows this step and checks it for you. To do it by hand: open System Settings › Privacy & Security › Full Disk Access, click **+**, select Birdsong in Applications, and turn it on. macOS does not show a prompt for this permission.
+5. Give Birdsong **Full Disk Access**, so it can read iMessage, WhatsApp and Apple Mail data. Onboarding shows this step, checks it for you, and then connects these apps. To do it by hand: open System Settings › Privacy & Security › Full Disk Access, click **+**, select Birdsong in Applications, and turn it on. macOS does not show a prompt for this permission.
 6. Add your accounts in **Birdsong › Accounts…**.
 7. Approve your first reply. macOS then asks if Birdsong can control **Messages** (for iMessage and SMS) or **Mail** (for Apple Mail). Click **OK**. If you click **Don't Allow**, turn it on later in System Settings › Privacy & Security › Automation › Birdsong.
 

@@ -75,11 +75,52 @@ pub struct AccountConfig {
     pub presents_as: Option<AccountKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_interval: Option<f64>,
+    /// Personal or Work, once the user picks one. Read it with [`AccountConfig::space`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<Space>,
 }
+
+/// The part of the user's life an account belongs to. The sidebar switches between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Space {
+    Personal,
+    Work,
+}
+
+impl Space {
+    pub const ALL: [Space; 2] = [Space::Personal, Space::Work];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Personal => "Personal",
+            Self::Work => "Work",
+        }
+    }
+}
+
+/// Mail domains that anyone can sign up to. An address anywhere else is taken as Work.
+const PERSONAL_DOMAINS: [&str; 24] = [
+    "gmail.com", "googlemail.com", "icloud.com", "me.com", "mac.com", "outlook.com", "hotmail.com", "hotmail.co.uk", "live.com",
+    "msn.com", "yahoo.com", "yahoo.co.uk", "ymail.com", "aol.com", "proton.me", "protonmail.com", "pm.me", "fastmail.com",
+    "fastmail.fm", "gmx.com", "gmx.de", "hey.com", "mail.com", "qq.com",
+];
 
 impl AccountConfig {
     pub fn auth_method(&self) -> AuthMethod {
         self.auth.unwrap_or(AuthMethod::Password)
+    }
+
+    /// The user's choice of Personal or Work, or a first guess from the kind and address.
+    pub fn space(&self) -> Space {
+        self.space.unwrap_or_else(|| match self.kind {
+            ConfigKind::Slack | ConfigKind::Teams | ConfigKind::Googlechat => Space::Work,
+            ConfigKind::Imap | ConfigKind::Demo if self.account_kind() == AccountKind::Email => {
+                let domain = self.address.rsplit_once('@').map_or("", |(_, d)| d).trim().to_ascii_lowercase();
+                if domain.is_empty() || PERSONAL_DOMAINS.contains(&domain.as_str()) { Space::Personal } else { Space::Work }
+            }
+            _ => Space::Personal,
+        })
     }
 
     pub fn account_kind(&self) -> AccountKind {

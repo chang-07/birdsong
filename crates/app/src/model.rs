@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use birdsong_core::{
     AccountKind, AccountStatus, Conversation, ConnectorState, Engine, EngineEvent, FeedFilter, FeedItem, FeedQuery,
-    Message, OutboxItem, OutboxStatus, SearchHit, Store, ThreadPage,
+    Message, OutboxItem, OutboxStatus, SearchHit, Space, Store, ThreadPage,
 };
 use gpui_kit::{AsyncApp, Context, EventEmitter, WeakEntity};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -87,6 +87,7 @@ pub(crate) struct Snapshot {
     items: Vec<FeedItem>,
     companion: Option<(String, i64)>,
     counts: birdsong_core::InboxCounts,
+    unread_total: i64,
 }
 
 /// The id of the draft open in the editor, readable from background threads
@@ -107,9 +108,15 @@ pub struct Model {
     pub view: View,
     pub filter: FeedFilter,
     pub account_filter: Option<String>,
+    /// Personal or Work while the sidebar switch is on one of them; `None` for All.
+    /// It narrows the lists, their counts and search. The Dock badge ignores it.
+    pub space: Option<Space>,
+    /// Each account's space, from the account list. Set it with [`Model::set_spaces`].
+    spaces: HashMap<String, Space>,
     pub items: Vec<FeedItem>,
-    /// Conversation counts across all accounts, for the sidebar and list header.
+    /// Conversation counts for the sidebar and list header, within `space`.
     pub counts: birdsong_core::InboxCounts,
+    /// Unread conversations across all accounts, whatever `space` is.
     pub unread_total: i64,
     pub selected: Option<String>,
     /// The open conversation and the newest of its messages, oldest first. Older
@@ -200,6 +207,8 @@ impl Model {
             view: View::Inbox,
             filter: FeedFilter::All,
             account_filter: None,
+            space: None,
+            spaces: HashMap::new(),
             items: vec![],
             counts: Default::default(),
             unread_total: 0,
@@ -318,12 +327,13 @@ impl Model {
         let store = self.store.clone();
         let (view, filter, account, keep) = (self.view, self.filter, self.account_filter.clone(), self.inbox_keep.clone());
         let limit = self.feed_limit;
+        let space = self.space_accounts();
         // When the open thread needs reloading too, read it in the same task so the
         // feed and the thread land in one update and one redraw, not two.
         let page_for = thread.then(|| self.thread_request()).flatten();
         let selection_gen = self.selection_gen;
         let task = cx.background_executor().spawn(async move {
-            let snap = compute(&store, view, filter, account, keep, limit);
+            let snap = compute(&store, view, filter, account, space.as_deref(), keep, limit);
             let page = page_for.map(|(id, from)| {
                 let page = read_thread(&store, &id, from.as_deref());
                 Prefetched { id, page, selection_gen }
@@ -368,12 +378,13 @@ impl Model {
         let changed = first_load
             || fresh_items
             || self.counts != s.counts
+            || self.unread_total != s.unread_total
             || self.companion != s.companion;
         if fresh_items {
             self.items = s.items;
         }
         self.counts = s.counts;
-        self.unread_total = s.counts.unread;
+        self.unread_total = s.unread_total;
         self.companion = s.companion;
         if std::mem::take(&mut self.reselect) {
             let keep = self.selected.take().filter(|id| self.items.iter().any(|i| &i.conversation.id == id));
@@ -559,6 +570,10 @@ impl Model {
             return;
         }
         self.search = text;
+        self.run_search(cx);
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
         self.search_gen += 1;
         let generation = self.search_gen;
         if !self.is_searching() {
@@ -568,12 +583,13 @@ impl Model {
         }
         let store = self.store.clone();
         let query = self.search.clone();
+        let space = self.space_accounts();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(60)).await;
             if this.read_with(cx, |m, _| m.search_gen != generation).unwrap_or(true) {
                 return;
             }
-            let hits = cx.background_executor().spawn(async move { store.search(&query, 80) }).await;
+            let hits = cx.background_executor().spawn(async move { store.search_in(&query, 80, space.as_deref()) }).await;
             let _ = this.update(cx, |m, cx| {
                 if m.search_gen == generation {
                     m.hits = hits.unwrap_or_default();
@@ -631,11 +647,66 @@ impl Model {
         cx.notify();
     }
 
+    /// The accounts of the space the switch is on; `None` for All.
+    fn space_accounts(&self) -> Option<Vec<String>> {
+        let space = self.space?;
+        Some(self.spaces.iter().filter(|(_, s)| **s == space).map(|(id, _)| id.clone()).collect())
+    }
+
+    /// Whether an account shows under the switch as it is now.
+    pub fn in_space(&self, account_id: &str) -> bool {
+        self.space.is_none_or(|s| self.spaces.get(account_id) == Some(&s))
+    }
+
+    /// The switch shows only when there is something to switch between.
+    pub fn has_spaces(&self) -> bool {
+        has_both(self.spaces.values().copied())
+    }
+
+    /// Takes the account list's labels. The switch goes back to All once it has no use.
+    pub fn set_spaces(&mut self, spaces: HashMap<String, Space>, cx: &mut Context<Self>) {
+        if self.spaces == spaces {
+            return;
+        }
+        self.spaces = spaces;
+        if self.space.is_some() {
+            if !self.has_spaces() {
+                self.space = None;
+            }
+            self.inbox_keep = None;
+            self.reload(cx);
+            self.run_search(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_space(&mut self, space: Option<Space>, cx: &mut Context<Self>) {
+        let same = self.space == space && self.account_filter.is_none();
+        if same && self.mode == Mode::Inbox {
+            return;
+        }
+        self.mode = Mode::Inbox;
+        if !same {
+            self.space = space;
+            self.account_filter = None;
+            self.inbox_keep = None;
+            self.feed_limit = FEED_PAGE;
+            // The open conversation stays if the new list has it; else its first one opens.
+            self.reselect = true;
+            self.reload(cx);
+            self.run_search(cx);
+        }
+        cx.notify();
+    }
+
     pub fn open_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
         let listed = self.items.iter().any(|i| i.conversation.id == id);
         if !listed && let Ok(Some(c)) = self.store.conversation_meta(id) {
             // Inbox lists any conversation while it is open; Chats and Mail only their own kind.
             let target = if self.view == View::Inbox { View::Inbox } else { View::for_kind(c.kind) };
+            if !self.in_space(&c.account_id) {
+                self.space = None;
+            }
             self.show_view(target, cx);
             self.reselect = false;
         }
@@ -1111,11 +1182,12 @@ impl Model {
         {
             return s.account.label.clone();
         }
-        match self.filter {
-            FeedFilter::Archived => "Archive".into(),
-            FeedFilter::Unread => "Unread".into(),
-            FeedFilter::All => self.view.name().into(),
-        }
+        let list = match self.filter {
+            FeedFilter::Archived => "Archive",
+            FeedFilter::Unread => "Unread",
+            FeedFilter::All => self.view.name(),
+        };
+        self.space.map_or_else(|| list.into(), |s| format!("{} {list}", s.name()))
     }
 
     /// The quiet count next to the list heading: unread in Inbox, all in Chats and Mail.
@@ -1299,13 +1371,26 @@ fn next_limit(shown: usize, limit: usize) -> Option<usize> {
     has_more(shown, limit).then(|| limit.saturating_add(FEED_PAGE))
 }
 
+fn has_both(spaces: impl Iterator<Item = Space>) -> bool {
+    let (mut personal, mut work) = (false, false);
+    for s in spaces {
+        match s {
+            Space::Personal => personal = true,
+            Space::Work => work = true,
+        }
+    }
+    personal && work
+}
+
 /// A feed snapshot for `view`, or for Archive or one account when `filter` or
-/// `account` is set. In Inbox, `keep` stays listed after it is read.
+/// `account` is set. `space` limits it to those accounts. In Inbox, `keep` stays
+/// listed after it is read.
 pub(crate) fn compute(
     store: &Store,
     view: View,
     filter: FeedFilter,
     account: Option<String>,
+    space: Option<&[String]>,
     keep: Option<String>,
     limit: usize,
 ) -> Result<Snapshot, birdsong_core::StoreError> {
@@ -1319,18 +1404,26 @@ pub(crate) fn compute(
         FeedQuery {
             filter: if view == View::Inbox { FeedFilter::Unread } else { FeedFilter::All },
             account_id: None,
-            account_ids: view.resolve(&accounts),
+            account_ids: match (view.resolve(&accounts), space) {
+                (Some(ids), Some(space)) => Some(ids.into_iter().filter(|id| space.contains(id)).collect()),
+                (None, Some(space)) => Some(space.to_vec()),
+                (ids, None) => ids,
+            },
             keep: keep.filter(|_| view == View::Inbox),
             limit,
         }
     } else {
-        FeedQuery { filter, account_id: account, account_ids: None, keep: None, limit }
+        // A chosen account shows whatever the space.
+        let account_ids = if account.is_none() { space.map(<[String]>::to_vec) } else { None };
+        FeedQuery { filter, account_id: account, account_ids, keep: None, limit }
     };
     let items = store.feed(&query)?;
     let companion = store
         .conversation_by_external(crate::companion::ACCOUNT_ID, crate::companion::THREAD)?
         .map(|c| (c.id, c.unread_count));
-    Ok(Snapshot { companion, counts: store.counts()?, items })
+    let all = store.counts()?;
+    let counts = if space.is_some() { store.counts_in(space)? } else { all };
+    Ok(Snapshot { companion, counts, unread_total: all.unread, items })
 }
 
 #[cfg(test)]
@@ -1470,7 +1563,7 @@ mod tests {
     }
 
     fn shown(s: &Store, view: View, keep: Option<String>) -> Vec<String> {
-        let snap = compute(s, view, FeedFilter::All, None, keep, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
+        let snap = compute(s, view, FeedFilter::All, None, None, keep, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
         snap.items.iter().map(|i| i.conversation.account_id.clone()).collect()
     }
 
@@ -1488,7 +1581,7 @@ mod tests {
         assert_eq!(chats.len(), 400);
         assert!(chats.iter().all(|a| a != "mail"));
         // Read chats count too: the 650 read ones plus the unread work chat.
-        let snap = compute(&s, View::Chats, FeedFilter::All, None, None, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
+        let snap = compute(&s, View::Chats, FeedFilter::All, None, None, None, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(snap.counts.total - snap.counts.mail_total, 651);
         assert_eq!(snap.counts.unread - snap.counts.mail_unread, 1);
         assert_eq!(snap.counts.mail_unread, 1);
@@ -1498,6 +1591,36 @@ mod tests {
     fn inbox_lists_unread_from_every_account() {
         let s = seeded_store();
         assert_eq!(shown(&s, View::Inbox, None), ["work", "mail"]);
+    }
+
+    #[test]
+    fn a_space_narrows_every_list_and_count_but_not_the_badge() {
+        let s = seeded_store();
+        let work: Vec<String> = vec!["work".into(), "mail".into()];
+        let (chat, mail) = work.split_at(1);
+        let snap = |view, filter, account: Option<&str>, space: &[String]| {
+            compute(&s, view, filter, account.map(Into::into), Some(space), None, FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"))
+        };
+        let accounts = |snap: &Snapshot| snap.items.iter().map(|i| i.conversation.account_id.clone()).collect::<Vec<_>>();
+
+        let inbox = snap(View::Inbox, FeedFilter::All, None, chat);
+        assert_eq!(accounts(&inbox), ["work"]);
+        assert_eq!((inbox.counts.unread, inbox.counts.mail_unread, inbox.unread_total), (1, 0, 2));
+        assert_eq!(accounts(&snap(View::Chats, FeedFilter::All, None, &work)), ["work"]);
+        assert_eq!(accounts(&snap(View::Mail, FeedFilter::All, None, &work)), ["mail"]);
+        assert!(accounts(&snap(View::Mail, FeedFilter::All, None, chat)).is_empty());
+        assert_eq!(accounts(&snap(View::Inbox, FeedFilter::All, Some("mail"), chat)), ["mail"], "a chosen account wins");
+
+        assert!(inbox.items.first().is_some_and(|i| s.set_archived(&i.conversation.id, true).is_ok()));
+        assert_eq!(accounts(&snap(View::Inbox, FeedFilter::Archived, None, chat)), ["work"]);
+        assert!(accounts(&snap(View::Inbox, FeedFilter::Archived, None, mail)).is_empty());
+    }
+
+    #[test]
+    fn the_switch_needs_both_spaces() {
+        assert!(!has_both([].into_iter()));
+        assert!(!has_both([Space::Work, Space::Work].into_iter()));
+        assert!(has_both([Space::Work, Space::Personal].into_iter()));
     }
 
     #[test]
@@ -1511,7 +1634,7 @@ mod tests {
         assert_eq!(shown(&s, View::Inbox, Some(open.clone())), ["work", "mail"], "still open: still listed");
         assert_eq!(shown(&s, View::Inbox, None), ["mail"], "another one opened: it leaves");
         // Archive and account lists ignore it.
-        let archive = compute(&s, View::Inbox, FeedFilter::Archived, None, Some(open), FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
+        let archive = compute(&s, View::Inbox, FeedFilter::Archived, None, None, Some(open), FEED_PAGE).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(archive.items.is_empty());
     }
 

@@ -50,6 +50,41 @@ fn ingest_is_idempotent_and_feeds() {
 }
 
 #[test]
+fn search_and_counts_can_be_limited_to_some_accounts() {
+    let s = store();
+    s.upsert_account(&Account { id: "b".into(), kind: AccountKind::Matrix, label: "b".into(), self_handle: "me".into(), color_hex: "#000000".into() }).unwrap();
+    s.ingest("a", AccountKind::Email, &msg("m1", "t1", 1, "invoice by mail")).unwrap();
+    s.ingest("b", AccountKind::Matrix, &msg("c1", "c1", 2, "invoice by chat")).unwrap();
+    let only = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let found = |ids: Option<&[String]>| s.search_in("invoice", 1, ids).unwrap().into_iter().map(|h| h.message.account_id).collect::<Vec<_>>();
+    // The limit applies after the account filter, so the other account cannot use it up.
+    assert_eq!(found(Some(&only(&["a"]))), ["a"]);
+    assert_eq!(found(Some(&only(&["b"]))), ["b"]);
+    assert!(found(Some(&[])).is_empty());
+    assert_eq!(s.search("invoice", 5).unwrap().len(), 2);
+    assert_eq!(s.counts_in(Some(&only(&["b"]))).unwrap(), InboxCounts { total: 1, unread: 1, mail_total: 0, mail_unread: 0 });
+    assert_eq!(s.counts_in(Some(&[])).unwrap(), InboxCounts::default());
+}
+
+#[test]
+fn accounts_get_a_first_guess_of_personal_or_work() {
+    let account = |kind: &str, address: &str, extra: &str| -> AccountConfig {
+        serde_json::from_str(&format!(r#"{{"id":"x","kind":"{kind}","label":"x","address":"{address}"{extra}}}"#)).unwrap()
+    };
+    let guess = |kind, address| account(kind, address, "").space();
+    assert_eq!(guess("imap", "sam@Gmail.com"), Space::Personal);
+    assert_eq!(guess("imap", "sam@acme.example"), Space::Work);
+    assert_eq!(guess("applemail", "me"), Space::Personal);
+    assert_eq!(guess("imessage", "me"), Space::Personal);
+    assert_eq!(guess("beeper", "beeper"), Space::Personal);
+    assert_eq!(guess("slack", "sam@gmail.com"), Space::Work);
+    let chosen = account("imap", "sam@acme.example", r#","space":"personal""#);
+    assert_eq!(chosen.space(), Space::Personal, "the user's choice wins");
+    assert!(serde_json::to_string(&chosen).unwrap().contains(r#""space":"personal""#));
+    assert!(!serde_json::to_string(&account("slack", "x", "")).unwrap().contains("space"), "a guess is not saved");
+}
+
+#[test]
 fn unread_feed_keeps_the_named_conversation_once_read() {
     let s = store();
     s.upsert_account(&Account { id: "b".into(), kind: AccountKind::Matrix, label: "b".into(), self_handle: "me".into(), color_hex: "#000000".into() }).unwrap();

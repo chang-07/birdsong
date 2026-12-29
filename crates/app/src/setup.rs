@@ -345,6 +345,7 @@ pub fn local_config(id: &str, kind: ConfigKind, label: &str, address: &str) -> A
         homeserver: None,
         presents_as: None,
         live_interval: None,
+        space: None,
     }
 }
 

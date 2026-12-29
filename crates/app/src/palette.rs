@@ -38,6 +38,7 @@ pub enum Command {
     OpenSession(String),
     View(crate::views::View),
     Filter(FeedFilter),
+    Space(Option<birdsong_core::Space>),
     Approvals,
     ToggleSidebar,
     Archive,
@@ -103,6 +104,12 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
         e("New ask".into(), hint(cx, S::NewAsk), Command::NewAsk),
     ]);
     out.extend(crate::views::View::ALL.map(|v| e(format!("Go to {}", v.name()), hint(cx, S::view(v)), Command::View(v))));
+    if m.has_spaces() {
+        let spaces = [None, Some(birdsong_core::Space::Personal), Some(birdsong_core::Space::Work)];
+        out.extend(spaces.into_iter().filter(|s| *s != m.space).map(|s| {
+            e(format!("Show {} accounts", s.map_or("all", birdsong_core::Space::name)), String::new(), Command::Space(s))
+        }));
+    }
     out.extend([
         e("Go to Calendar".into(), hint(cx, S::Calendar), Command::Calendar),
         e(

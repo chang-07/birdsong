@@ -1185,6 +1185,7 @@ pub fn account_config(ws: &Workspace) -> AccountConfig {
         homeserver: Some(id.url.clone()).filter(|u| !u.is_empty()),
         presents_as: None,
         live_interval: None,
+        space: None,
     }
 }
 
