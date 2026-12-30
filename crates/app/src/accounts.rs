@@ -210,7 +210,7 @@ pub struct AccountsUi {
     support: PathBuf,
     focus: FocusHandle,
     focus_pending: bool,
-    onboarding: Option<Onboarding>,
+    pub(crate) onboarding: Option<Onboarding>,
     /// First-run onboarding still has to connect the apps on this Mac. Reopening the
     /// welcome pages later never does, so an account the user removed stays removed.
     connect_local: bool,

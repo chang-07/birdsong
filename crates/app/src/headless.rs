@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use birdsong_core::{Engine, Space, Store, paths};
+use birdsong_core::{Engine, Space};
 use gpui_kit::*;
 
 #[allow(unused_imports)]
@@ -21,17 +21,105 @@ use crate::onboarding::{ACCESS, CONNECT, FINISH, WELCOME};
 use crate::theme::Theme;
 use crate::workspace::Workspace;
 
-struct Stage {
-    cx: HeadlessAppContext,
-    window: AnyWindowHandle,
-    model: Entity<Model>,
-    ui: Entity<AccountsUi>,
-    out: PathBuf,
+pub struct Stage {
+    pub cx: HeadlessAppContext,
+    pub window: AnyWindowHandle,
+    pub model: Entity<Model>,
+    pub workspace: Entity<Workspace>,
+    pub ui: Entity<AccountsUi>,
+    pub out: PathBuf,
+    engine: Arc<Engine>,
+    rt: tokio::runtime::Runtime,
 }
 
 impl Stage {
+    /// Starts the app as `main` does, but on a window that draws to memory.
+    pub fn launch(out: PathBuf, width: f32, height: f32) -> Self {
+        let crate::Booted { engine, events, rt, config_problem } = crate::boot().unwrap();
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_apple::AppleTextSystem::new()),
+            Arc::new(gpui_kit::assets::AllAssets),
+            || Ok(Some(Box::new(gpui_macos::metal_renderer::MetalHeadlessRenderer::new()?))),
+        );
+        // The store and the connectors answer from real threads.
+        cx.allow_parking();
+        let model = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::workspace::bind_keys(cx);
+            crate::palette::bind_keys(cx);
+            crate::components::bind_keys(cx);
+            crate::shortcuts::bind_keys(cx);
+            crate::settings::bind_keys(cx);
+            let model = cx.new(|cx| Model::new(engine.clone(), events, cx));
+            model.update(cx, |m, _| m.error = config_problem);
+            crate::keymap::install(model.clone(), cx);
+            crate::zoom::install(cx);
+            crate::appearance::install(cx);
+            crate::a11y::install(cx);
+            model
+        });
+        let mut workspace = None;
+        let window = cx
+            .open_window(size(gpui_kit::px(width), gpui_kit::px(height)), |window, cx| {
+                crate::appearance::apply(window, cx);
+                let view = cx.new(|cx| Workspace::new(model.clone(), window, cx));
+                workspace = Some(view.clone());
+                cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
+            })
+            .unwrap();
+        let workspace = workspace.unwrap();
+        let ui = cx.update(|cx| workspace.read(cx).accounts.clone());
+        Self { cx, window: window.into(), model, workspace, ui, out, engine, rt }
+    }
+
+    pub fn quit(self) {
+        let Self { cx, engine, rt, .. } = self;
+        engine.stop_all();
+        drop(cx);
+        drop(rt);
+    }
+
+    fn input(&mut self, input: PlatformInput) {
+        self.cx
+            .update_window(self.window, |_, w, cx| {
+                w.dispatch_event(input, cx);
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+    }
+
+    /// A mouse click at a place in the window, as the user makes it.
+    pub fn click(&mut self, x: f32, y: f32) {
+        let position = point(gpui_kit::px(x), gpui_kit::px(y));
+        self.input(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }));
+        self.input(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }));
+        self.input(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }));
+        self.settle();
+    }
+
+    pub fn key(&mut self, key: &'static str) {
+        let k = Keystroke::parse(key).unwrap();
+        self.cx
+            .update_window(self.window, |_, w, cx| {
+                w.dispatch_keystroke(k, cx);
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    pub fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = if c == ' ' { "space".to_string() } else { c.to_lowercase().to_string() };
+            let k = Keystroke { key, key_char: Some(c.to_string()), ..Default::default() };
+            self.cx.update_window(self.window, |_, w, cx| w.dispatch_keystroke(k, cx)).unwrap();
+        }
+        self.settle();
+    }
     /// Lets the store threads, the connectors and the timers catch up.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(25));
             self.cx.advance_clock(Duration::from_millis(100));
@@ -39,12 +127,12 @@ impl Stage {
         }
     }
 
-    fn ui(&mut self, f: impl FnOnce(&mut AccountsUi, &mut Window, &mut Context<AccountsUi>)) {
+    pub fn ui(&mut self, f: impl FnOnce(&mut AccountsUi, &mut Window, &mut Context<AccountsUi>)) {
         let ui = self.ui.clone();
         self.cx.update_window(self.window, |_, w, cx| ui.update(cx, |a, cx| f(a, w, cx))).unwrap();
     }
 
-    fn shot(&mut self, name: &str) {
+    pub fn shot(&mut self, name: &str) {
         self.settle();
         self.cx
             .update_window(self.window, |_, w, cx| {
@@ -58,12 +146,12 @@ impl Stage {
         image.save(self.out.join(format!("{name}.png"))).unwrap();
     }
 
-    fn model<R>(&mut self, f: impl FnOnce(&mut Model, &mut Context<Model>) -> R) -> R {
+    pub fn model<R>(&mut self, f: impl FnOnce(&mut Model, &mut Context<Model>) -> R) -> R {
         let model = self.model.clone();
         self.cx.update(|cx| model.update(cx, f))
     }
 
-    fn select_first(&mut self) {
+    pub fn select_first(&mut self) {
         self.settle();
         self.model(|m, cx| {
             if let Some(id) = m.items.first().map(|i| i.conversation.id.clone()) {
@@ -168,7 +256,7 @@ impl Stage {
         });
     }
 
-    fn theme(&mut self, theme: Theme) {
+    pub fn theme(&mut self, theme: Theme) {
         self.cx.update_window(self.window, |_, w, cx| crate::apply_theme(theme, w, cx)).unwrap();
     }
 }
@@ -183,44 +271,8 @@ fn render_scenes() {
     let zoom: Option<f32> = std::env::var("BIRDSONG_SNAPSHOT_ZOOM").ok().and_then(|h| h.parse().ok());
     let height: f32 = std::env::var("BIRDSONG_SNAPSHOT_HEIGHT").ok().and_then(|h| h.parse().ok()).unwrap_or(820.);
 
-    let rt = birdsong_core::runtime::build("birdsong-headless").unwrap();
-    let store = Arc::new(Store::open(paths::database()).unwrap());
-    let (config, _) = crate::accounts::read_config(&paths::config());
-    let (engine, events) = Engine::new(store, rt.handle().clone(), Box::new(crate::factory));
-    for account in &config.accounts {
-        engine.register(account).unwrap();
-    }
-    engine.start_all();
-
-    let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(gpui_apple::AppleTextSystem::new()),
-        Arc::new(gpui_kit::assets::AllAssets),
-        || Ok(Some(Box::new(gpui_macos::metal_renderer::MetalHeadlessRenderer::new()?))),
-    );
-    // The store and the connectors answer from real threads.
-    cx.allow_parking();
-    let model = cx.update(|cx| {
-        gpui_kit::init(cx);
-        crate::workspace::bind_keys(cx);
-        let model = cx.new(|cx| Model::new(engine.clone(), events, cx));
-        crate::keymap::install(model.clone(), cx);
-        crate::zoom::install(cx);
-        crate::appearance::install(cx);
-        crate::a11y::install(cx);
-        model
-    });
-    let mut workspace = None;
-    let window = cx
-        .open_window(size(gpui_kit::px(width), gpui_kit::px(height)), |window, cx| {
-            crate::appearance::apply(window, cx);
-            let view = cx.new(|cx| Workspace::new(model.clone(), window, cx));
-            workspace = Some(view.clone());
-            cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-        })
-        .unwrap();
-    let workspace = workspace.unwrap();
-    let ui = cx.update(|cx| workspace.read(cx).accounts.clone());
-    let mut s = Stage { cx, window: window.into(), model, ui, out };
+    let mut s = Stage::launch(out, width, height);
+    let workspace = s.workspace.clone();
 
     if let Some(z) = zoom {
         s.cx.update(|cx| crate::zoom::choose(z, cx));
@@ -247,7 +299,5 @@ fn render_scenes() {
         }
         s.ui(|a, w, cx| a.finish_onboarding(w, cx));
     }
-    engine.stop_all();
-    drop(s);
-    drop(rt);
+    s.quit();
 }

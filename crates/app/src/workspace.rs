@@ -732,8 +732,11 @@ impl Workspace {
             Command::Calendar => self.open_calendar(cx),
             Command::NewAsk => crate::assistant::new_ask(&self.model, cx),
             Command::Search => {
+                // The field is in the sidebar. While it is not drawn, typing would reach
+                // the single-key shortcuts instead: E archives.
                 self.model.update(cx, |m, cx| {
                     m.mode = Mode::Inbox;
+                    m.sidebar_hidden = false;
                     cx.notify();
                 });
                 self.search_open = true;
@@ -872,13 +875,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(Scope::All, w, cx)))
             .on_action(cx.listener(|this, _: &ChatSwitcher, w, cx| this.open_palette(Scope::Chats, w, cx)))
             .on_action(cx.listener(|this, _: &AgentSwitcher, w, cx| this.open_palette(Scope::Agent, w, cx)))
-            .on_action(cx.listener(|this, _: &FocusSearch, w, cx| {
-                this.model.update(cx, |m, cx| {
-                    m.mode = Mode::Inbox;
-                    cx.notify();
-                });
-                this.search.update(cx, |s, cx| s.focus(w, cx));
-            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, w, cx| this.run(Command::Search, w, cx)))
             .on_action(cx.listener(|this, _: &NextChat, _, cx| this.step_chat(1, true, cx)))
             .on_action(cx.listener(|this, _: &OpenNextChat, _, cx| this.step_chat(1, false, cx)))
             .on_action(cx.listener(|this, _: &OpenPrevChat, _, cx| this.step_chat(-1, false, cx)))
@@ -1202,7 +1199,7 @@ impl Workspace {
                     "nav-archive",
                     "archive",
                     "Archive".into(),
-                    m.mode == Mode::Inbox && m.filter == FeedFilter::Archived,
+                    m.mode == Mode::Inbox && m.filter == FeedFilter::Archived && !companion_open,
                     None,
                     hint(crate::keymap::ShortcutAction::Archived),
                 )

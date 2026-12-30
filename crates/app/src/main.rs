@@ -21,6 +21,9 @@ mod footprint;
 #[cfg(all(test, feature = "snapshot", target_os = "macos"))]
 #[allow(clippy::unwrap_used)]
 mod headless;
+#[cfg(all(test, feature = "snapshot", target_os = "macos"))]
+#[allow(clippy::unwrap_used)]
+mod journey;
 mod image_lru;
 mod keymap;
 mod keys;

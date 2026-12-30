@@ -183,7 +183,7 @@ impl Palette {
                 this.refilter(cx);
             }
         })];
-        if scope == Scope::Chats {
+        if scope != Scope::Agent {
             let store = model.read(cx).store.clone();
             let task = cx.background_executor().spawn(async move { all_chats(&store) });
             cx.spawn(async move |this, cx| {
@@ -228,7 +228,7 @@ impl Palette {
         let mut out = ranked(
             q,
             a.history.iter().map(|s| Entry {
-                title: s.title.clone(),
+                title: crate::assistant::session_title(s),
                 detail: crate::assistant::short_time(s.updated_at),
                 command: Command::OpenSession(s.id.clone()),
             }),
@@ -249,6 +249,14 @@ impl Palette {
             let info = SourceInfo::of_item(item);
             if let Some(s) = fuzzy(q, &info.title) {
                 scored.push((s, Entry { title: info.title, detail: info.name, command: Command::Open(item.conversation.id.clone()) }));
+            }
+        }
+        // Chats outside the list on screen, so a chat can be found from Mail or Archive too.
+        if !q.is_empty() {
+            for (id, title, net) in self.chats.iter().filter(|(id, _, _)| !m.items.iter().any(|i| &i.conversation.id == id)) {
+                if let Some(s) = fuzzy(q, title) {
+                    scored.push((s, Entry { title: title.clone(), detail: net.clone(), command: Command::OpenChat(id.clone()) }));
+                }
             }
         }
         if q.is_empty() {
