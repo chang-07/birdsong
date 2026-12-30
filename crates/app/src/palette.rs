@@ -38,6 +38,7 @@ pub enum Command {
     OpenSession(String),
     View(crate::views::View),
     Filter(FeedFilter),
+    Space(Option<birdsong_core::Space>),
     Approvals,
     ToggleSidebar,
     Archive,
@@ -90,8 +91,12 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
         && let Some(c) = m.selected_conversation()
     {
         let name = m.items.iter().find(|i| i.conversation.id == c.id).map_or(c.title.clone(), |i| SourceInfo::of_item(i).title);
-        out.push(e(format!("Summarize {name}"), hint(cx, S::Summarize), Command::Summarize));
-        if c.kind != AccountKind::Email {
+        // The Birdsong chat is with the assistant itself: nothing to summarize or answer.
+        let own = crate::companion::is_companion(&c.account_id);
+        if !own {
+            out.push(e(format!("Summarize {name}"), hint(cx, S::Summarize), Command::Summarize));
+        }
+        if !own && c.kind != AccountKind::Email {
             out.push(e("Suggest a reply".into(), hint(cx, S::SuggestReply), Command::SuggestReply));
         }
         out.push(e(if c.unread_count > 0 { "Mark as read" } else { "Mark as unread" }.into(), hint(cx, S::ToggleRead), Command::ToggleRead));
@@ -103,6 +108,12 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
         e("New ask".into(), hint(cx, S::NewAsk), Command::NewAsk),
     ]);
     out.extend(crate::views::View::ALL.map(|v| e(format!("Go to {}", v.name()), hint(cx, S::view(v)), Command::View(v))));
+    if m.has_spaces() {
+        let spaces = [None, Some(birdsong_core::Space::Personal), Some(birdsong_core::Space::Work)];
+        out.extend(spaces.into_iter().filter(|s| *s != m.space).map(|s| {
+            e(format!("Show {} accounts", s.map_or("all", birdsong_core::Space::name)), String::new(), Command::Space(s))
+        }));
+    }
     out.extend([
         e("Go to Calendar".into(), hint(cx, S::Calendar), Command::Calendar),
         e(
@@ -176,7 +187,7 @@ impl Palette {
                 this.refilter(cx);
             }
         })];
-        if scope == Scope::Chats {
+        if scope != Scope::Agent {
             let store = model.read(cx).store.clone();
             let task = cx.background_executor().spawn(async move { all_chats(&store) });
             cx.spawn(async move |this, cx| {
@@ -221,7 +232,7 @@ impl Palette {
         let mut out = ranked(
             q,
             a.history.iter().map(|s| Entry {
-                title: s.title.clone(),
+                title: crate::assistant::session_title(s),
                 detail: crate::assistant::short_time(s.updated_at),
                 command: Command::OpenSession(s.id.clone()),
             }),
@@ -242,6 +253,14 @@ impl Palette {
             let info = SourceInfo::of_item(item);
             if let Some(s) = fuzzy(q, &info.title) {
                 scored.push((s, Entry { title: info.title, detail: info.name, command: Command::Open(item.conversation.id.clone()) }));
+            }
+        }
+        // Chats outside the list on screen, so a chat can be found from Mail or Archive too.
+        if !q.is_empty() {
+            for (id, title, net) in self.chats.iter().filter(|(id, _, _)| !m.items.iter().any(|i| &i.conversation.id == id)) {
+                if let Some(s) = fuzzy(q, title) {
+                    scored.push((s, Entry { title: title.clone(), detail: net.clone(), command: Command::OpenChat(id.clone()) }));
+                }
             }
         }
         if q.is_empty() {
@@ -274,10 +293,16 @@ impl Palette {
     }
 }
 
+/// How far below the top of the window the palette sits.
+pub const TOP: f32 = 90.;
+
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let vw = crate::zoom::unscale(window.viewport_size().width.to_f64() as f32);
+        let vh = crate::zoom::unscale(window.viewport_size().height.to_f64() as f32);
+        // The search row, the key row and a margin under the palette stay in the window.
+        let rows_max = (vh - TOP - 50. - 36. - 18.).max(48.);
         let rows: Vec<(String, String, bool)> = self
             .entries
             .iter()
@@ -350,7 +375,7 @@ impl Render for Palette {
                         .collect()
                 })
                 .track_scroll(&self.scroll)
-                .h(px((count.min(12) as f32) * 36. + 12.))
+                .h(px(((count.min(12) as f32) * 36. + 12.).min(rows_max)))
                 .py(px(6.)),
             )
             .child(

@@ -57,7 +57,7 @@ pub fn banner_for(conv: &Conversation, last: &Message, now: i64) -> Option<Banne
     let body: String = text::plain(&last.body).chars().take(180).collect();
     Some(Banner {
         id: last.id.clone(),
-        title: last.sender_name.clone(),
+        title: crate::format::sender_name(&last.sender_name),
         subtitle: conv.title.clone(),
         body,
         thread: conv.id.clone(),

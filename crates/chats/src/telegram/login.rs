@@ -145,6 +145,7 @@ pub fn account_config(user_id: i64, phone: &str, name: &str) -> AccountConfig {
         homeserver: None,
         presents_as: None,
         live_interval: None,
+        space: None,
     }
 }
 

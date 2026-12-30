@@ -209,6 +209,7 @@ impl Commands {
         let feed = self.store()?.feed(&FeedQuery { account_ids: Some(ids), limit: limit.max(1), ..FeedQuery::default() })?;
         Ok(feed
             .into_iter()
+            .filter(|f| f.conversation.kind != AccountKind::Email)
             .filter_map(|f| {
                 let a = accounts.get(&f.conversation.account_id)?;
                 let conv = &f.conversation;
@@ -233,6 +234,15 @@ impl Commands {
                 })
             })
             .collect())
+    }
+
+    /// The `<platform>:<conversation id>` of the built-in chat that its network calls `external_id`.
+    fn builtin_id_of(&self, external_id: &str) -> Option<String> {
+        let store = self.store().ok()?;
+        builtin::accounts().values().find_map(|a| {
+            let id = Store::identifier(&[&a.id, external_id]);
+            store.conversation_meta(&id).ok().flatten().map(|_| builtin::chat_id(a.kind, &id))
+        })
     }
 
     /// One built-in chat by its `<platform>:<conversation id>` id. Only chats of a
@@ -371,6 +381,11 @@ impl Commands {
         if is_builtin_chat(q) {
             return self.builtin_chat(q).map(|(cand, _)| (cand, vec![]));
         }
+        // The app's own prompts name a chat by its network id, which has no platform prefix.
+        if !q.contains(' ')
+            && let Some(id) = self.builtin_id_of(q) {
+                return self.builtin_chat(&id).map(|(cand, _)| (cand, vec![]));
+            }
         if q.contains(':') && !q.contains(' ')
             && let Ok(c) = self.client().and_then(|cl| cl.chat(q)) {
                 let mut cand = ChatCandidate::new(

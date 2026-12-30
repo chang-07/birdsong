@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use birdsong_core::{AccountConfig, AccountStatus, AuthMethod, ConfigKind, Configuration, ConnectorState, paths};
+use birdsong_core::{AccountConfig, AccountStatus, AuthMethod, ConfigKind, Configuration, ConnectorState, Space, paths};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::*;
@@ -41,6 +41,10 @@ impl AccountBook {
         &self.config.accounts
     }
 
+    fn spaces(&self) -> std::collections::HashMap<String, Space> {
+        self.accounts().iter().map(|a| (a.id.clone(), a.space())).collect()
+    }
+
     /// The reason saving is refused, if it is.
     pub fn blocked(&self) -> Option<&str> {
         self.load_error.as_deref()
@@ -63,10 +67,22 @@ impl AccountBook {
         }
     }
 
-    pub fn upsert(&mut self, account: AccountConfig) -> anyhow::Result<()> {
+    pub fn upsert(&mut self, mut account: AccountConfig) -> anyhow::Result<()> {
         self.ready_to_save()?;
+        // Signing in again must not lose the user's Personal or Work choice.
+        if account.space.is_none() {
+            account.space = self.config.accounts.iter().find(|a| a.id == account.id).and_then(|a| a.space);
+        }
         self.config.accounts.retain(|a| a.id != account.id);
         self.config.accounts.push(account);
+        self.config.write(&self.path)
+    }
+
+    pub fn set_space(&mut self, id: &str, space: Space) -> anyhow::Result<()> {
+        self.ready_to_save()?;
+        if let Some(a) = self.config.accounts.iter_mut().find(|a| a.id == id) {
+            a.space = Some(space);
+        }
         self.config.write(&self.path)
     }
 
@@ -140,13 +156,46 @@ pub fn onboarded_marker(dir: &Path) -> PathBuf {
     dir.join("onboarded")
 }
 
+/// Exists from the first launch until onboarding is finished. macOS restarts the app
+/// when Full Disk Access is turned on, and by then accounts can be connected already.
+fn started_marker(dir: &Path) -> PathBuf {
+    dir.join("onboarding")
+}
+
 pub fn needs_onboarding(accounts: &[AccountConfig], dir: &Path, snapshot: bool) -> bool {
-    accounts.is_empty() && !snapshot && !onboarded_marker(dir).exists()
+    (accounts.is_empty() || started_marker(dir).exists()) && !snapshot && !onboarded_marker(dir).exists()
+}
+
+pub fn mark_onboarding_started(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(started_marker(dir), b"1")
+}
+
+/// The apps on this Mac that need only Full Disk Access, as accounts ready to add:
+/// those with data Birdsong can read that are not in `accounts` yet.
+fn local_apps(accounts: &[AccountConfig], readable: impl Fn(ConfigKind) -> bool) -> Vec<AccountConfig> {
+    [crate::setup::imessage_config(), crate::setup::applemail_config(), crate::setup::whatsapp_config()]
+        .into_iter()
+        .filter(|c| !accounts.iter().any(|a| a.kind == c.kind) && readable(c.kind))
+        .collect()
+}
+
+fn local_app_readable(kind: ConfigKind) -> bool {
+    match kind {
+        ConfigKind::Imessage => birdsong_local::imessage::has_access(),
+        ConfigKind::Applemail => crate::setup::applemail_access(),
+        ConfigKind::Whatsapp => birdsong_local::whatsapp::has_access(),
+        _ => false,
+    }
 }
 
 pub fn mark_onboarded(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(onboarded_marker(dir), b"1")
+    std::fs::write(onboarded_marker(dir), b"1")?;
+    match std::fs::remove_file(started_marker(dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 pub enum AccountsEvent {
@@ -161,7 +210,10 @@ pub struct AccountsUi {
     support: PathBuf,
     focus: FocusHandle,
     focus_pending: bool,
-    onboarding: Option<Onboarding>,
+    pub(crate) onboarding: Option<Onboarding>,
+    /// First-run onboarding still has to connect the apps on this Mac. Reopening the
+    /// welcome pages later never does, so an account the user removed stays removed.
+    connect_local: bool,
     accounts_open: bool,
     setup: Option<Entity<Setup>>,
     keys: Option<Entity<KeyImport>>,
@@ -174,7 +226,21 @@ impl AccountsUi {
         let support = paths::support_dir();
         let book = AccountBook::load(paths::config());
         let snapshot = std::env::var_os("BIRDSONG_SNAPSHOT_DIR").is_some();
-        let onboarding = needs_onboarding(book.accounts(), &support, snapshot).then(|| Onboarding::new(crate::onboarding::WELCOME));
+        let first_run = needs_onboarding(book.accounts(), &support, snapshot);
+        let onboarding = first_run.then(|| {
+            if let Err(e) = mark_onboarding_started(&support) {
+                tracing::warn!("could not record that onboarding started: {e}");
+            }
+            // Access that is on already means macOS restarted Birdsong after the switch
+            // was turned on, so go on from there.
+            let mut o = Onboarding::new(crate::onboarding::WELCOME);
+            if o.disk_access {
+                o.step = crate::onboarding::CONNECT;
+            }
+            o
+        });
+        let spaces = book.spaces();
+        model.update(cx, |m, cx| m.set_spaces(spaces, cx));
         let subs = vec![cx.observe(&model, |_, _, cx| cx.notify())];
         if onboarding.is_some() && !snapshot {
             Self::watch_disk_access(cx);
@@ -186,6 +252,7 @@ impl AccountsUi {
             focus: cx.focus_handle(),
             focus_pending: onboarding.is_some(),
             onboarding,
+            connect_local: first_run,
             accounts_open: false,
             setup: None,
             keys: None,
@@ -196,6 +263,11 @@ impl AccountsUi {
 
     pub fn is_open(&self) -> bool {
         self.onboarding.is_some() || self.accounts_open || self.setup.is_some() || self.keys.is_some()
+    }
+
+    /// Puts focus back on the sheet, so typing does not reach the page behind it.
+    pub fn refocus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
     }
 
     pub fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,10 +291,30 @@ impl AccountsUi {
     fn watch_disk_access(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let granted = cx.background_executor().spawn(async { birdsong_local::disk_access::granted() }).await;
+                // What to connect, if this pass finds that access is on.
+                let Ok(todo) = this.read_with(cx, |a, _| a.connect_local.then(|| a.book.accounts().to_vec())) else { break };
+                let (granted, found) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let granted = birdsong_local::disk_access::granted();
+                        let found = todo.filter(|_| granted).map(|accounts| local_apps(&accounts, local_app_readable));
+                        (granted, found)
+                    })
+                    .await;
                 let open = this
                     .update(cx, |a, cx| {
+                        if a.onboarding.is_none() {
+                            return false;
+                        }
+                        if let Some(found) = found {
+                            a.connect_local = false;
+                            for config in found {
+                                // Not if the user connected it by hand in the meantime.
+                                if !a.book.accounts().iter().any(|b| b.kind == config.kind) {
+                                    a.add_account(config, cx);
+                                }
+                            }
+                        }
                         let Some(o) = a.onboarding.as_mut() else { return false };
                         if o.disk_access != granted {
                             o.disk_access = granted;
@@ -234,12 +326,49 @@ impl AccountsUi {
                 if !open {
                     break;
                 }
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
             }
         })
         .detach();
     }
 
+    pub fn set_space(&mut self, id: &str, space: Space, cx: &mut Context<Self>) {
+        if let Err(e) = self.book.set_space(id, space) {
+            self.model.update(cx, |m, cx| {
+                m.error = Some(format!("Couldn't save the account list: {e:#}"));
+                cx.notify();
+            });
+        }
+        self.sync_spaces(cx);
+        cx.notify();
+    }
+
+    fn sync_spaces(&self, cx: &mut Context<Self>) {
+        let spaces = self.book.spaces();
+        self.model.update(cx, |m, cx| m.set_spaces(spaces, cx));
+    }
+
+    /// The Personal / Work choice of one account.
+    pub fn space_toggle(t: &Theme, account: &AccountConfig, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let current = account.space();
+        div()
+            .flex_none()
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(t.hover)
+            .flex()
+            .children(Space::ALL.map(|s| {
+                let id = account.id.clone();
+                let key = SharedString::from(format!("space-{}-{id}", s.name()));
+                segment(t, key, s.name(), format!("{} is {}", account.label, s.name()), s == current)
+                    .px(px(8.))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_space(&id, s, cx)))
+            }))
+    }
+
     pub fn open_setup(&mut self, choice: Option<Choice>, window: &mut Window, cx: &mut Context<Self>) {
+        // Some forms start without a text field. Without this, typing went to the chat behind.
+        window.focus(&self.focus, cx);
         let rt = self.model.read(cx).engine.runtime().clone();
         let count = self.book.accounts().len();
         let setup = cx.new(|cx| Setup::new(rt, choice, count, window, cx));
@@ -252,6 +381,7 @@ impl AccountsUi {
     }
 
     pub fn open_keys(&mut self, account: AccountConfig, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
         let engine = self.model.read(cx).engine.clone();
         let keys = cx.new(|cx| KeyImport::new(engine, account, window, cx));
         self._subs.push(cx.subscribe_in(&keys, window, |this, _, ev: &KeyEvent, window, cx| match ev {
@@ -328,6 +458,7 @@ impl AccountsUi {
             m.reload(cx);
             cx.notify();
         });
+        self.sync_spaces(cx);
         cx.notify();
     }
 
@@ -359,6 +490,7 @@ impl AccountsUi {
             m.statuses = crate::companion::statuses(&m.engine);
             cx.notify();
         });
+        self.sync_spaces(cx);
         cx.notify();
     }
 
@@ -444,7 +576,7 @@ impl AccountsUi {
             let status = statuses.iter().find(|s| s.account.id == a.id).cloned();
             rows.push(self.render_row(t, a, status, cx));
         }
-        card(t, "accounts-card", 560.)
+        card(t, "accounts-card", 620.)
             .h(px(460.))
             .child(
                 div()
@@ -456,12 +588,13 @@ impl AccountsUi {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Accounts"))
                             .child(
-                                div().text_size(px(12.)).text_color(t.text3).child("Passwords and tokens stay on this Mac."),
+                                div().text_size(px(12.)).text_color(t.text3).child("Choose Personal or Work for each one, then switch in the sidebar."),
                             ),
                     )
                     .child(button(t, "acct-close", "Done", Kind::Ghost, false, cx.listener(|this, _, w, cx| {
@@ -574,6 +707,7 @@ impl AccountsUi {
                     move |this, _, w, cx| this.open_keys(keys.clone(), w, cx),
                 )))
             })
+            .child(Self::space_toggle(t, &config, cx))
             .child(button(t, SharedString::from(format!("rm-{id}")), "Remove", Kind::Ghost, false, cx.listener(move |this, _, _, cx| {
                 this.pending_removal = Some(remove.clone());
                 cx.notify();
@@ -664,6 +798,24 @@ pub fn button(
     }
 }
 
+/// One choice of a small segmented switch. The caller sets its width and click.
+pub fn segment(t: &Theme, id: impl Into<ElementId>, text: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    crate::components::with_a11y(div().id(id), t, label)
+        .aria_selected(on)
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if on { t.text } else { t.text3 })
+        .when(on, |d| d.bg(t.nav_active))
+        .when(!on, |d| d.hover(|s| s.text_color(t.text2)))
+        .cursor_pointer()
+        .child(text)
+}
+
 pub fn wide(b: Stateful<Div>) -> Stateful<Div> {
     b.w_full().h(px(34.)).text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD)
 }
@@ -740,7 +892,7 @@ pub fn step_row(t: &Theme, number: usize, text: impl Into<SharedString>) -> Div 
                 .text_color(t.text2)
                 .child(number.to_string()),
         )
-        .child(div().flex_1().text_size(px(13.)).text_color(t.text2).child(text.into()))
+        .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(t.text2).child(text.into()))
 }
 
 pub fn status_banner(t: &Theme, status: &Status) -> Div {
@@ -761,7 +913,7 @@ pub fn status_banner(t: &Theme, status: &Status) -> Div {
         .items_start()
         .gap(px(7.))
         .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::BOLD).text_color(hex(color)).child(mark))
-        .child(div().flex_1().text_size(px(12.5)).text_color(t.text2).child(text))
+        .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text2).child(text))
 }
 
 #[cfg(feature = "snapshot")]
@@ -787,6 +939,8 @@ pub async fn snapshot_scenes(
         }
     });
     let steps: Vec<(&str, Scene)> = vec![
+        ("acct-0-onboarding-welcome", Box::new(|a, w, cx| a.show_onboarding(crate::onboarding::WELCOME, w, cx))),
+        ("acct-0-onboarding-access", Box::new(|a, _, cx| a.set_step(crate::onboarding::ACCESS, cx))),
         ("acct-1-onboarding", Box::new(|a, w, cx| {
             if a.book.config.accounts.is_empty() {
                 a.book.config.accounts = a
@@ -842,8 +996,8 @@ pub async fn snapshot_scenes(
 mod tests {
     use std::path::Path;
 
-    use super::{AccountBook, AccountConfig, AccountStatus, ConfigKind, ConnectorState, bad_config_message, mark_onboarded, needs_onboarding, read_config, status_text, suggested_color};
-    use birdsong_core::{Account, AccountKind};
+    use super::{AccountBook, AccountConfig, AccountStatus, ConfigKind, ConnectorState, bad_config_message, local_apps, mark_onboarded, mark_onboarding_started, needs_onboarding, read_config, status_text, suggested_color};
+    use birdsong_core::{Account, AccountKind, Space};
 
     fn demo(id: &str) -> AccountConfig {
         crate::setup::local_config(id, ConfigKind::Demo, "Demo", "demo")
@@ -912,8 +1066,39 @@ mod tests {
         assert!(needs_onboarding(&[], dir.path(), false));
         assert!(!needs_onboarding(&[], dir.path(), true));
         assert!(!needs_onboarding(&[demo("a")], dir.path(), false));
+        // Accounts connected during onboarding do not end it at the next launch.
+        mark_onboarding_started(dir.path()).unwrap();
+        assert!(needs_onboarding(&[demo("a")], dir.path(), false));
         mark_onboarded(dir.path()).unwrap();
         assert!(!needs_onboarding(&[], dir.path(), false));
+        assert!(!dir.path().join("onboarding").exists());
+        mark_onboarded(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn local_apps_are_those_readable_and_not_connected() {
+        let kinds = |accounts: &[AccountConfig], readable: &[ConfigKind]| -> Vec<ConfigKind> {
+            local_apps(accounts, |k| readable.contains(&k)).into_iter().map(|a| a.kind).collect()
+        };
+        let all = [ConfigKind::Imessage, ConfigKind::Applemail, ConfigKind::Whatsapp];
+        assert_eq!(kinds(&[], &all), all);
+        assert_eq!(kinds(&[crate::setup::imessage_config()], &all), [ConfigKind::Applemail, ConfigKind::Whatsapp]);
+        assert_eq!(kinds(&[], &[ConfigKind::Whatsapp]), [ConfigKind::Whatsapp]);
+        assert!(kinds(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_space_choice_is_saved_and_survives_signing_in_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut book = AccountBook::load(path.clone());
+        book.upsert(demo("a")).unwrap();
+        book.upsert(demo("b")).unwrap();
+        book.set_space("a", Space::Work).unwrap();
+        book.upsert(demo("a")).unwrap();
+        let spaces = AccountBook::load(path).spaces();
+        assert_eq!(spaces.get("a"), Some(&Space::Work));
+        assert_eq!(spaces.get("b"), Some(&Space::Personal));
     }
 
     #[test]

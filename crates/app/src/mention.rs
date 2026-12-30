@@ -34,14 +34,14 @@ pub fn people<'a>(senders: impl DoubleEndedIterator<Item = (&'a str, &'a str, bo
     let mut names: HashSet<String> = HashSet::new();
     let mut handles: HashSet<&str> = HashSet::new();
     for (name, handle, _) in senders.rev().filter(|(_, _, outbound)| !outbound) {
-        let name = name.trim();
+        let name = crate::format::sender_name(name);
         if name.is_empty() || name == "Unknown" || (!handle.is_empty() && handles.contains(handle)) || !names.insert(name.to_ascii_lowercase()) {
             continue;
         }
         if !handle.is_empty() {
             handles.insert(handle);
         }
-        out.push(Person { name: name.to_string(), handle: handle.to_string() });
+        out.push(Person { name, handle: handle.to_string() });
         if out.len() >= limit {
             break;
         }

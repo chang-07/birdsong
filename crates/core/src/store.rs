@@ -467,7 +467,7 @@ impl Store {
         let sql = format!(
             "SELECT c.*, a.label AS account_label, a.color AS account_color,
                (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0) AS unread_count,
-               substr(l.body, 1, 600) AS preview, l.sender_name AS preview_sender,
+               substr(l.body, 1, CASE WHEN c.kind = 'email' THEN 4000 ELSE 600 END) AS preview, l.sender_name AS preview_sender,
                COALESCE(l.outbound, 0) AS last_outbound,
                (SELECT json_group_array(json_array(f.sender_handle, f.sender_name)) FROM (
                   SELECT sender_handle, sender_name, MAX(sent_at) AS at FROM (
@@ -487,11 +487,19 @@ impl Store {
         self.read(|c| {
             let mut s = c.prepare_cached(&sql)?;
             let rows = s.query_map(params_from_iter(values), |r| {
+                let conversation = conversation_row(r)?;
+                let body = r.get::<_, Option<String>>("preview")?.unwrap_or_default();
+                // The quoted message goes before the lines are joined: the line break marks its end.
+                let preview = if conversation.kind == AccountKind::Email {
+                    one_line(&crate::text::tidy_mail(&body))
+                } else {
+                    one_line(crate::text::split_reply(&body).1)
+                };
                 Ok(FeedItem {
-                    conversation: conversation_row(r)?,
+                    conversation,
                     account_label: r.get("account_label")?,
                     account_color_hex: r.get("account_color")?,
-                    preview: one_line(&r.get::<_, Option<String>>("preview")?.unwrap_or_default()),
+                    preview,
                     preview_sender: r.get::<_, Option<String>>("preview_sender")?.unwrap_or_default(),
                     last_outbound: r.get::<_, i64>("last_outbound")? != 0,
                     faces: r
@@ -633,10 +641,17 @@ impl Store {
     }
 
     pub fn search(&self, text: &str, limit: i64) -> Result<Vec<SearchHit>> {
+        self.search_in(text, limit, None)
+    }
+
+    /// [`Store::search`] over the messages of `accounts` only; `None` for all accounts.
+    pub fn search_in(&self, text: &str, limit: i64, accounts: Option<&[String]>) -> Result<Vec<SearchHit>> {
         let m = match_query(text);
         if m.is_empty() {
             return Ok(vec![]);
         }
+        // A JSON array, so one cached statement serves any number of accounts.
+        let accounts = accounts.map(serde_json::to_string).transpose()?;
         self.read(|c| {
             let mut s = c.prepare_cached(concat!(
                 "SELECT ",
@@ -646,6 +661,7 @@ impl Store {
                  FROM (SELECT f.rowid AS rid, bm25(messages_fts, 4.0, 1.0, 2.0, 2.0) AS rank, s.sent_at AS at
                        FROM messages_fts f JOIN messages s ON s.rowid = f.rowid
                        WHERE messages_fts MATCH ?1
+                         AND (?3 IS NULL OR s.account_id IN (SELECT value FROM json_each(?3)))
                        ORDER BY rank, at DESC
                        LIMIT ?2) hit
                  JOIN messages m ON m.rowid = hit.rid
@@ -653,7 +669,7 @@ impl Store {
                  JOIN accounts a ON a.id = m.account_id
                  ORDER BY hit.rank, hit.at DESC"
             ))?;
-            let rows = s.query_map(params![m, limit.max(1)], |r| {
+            let rows = s.query_map(params![m, limit.max(1), accounts], |r| {
                 Ok(SearchHit {
                     message: message_row(r)?,
                     conversation_title: r.get("conversation_title")?,
@@ -668,16 +684,24 @@ impl Store {
     }
 
     pub fn counts(&self) -> Result<InboxCounts> {
+        self.counts_in(None)
+    }
+
+    /// [`Store::counts`] for the conversations of `accounts` only; `None` for all accounts.
+    pub fn counts_in(&self, accounts: Option<&[String]>) -> Result<InboxCounts> {
+        let accounts = accounts.map(serde_json::to_string).transpose()?;
         self.read(|c| {
             let (total, mail_total) = c.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations WHERE archived = 0",
-                [],
+                "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations
+                 WHERE archived = 0 AND (?1 IS NULL OR account_id IN (SELECT value FROM json_each(?1)))",
+                [&accounts],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let (unread, mail_unread) = c.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(kind = 'email'), 0) FROM conversations c
-                 WHERE c.archived = 0 AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.read = 0)",
-                [],
+                 WHERE c.archived = 0 AND (?1 IS NULL OR c.account_id IN (SELECT value FROM json_each(?1)))
+                   AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.read = 0)",
+                [&accounts],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             Ok(InboxCounts { total, unread, mail_total, mail_unread })

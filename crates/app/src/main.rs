@@ -18,6 +18,15 @@ mod fixtures;
 mod format;
 #[cfg(test)]
 mod footprint;
+#[cfg(all(test, feature = "snapshot", target_os = "macos"))]
+#[allow(clippy::unwrap_used)]
+mod headless;
+#[cfg(all(test, feature = "snapshot", target_os = "macos"))]
+#[allow(clippy::unwrap_used)]
+mod journey;
+#[cfg(all(test, feature = "snapshot", target_os = "macos"))]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod stress;
 mod image_lru;
 mod keymap;
 mod keys;

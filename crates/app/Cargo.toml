@@ -49,7 +49,7 @@ tempfile = "3"
 workspace = true
 
 [features]
-snapshot = ["dep:gpui-pre", "dep:gpui-pre-macos"]
+snapshot = ["dep:gpui-pre", "dep:gpui-pre-macos", "dep:gpui-pre-apple"]
 bench = []
 
 [dependencies.image]
@@ -66,3 +66,7 @@ features = ["test-support"]
 version = "=0.3.12"
 optional = true
 features = ["test-support"]
+
+[dependencies.gpui-pre-apple]
+version = "=0.3.12"
+optional = true

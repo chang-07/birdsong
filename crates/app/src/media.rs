@@ -511,6 +511,10 @@ pub fn open_viewer(attachment: Attachment, media: Media, window: &mut Window, cx
     window.refresh();
 }
 
+pub fn viewer_open(cx: &App) -> bool {
+    cx.try_global::<Slot>().is_some_and(|s| s.0.is_some())
+}
+
 pub fn close_viewer(cx: &mut App) {
     cx.set_global(Slot(None));
     cx.refresh_windows();
@@ -590,6 +594,7 @@ impl Render for ImageViewer {
             .on_action(cx.listener(|this, _: &ViewerActualSize, _, cx| this.set_zoom(1., cx)))
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui_kit::black().opacity(0.85))
             .flex()
             .flex_col()

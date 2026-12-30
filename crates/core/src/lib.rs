@@ -11,7 +11,7 @@ pub mod storage;
 pub mod store;
 pub mod text;
 
-pub use config::{AccountConfig, AuthMethod, ConfigKind, Configuration, ServerConfig};
+pub use config::{AccountConfig, AuthMethod, ConfigKind, Configuration, ServerConfig, Space};
 pub use connector::{Connector, ConnectorState, Context, EngineEvent};
 pub use engine::{AccountStatus, Engine};
 pub use model::*;

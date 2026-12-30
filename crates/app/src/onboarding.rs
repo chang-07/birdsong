@@ -14,6 +14,11 @@ use crate::theme::{Theme, hex};
 const EMAIL: [Choice; 6] = [Choice::AppleMail, Choice::Gmail, Choice::Outlook, Choice::Icloud, Choice::Fastmail, Choice::OtherEmail];
 const CHATS: [Choice; 7] = [Choice::Imessage, Choice::WhatsApp, Choice::Telegram, Choice::Slack, Choice::Teams, Choice::GoogleChat, Choice::Beeper];
 
+const PANEL_WIDTH: f32 = 620.;
+
+/// The buttons at the bottom of a page: back (or skip), then on.
+type Footer = (Stateful<Div>, Stateful<Div>);
+
 pub const WELCOME: usize = 0;
 pub const ACCESS: usize = 1;
 pub const CONNECT: usize = 2;
@@ -67,11 +72,11 @@ impl Onboarding {
     }
 
     pub fn render(&self, t: &Theme, accounts: &[AccountConfig], _: &mut Window, cx: &mut Context<AccountsUi>) -> AnyElement {
-        let body = match self.step {
-            WELCOME => self.welcome(t, cx).into_any_element(),
-            ACCESS => self.access(t, cx).into_any_element(),
-            CONNECT => self.connect(t, accounts, cx).into_any_element(),
-            _ => self.finish(t, cx).into_any_element(),
+        let (body, footer) = match self.step {
+            WELCOME => (self.welcome(t, cx).into_any_element(), None),
+            ACCESS => (self.access(t, accounts).into_any_element(), Some(self.access_footer(t, cx))),
+            CONNECT => (self.connect(t, accounts, cx).into_any_element(), Some(self.connect_footer(t, accounts.is_empty(), cx))),
+            _ => (self.finish(t, cx).into_any_element(), Some(self.finish_footer(t, cx))),
         };
         div()
             .id("onboarding")
@@ -87,8 +92,18 @@ impl Onboarding {
                     div().w_full().min_h_full().px(px(16.)).py(px(16.)).flex().flex_col().items_center().justify_center().child(body),
                 ),
             )
+            // Below the scroll area, so the buttons show however long the page is.
+            .children(footer.map(|(back, next)| {
+                div().flex_none().w_full().px(px(16.)).pt(px(14.)).flex().justify_center().child(
+                    div().w_full().max_w(px(PANEL_WIDTH)).flex().items_center().child(back).child(div().flex_1()).child(div().w(px(180.)).child(wide(next))),
+                )
+            }))
             .child(self.dots(t))
             .into_any_element()
+    }
+
+    fn step_button(t: &Theme, id: &'static str, label: &'static str, kind: Kind, step: usize, cx: &mut Context<AccountsUi>) -> Stateful<Div> {
+        button(t, id, label, kind, false, cx.listener(move |this, _, _, cx| this.set_step(step, cx)))
     }
 
     fn welcome(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
@@ -99,10 +114,21 @@ impl Onboarding {
             .flex_col()
             .items_center()
             .gap(px(14.))
-            .child(div().size(px(44.)).rounded_full().bg(t.text))
+            .child(
+                div()
+                    .size(px(56.))
+                    .rounded(px(15.))
+                    .bg(t.text)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg().path("icons/feather.svg").size(px(28.)).text_color(t.page)),
+            )
             .child(div().text_size(px(34.)).font_weight(FontWeight::SEMIBOLD).child("Welcome to Birdsong"))
             .child(
                 div()
+                    .w_full()
+                    .max_w(px(520.))
                     .text_size(px(15.))
                     .text_color(t.text2)
                     .text_center()
@@ -117,9 +143,10 @@ impl Onboarding {
     /// Full Disk Access, as a guided step. The page checks every second (see
     /// `AccountsUi::watch_disk_access`), so it turns green on its own once the
     /// switch in System Settings is on.
-    fn access(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
+    fn access(&self, t: &Theme, accounts: &[AccountConfig]) -> impl IntoElement + use<> {
         let on = self.disk_access;
-        Self::panel(t, 560.)
+        let connected = birdsong_local::disk_access::affected(accounts);
+        Self::panel(t)
             .child(
                 div()
                     .flex()
@@ -146,35 +173,32 @@ impl Onboarding {
                 t,
                 on,
                 if on { "Full Disk Access is on" } else { "Waiting for Full Disk Access…" },
-                if on {
-                    "Birdsong can read iMessage, Apple Mail and WhatsApp. It checks again each time it runs and tells you if access stops."
-                } else {
-                    "This page checks by itself. You do not need to press anything after you turn on the switch."
+                match (on, connected.is_empty()) {
+                    (true, false) => format!("Connected: {}. You can remove an account at any time.", connected.join(", ")),
+                    (true, true) => "Birdsong can read iMessage, Apple Mail and WhatsApp. It tells you if access stops.".into(),
+                    (false, _) => "This page checks by itself, then connects these apps for you.".into(),
                 },
                 None,
             ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(button(t, "ob-access-skip", if on { "Back" } else { "Skip: I don't use these apps" }, Kind::Ghost, false, cx.listener(
-                        move |this, _, _, cx| this.set_step(if on { WELCOME } else { CONNECT }, cx),
-                    )))
-                    .child(div().flex_1())
-                    .child(div().w(px(170.)).child(if on {
-                        wide(button(t, "ob-access-next", "Continue", Kind::Primary, false, cx.listener(|this, _, _, cx| this.set_step(CONNECT, cx))))
-                    } else {
-                        wide(button(t, "ob-access-open", "Open Settings", Kind::Primary, false, |_, _, cx| {
-                            cx.open_url(birdsong_local::disk_access::SETTINGS_URL)
-                        }))
-                    })),
-            )
     }
 
-    fn panel(t: &Theme, width: f32) -> Div {
+    fn access_footer(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> Footer {
+        if self.disk_access {
+            return (
+                Self::step_button(t, "ob-access-back", "Back", Kind::Ghost, WELCOME, cx),
+                Self::step_button(t, "ob-access-next", "Continue", Kind::Primary, CONNECT, cx),
+            );
+        }
+        (
+            Self::step_button(t, "ob-access-skip", "Skip: I don't use these apps", Kind::Ghost, CONNECT, cx),
+            button(t, "ob-access-open", "Open Settings", Kind::Primary, false, |_, _, cx| cx.open_url(birdsong_local::disk_access::SETTINGS_URL)),
+        )
+    }
+
+    fn panel(t: &Theme) -> Div {
         div()
             .w_full()
-            .max_w(px(width))
+            .max_w(px(PANEL_WIDTH))
             .p(px(28.))
             .rounded(px(18.))
             .bg(t.raised)
@@ -187,8 +211,7 @@ impl Onboarding {
     }
 
     fn connect(&self, t: &Theme, accounts: &[AccountConfig], cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
-        let none = accounts.is_empty();
-        Self::panel(t, 620.)
+        Self::panel(t)
             .child(
                 div()
                     .flex()
@@ -199,9 +222,7 @@ impl Onboarding {
                         "Add as many as you like now, or more later from Settings (⌘,) › Accounts. Passwords and tokens stay on this Mac.",
                     )),
             )
-            .child(section(t, "Email", &EMAIL, accounts, cx))
-            .child(section(t, "Chats", &CHATS, accounts, cx))
-            .when(!none, |d| {
+            .when(!accounts.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -213,31 +234,29 @@ impl Onboarding {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(div().text_color(t.live).font_weight(FontWeight::BOLD).child("✓"))
-                                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(a.label.clone()))
-                                .when(a.kind == ConfigKind::Imap, |d| {
-                                    d.child(div().text_size(px(12.5)).text_color(t.text3).child(a.address.clone()))
-                                })
+                                .child(div().flex_none().text_color(t.live).font_weight(FontWeight::BOLD).child("✓"))
+                                .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(a.label.clone()))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text3).when(a.kind == ConfigKind::Imap, |d| d.child(a.address.clone())))
+                                .child(AccountsUi::space_toggle(t, a, cx))
                         })),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(button(t, "ob-skip", "Skip for now", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(FINISH, cx))))
-                    .child(div().flex_1())
-                    .child(div().w(px(160.)).child(wide(button(t, "ob-continue", "Continue", Kind::Primary, none, cx.listener(
-                        |this, _, _, cx| this.set_step(FINISH, cx),
-                    ))))),
-            )
+            .child(section(t, "Email", &EMAIL, accounts, cx))
+            .child(section(t, "Chats", &CHATS, accounts, cx))
+    }
+
+    fn connect_footer(&self, t: &Theme, none: bool, cx: &mut Context<AccountsUi>) -> Footer {
+        (
+            Self::step_button(t, "ob-connect-back", "Back", Kind::Ghost, ACCESS, cx),
+            Self::step_button(t, "ob-continue", if none { "Skip for now" } else { "Continue" }, if none { Kind::Ghost } else { Kind::Primary }, FINISH, cx),
+        )
     }
 
     fn finish(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
         let claude = if self.claude_ready {
             (
-                "Assistant ready",
-                "Birdsong runs Claude Code with your sign-in to summarize and draft replies. When you use it, the text of the messages it reads is sent to Anthropic. Automatic drafting is off until you turn it on; Birdsong's check-in texts also use it.",
+                "Claude Code is installed",
+                "Birdsong uses it, with your sign-in, to summarize and draft replies. When you use it, the text of the messages it reads is sent to Anthropic. Automatic drafting is off until you turn it on; Birdsong's check-in texts also use it.",
             )
         } else {
             (
@@ -260,7 +279,7 @@ impl Onboarding {
         } else {
             "Optional. Shows your week next to your messages, read-only."
         };
-        Self::panel(t, 560.)
+        Self::panel(t)
             .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Almost there"))
             .child(check_row(t, self.claude_ready, claude.0, claude.1, None))
             .when(!self.claude_ready, |d| d.child(command_row(t, INSTALL_CLAUDE)))
@@ -272,16 +291,13 @@ impl Onboarding {
                 "The assistant can only queue drafts. They wait in Drafts to approve until you send them.",
                 None,
             ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(button(t, "ob-back", "Back", Kind::Ghost, false, cx.listener(|this, _, _, cx| this.set_step(CONNECT, cx))))
-                    .child(div().flex_1())
-                    .child(div().w(px(180.)).child(wide(button(t, "ob-open", "Open Birdsong", Kind::Primary, false, cx.listener(
-                        |this, _, w, cx| this.finish_onboarding(w, cx),
-                    ))))),
-            )
+    }
+
+    fn finish_footer(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> Footer {
+        (
+            Self::step_button(t, "ob-back", "Back", Kind::Ghost, CONNECT, cx),
+            button(t, "ob-open", "Open Birdsong", Kind::Primary, false, cx.listener(|this, _, w, cx| this.finish_onboarding(w, cx))),
+        )
     }
 
     /// The step dots. They must not shrink: a tall page would squeeze the row (and
@@ -290,8 +306,8 @@ impl Onboarding {
         div()
             .id("ob-dots")
             .flex_none()
-            .pt(px(12.))
-            .pb(px(24.))
+            .pt(px(18.))
+            .pb(px(22.))
             .flex()
             .items_center()
             .justify_center()
@@ -399,7 +415,7 @@ fn command_row(t: &Theme, command: &'static str) -> impl IntoElement {
         .child(button(t, "ob-copy-cmd", "Copy", Kind::Ghost, false, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()))))
 }
 
-fn check_row(t: &Theme, ok: bool, title: &'static str, detail: &'static str, trailing: Option<AnyElement>) -> impl IntoElement {
+fn check_row(t: &Theme, ok: bool, title: &'static str, detail: impl Into<SharedString>, trailing: Option<AnyElement>) -> impl IntoElement {
     div()
         .flex()
         .items_start()
@@ -420,11 +436,13 @@ fn check_row(t: &Theme, ok: bool, title: &'static str, detail: &'static str, tra
         .child(
             div()
                 .flex_1()
+                // Without this the text keeps its one-line width and leaves the page.
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(3.))
                 .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).child(title))
-                .child(div().text_size(px(12.5)).text_color(t.text2).child(detail)),
+                .child(div().text_size(px(12.5)).text_color(t.text2).child(detail.into())),
         )
         .children(trailing)
 }

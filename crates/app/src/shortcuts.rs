@@ -92,6 +92,7 @@ pub fn overlay(cx: &App) -> Option<AnyElement> {
             .id("shortcuts-scrim")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(t.scrim)
             .flex()
             .items_center()

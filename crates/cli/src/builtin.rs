@@ -1,5 +1,5 @@
 //! Chats from Birdsong's built-in connectors (Telegram, Slack, Teams, Google
-//! Chat). The app runs those connectors and stores their conversations in the
+//! Chat, Matrix) and its sample accounts. The app runs those connectors and stores their conversations in the
 //! shared SQLite store under each account's id; the CLI only reads them there
 //! and queues drafts into the outbox, which the app sends on approval.
 //!
@@ -13,12 +13,14 @@ use birdsong_core::config::ConfigKind;
 use birdsong_core::{AccountConfig, Configuration, paths};
 
 /// Every built-in chat platform: config kind, id prefix and display name.
-const PLATFORMS: [(ConfigKind, &str, &str); 5] = [
+const PLATFORMS: [(ConfigKind, &str, &str); 7] = [
     (ConfigKind::Telegram, "telegram", "Telegram"),
     (ConfigKind::Slack, "slack", "Slack"),
     (ConfigKind::Teams, "teams", "Teams"),
     (ConfigKind::Googlechat, "googlechat", "Google Chat"),
     (ConfigKind::Whatsapp, "whatsapp", "WhatsApp"),
+    (ConfigKind::Matrix, "matrix", "Matrix"),
+    (ConfigKind::Demo, "demo", "Demo"),
 ];
 
 pub fn is_builtin(kind: ConfigKind) -> bool {
