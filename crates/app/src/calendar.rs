@@ -25,6 +25,8 @@ use crate::theme::{Theme, hex, tint};
 pub const HOUR_HEIGHT: f32 = 52.;
 const GUTTER: f32 = 56.;
 const AGENDA_WIDTH: f32 = 300.;
+/// The narrowest calendar that has room for the week and the agenda beside it.
+const AGENDA_MIN_VIEW: f32 = 860.;
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: f32 = 3_600_000.;
 pub(crate) const SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
@@ -851,8 +853,8 @@ impl CalendarView {
             .items_center()
             .gap(px(10.))
             .window_control_area(WindowControlArea::Drag)
-            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(month_title(self.week_start)))
-            .child(div().text_size(px(12.)).text_color(t.text3).child(range_title(self.week_start)))
+            .child(div().flex_none().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(month_title(self.week_start)))
+            .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text3).child(range_title(self.week_start)))
             .child(div().flex_1())
             .when(self.linking, |d| d.child(Spinner::new().small().color(t.text3)))
             .when(!errors.is_empty(), |d| {
@@ -1138,6 +1140,9 @@ impl CalendarView {
                 window.request_animation_frame();
             }
         }
+        let viewport = crate::zoom::unscale(window.viewport_size().width.to_f64() as f32);
+        let sidebar = if self.model.read(cx).sidebar_hidden { 0. } else { crate::workspace::SIDEBAR_WIDTH };
+        let wide = viewport - sidebar >= AGENDA_MIN_VIEW;
         div()
             .size_full()
             .flex()
@@ -1162,7 +1167,7 @@ impl CalendarView {
                             .child(self.render_grid(t)),
                     ),
             )
-            .child(self.render_agenda(t, cx))
+            .when(wide, |d| d.child(self.render_agenda(t, cx)))
             .into_any_element()
     }
 }

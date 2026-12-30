@@ -491,7 +491,8 @@ impl Store {
                     conversation: conversation_row(r)?,
                     account_label: r.get("account_label")?,
                     account_color_hex: r.get("account_color")?,
-                    preview: one_line(&r.get::<_, Option<String>>("preview")?.unwrap_or_default()),
+                    // The quoted message goes before the lines are joined: the line break marks its end.
+                    preview: one_line(crate::text::split_reply(&r.get::<_, Option<String>>("preview")?.unwrap_or_default()).1),
                     preview_sender: r.get::<_, Option<String>>("preview_sender")?.unwrap_or_default(),
                     last_outbound: r.get::<_, i64>("last_outbound")? != 0,
                     faces: r

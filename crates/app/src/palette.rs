@@ -281,10 +281,16 @@ impl Palette {
     }
 }
 
+/// How far below the top of the window the palette sits.
+pub const TOP: f32 = 90.;
+
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::get(cx);
         let vw = crate::zoom::unscale(window.viewport_size().width.to_f64() as f32);
+        let vh = crate::zoom::unscale(window.viewport_size().height.to_f64() as f32);
+        // The search row, the key row and a margin under the palette stay in the window.
+        let rows_max = (vh - TOP - 50. - 36. - 18.).max(48.);
         let rows: Vec<(String, String, bool)> = self
             .entries
             .iter()
@@ -357,7 +363,7 @@ impl Render for Palette {
                         .collect()
                 })
                 .track_scroll(&self.scroll)
-                .h(px((count.min(12) as f32) * 36. + 12.))
+                .h(px(((count.min(12) as f32) * 36. + 12.).min(rows_max)))
                 .py(px(6.)),
             )
             .child(

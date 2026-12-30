@@ -116,7 +116,7 @@ const ROW_HEIGHT: f32 = 53.0;
 /// The gap between the window edge and the content panel.
 const PANEL_INSET: f32 = 8.;
 /// The sidebar's width, its right padding included.
-const SIDEBAR_WIDTH: f32 = 240.;
+pub(crate) const SIDEBAR_WIDTH: f32 = 240.;
 /// The height of the list and thread headers.
 const HEADER_HEIGHT: f32 = 48.;
 /// The widest the thread and composer column grows.
@@ -934,7 +934,7 @@ impl Render for Workspace {
                         .on_click(cx.listener(|this, _, w, cx| this.close_palette(w, cx)))
                         .flex()
                         .justify_center()
-                        .pt(px(90.))
+                        .pt(px(crate::palette::TOP))
                         .child(div().id("palette-wrap").on_click(|_, _, cx| cx.stop_propagation()).child(p)),
                 )
             })
@@ -1221,8 +1221,8 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.open_calendar(cx))),
             )
+            // It fills the space down to the accounts row, and scrolls when it needs more.
             .child(crate::assistant::sidebar_history(&self.model, t, cx))
-            .child(div().flex_1().min_h_0())
             .child({
                 // One row for every account: the dots, then what the feed is filtered to.
                 let current = account_filter.as_ref().and_then(|id| accounts.iter().find(|a| &a.0 == id));
@@ -1451,7 +1451,7 @@ impl Workspace {
     }
 
     /// A quiet strip of view keys under the list, so the keys are learnt by looking.
-    fn render_list_footer(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_list_footer(&self, t: &Theme, width: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         use crate::keymap::ShortcutAction as S;
         let keys = cx.try_global::<crate::keymap::KeyBindings>()?;
         let item = |a: S, label: &'static str| {
@@ -1474,7 +1474,8 @@ impl Workspace {
                 .children(item(S::Chats, "Chats"))
                 .children(item(S::Mail, "Mail"))
                 .child(div().flex_1())
-                .children(item(S::ChatSwitcher, "jump")),
+                // The narrowest list has no room for a fourth key.
+                .when(width >= 330., |d| d.children(item(S::ChatSwitcher, "jump"))),
         )
     }
 
@@ -1564,7 +1565,7 @@ impl Workspace {
             } else {
                 self.conversations.clone().cached(StyleRefinement::default().flex_1().min_h_0().w_full()).into_any_element()
             })
-            .children(self.render_list_footer(t, cx))
+            .children(self.render_list_footer(t, width, cx))
     }
 
     fn render_thread(&self, t: &Theme, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1720,7 +1721,7 @@ impl Workspace {
                     .child(crate::assistant::suggestion_bar(&self.model, &self.composer, t, cx))
                     .children(self.reply_banner(t, cx))
                     .children(self.attachment_tray(t, cx))
-                    .child(self.composer_card(t, cx)),
+                    .child(self.composer_card(t, width, cx)),
             )
             .into_any_element()
     }
@@ -1728,7 +1729,8 @@ impl Workspace {
     /// The composer card: the text on top, and a toolbar row under it with attach (and,
     /// in chats, emoji and mention), the sending account, the key hints and a round send
     /// button on the right.
-    fn composer_card(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `width` is the thread pane's: a narrow pane drops the hints, so Send always fits.
+    fn composer_card(&self, t: &Theme, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
         let conv = m.selected_conversation();
         let email = conv.is_some_and(|c| c.kind == AccountKind::Email);
@@ -1737,7 +1739,12 @@ impl Workspace {
             (info.name.clone(), hex(&info.color))
         });
         let chat = !email && conv.is_some_and(|c| !crate::companion::is_companion(&c.account_id));
-        let hint = if email { "↵ to send" } else if chat { "@ to mention · : for emoji · ↵ to send" } else { "↵ to send" };
+        let hint = match (email, chat) {
+            (true, _) if width < 520. => None,
+            (_, true) if width < 460. => (width >= 340.).then_some("↵ to send"),
+            (_, true) => Some("@ to mention · : for emoji · ↵ to send"),
+            _ => Some("↵ to send"),
+        };
         let has_text = !self.composer.read(cx).value().trim().is_empty() || !m.attachments.is_empty();
         // Email offers Reply (sender only) and Reply All (everyone on the newest mail).
         let reply_modes = (email && m.can_reply_all()).then_some(m.reply_all);
@@ -1799,15 +1806,15 @@ impl Workspace {
                     })
                     .children(via.filter(|_| email).map(|(name, color)| {
                         div()
-                            .flex_none()
+                            .min_w_0()
                             .ml(px(4.))
                             .flex()
                             .items_center()
                             .gap(px(6.))
                             .text_size(px(12.))
                             .text_color(t.text3)
-                            .child(div().size(px(8.)).rounded_full().bg(color))
-                            .child(name)
+                            .child(div().flex_none().size(px(8.)).rounded_full().bg(color))
+                            .child(div().min_w_0().truncate().child(name))
                     }))
                     .children(reply_modes.map(|all| {
                         div()
@@ -1820,7 +1827,7 @@ impl Workspace {
                             .child(mode_chip("reply-all", "Reply All", "Reply to the sender and everyone on the mail", all, true))
                     }))
                     .child(div().flex_1())
-                    .child(div().flex_none().mr(px(8.)).text_size(px(11.5)).text_color(t.text4).child(hint))
+                    .children(hint.map(|h| div().flex_none().mr(px(8.)).text_size(px(11.5)).text_color(t.text4).child(h)))
                     .child(
                         crate::components::with_a11y(div().id("send"), t, "Send")
                             .flex_none()
@@ -2667,12 +2674,7 @@ fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Mo
     let info = SourceInfo::of_item(item);
     let unread = c.unread_count > 0;
     let body = text::plain(&item.preview);
-    let (_, preview) = text::split_reply(&body);
-    let preview = if item.preview_sender.is_empty() {
-        preview.to_string()
-    } else {
-        format!("{}: {preview}", crate::format::display_name(&item.preview_sender))
-    };
+    let preview = format::preview_line(&item.preview_sender, item.last_outbound, &info.title, &body);
     let id = c.id.clone();
     let spoken = crate::components::row_label(&info.title, usize::try_from(c.unread_count).unwrap_or(0));
     list_slot(
@@ -2715,7 +2717,7 @@ fn conversation_row(t: &Theme, item: &FeedItem, selected: bool, model: Entity<Mo
                                     .text_color(if unread || selected { t.text } else { t.text2 })
                                     .child(info.title.clone()),
                             )
-                            .when(info.name != info.title, |d| d.child(div().flex_none().text_size(px(11.)).text_color(t.text4).child(info.name.clone())))
+                            .when(info.name != info.title, |d| d.child(div().flex_none().max_w(px(110.)).truncate().text_size(px(11.)).text_color(t.text4).child(info.name.clone())))
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(11.5)).text_color(t.text4).child(format::inbox_label(c.last_activity))),
                     )
@@ -2759,6 +2761,7 @@ fn list_slot(row: impl IntoElement) -> Div {
 fn search_row(t: &Theme, h: &birdsong_core::SearchHit, selected: bool, model: Entity<Model>) -> impl IntoElement {
     let id = h.message.conversation_id.clone();
     let title = h.conversation_title.rsplit(" · ").next().unwrap_or(&h.conversation_title).to_string();
+    let title_of_hit = title.clone();
     list_slot(
         div()
             .id(SharedString::from(format!("hit-{}", h.message.id)))
@@ -2781,13 +2784,13 @@ fn search_row(t: &Theme, h: &birdsong_core::SearchHit, selected: bool, model: En
                     .flex()
                     .gap(px(6.))
                     .child(div().flex_1().truncate().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().text_size(px(11.5)).text_color(t.text4).child(format::inbox_label(h.message.sent_at))),
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text4).child(format::inbox_label(h.message.sent_at))),
             )
             .child(
                 div()
                     .truncate()
                     .text_color(t.text3)
-                    .child(format!("{}: {}", crate::format::display_name(&h.message.sender_name), crate::bubble::snippet(&h.message.body, 300))),
+                    .child(format::preview_line(&h.message.sender_name, h.message.outbound, &title_of_hit, &crate::bubble::snippet(&h.message.body, 300))),
             ),
     )
 }

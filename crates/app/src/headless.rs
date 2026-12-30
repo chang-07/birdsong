@@ -58,6 +58,116 @@ impl Stage {
         image.save(self.out.join(format!("{name}.png"))).unwrap();
     }
 
+    fn model<R>(&mut self, f: impl FnOnce(&mut Model, &mut Context<Model>) -> R) -> R {
+        let model = self.model.clone();
+        self.cx.update(|cx| model.update(cx, f))
+    }
+
+    fn select_first(&mut self) {
+        self.settle();
+        self.model(|m, cx| {
+            if let Some(id) = m.items.first().map(|i| i.conversation.id.clone()) {
+                m.select(&id, cx);
+            }
+        });
+    }
+
+    /// Every page once, with a long assistant history and an awkward group chat.
+    fn pages(&mut self, ws: &Entity<Workspace>) {
+        use crate::settings::Section;
+        use crate::views::View;
+        self.theme(Theme::dark());
+        self.model(|m, cx| {
+            let a = m.assistant.clone();
+            a.update(cx, |a, _| a.seed_history());
+        });
+        for v in View::ALL {
+            self.model(|m, cx| m.show_view(v, cx));
+            self.select_first();
+            self.shot(&format!("page-{}", v.name().to_lowercase()));
+        }
+        self.model(|m, cx| m.show_view(View::Chats, cx));
+        self.settle();
+        self.model(|m, cx| {
+            if let Some(id) = m.items.iter().find(|i| i.conversation.participants.len() > 2).map(|i| i.conversation.id.clone()) {
+                m.select(&id, cx);
+            }
+        });
+        self.shot("page-group");
+        let model = self.model.clone();
+        self.cx.update(|cx| crate::assistant::seed_summary(&model, cx));
+        self.shot("page-summary");
+        for (name, q) in [("search", "the"), ("search-empty", "zzqx")] {
+            self.model(|m, cx| m.set_search(q.into(), cx));
+            self.shot(&format!("page-{name}"));
+        }
+        self.model(|m, cx| {
+            m.set_search(String::new(), cx);
+            m.set_filter(birdsong_core::FeedFilter::Archived, cx);
+        });
+        self.shot("page-archive");
+        self.model(|m, cx| m.show_view(View::Chats, cx));
+        self.settle();
+        self.model(|m, cx| {
+            if let Some(c) = m.items.first().map(|i| i.conversation.clone()) {
+                let _ = m.engine.store.enqueue_draft(&birdsong_core::outbox::Draft {
+                    account_id: c.account_id.clone(),
+                    conversation_id: c.id.clone(),
+                    conversation_external_id: c.external_id.clone(),
+                    conversation_title: c.title.clone(),
+                    network: None,
+                    body: "Sounds good, I can do Thursday after 3. ".repeat(6),
+                    created_by: "agent".into(),
+                    envelope: None,
+                });
+            }
+            m.outbox_open = true;
+            m.load_outbox(cx);
+        });
+        self.shot("page-drafts");
+        self.model(|m, cx| {
+            m.outbox_open = false;
+            cx.notify();
+        });
+        let w = ws.clone();
+        self.cx.update(|cx| w.update(cx, |w, cx| w.open_calendar(cx)));
+        self.shot("page-calendar");
+        self.cx.update(|cx| crate::assistant::new_ask(&model, cx));
+        self.shot("page-ask");
+        self.cx.update(|cx| crate::assistant::seed_preview(&model, cx));
+        self.shot("page-ask-answer");
+        self.model(|m, cx| m.show_view(View::Chats, cx));
+        self.select_first();
+        self.cx.update_window(self.window, |_, win, cx| w.update(cx, |w, cx| w.toggle_palette_for_snapshot(win, cx))).unwrap();
+        self.shot("page-palette");
+        self.cx.update_window(self.window, |_, win, cx| w.update(cx, |w, cx| w.toggle_palette_for_snapshot(win, cx))).unwrap();
+        for (name, section) in
+            [("general", Section::General), ("appearance", Section::Appearance), ("privacy", Section::Privacy), ("assistant", Section::Assistant)]
+        {
+            let m = model.clone();
+            self.cx.update(|cx| crate::settings::open(m, section, cx));
+            self.shot(&format!("page-settings-{name}"));
+        }
+        self.cx.update(crate::settings::close);
+        self.cx.update(crate::shortcuts::open);
+        self.shot("page-shortcuts");
+        self.cx.update(crate::shortcuts::close);
+        self.model(|m, cx| {
+            m.sidebar_hidden = true;
+            cx.notify();
+        });
+        self.shot("page-no-sidebar");
+        self.model(|m, cx| {
+            m.sidebar_hidden = false;
+            cx.notify();
+        });
+        self.ui(|a, w, cx| a.open_setup(None, w, cx));
+        self.shot("page-add-account");
+        self.ui(|a, w, cx| {
+            a.dismiss(w, cx);
+        });
+    }
+
     fn theme(&mut self, theme: Theme) {
         self.cx.update_window(self.window, |_, w, cx| crate::apply_theme(theme, w, cx)).unwrap();
     }
@@ -69,6 +179,8 @@ fn render_scenes() {
     let out: PathBuf = std::env::var("BIRDSONG_SNAPSHOT_DIR").unwrap().into();
     // Without its own data dir this would open the real one.
     assert!(std::env::var_os("BIRDSONG_HOME").is_some(), "set BIRDSONG_HOME to a throwaway folder");
+    let width: f32 = std::env::var("BIRDSONG_SNAPSHOT_WIDTH").ok().and_then(|h| h.parse().ok()).unwrap_or(1280.);
+    let zoom: Option<f32> = std::env::var("BIRDSONG_SNAPSHOT_ZOOM").ok().and_then(|h| h.parse().ok());
     let height: f32 = std::env::var("BIRDSONG_SNAPSHOT_HEIGHT").ok().and_then(|h| h.parse().ok()).unwrap_or(820.);
 
     let rt = birdsong_core::runtime::build("birdsong-headless").unwrap();
@@ -99,7 +211,7 @@ fn render_scenes() {
     });
     let mut workspace = None;
     let window = cx
-        .open_window(size(px(1280.), px(height)), |window, cx| {
+        .open_window(size(gpui_kit::px(width), gpui_kit::px(height)), |window, cx| {
             crate::appearance::apply(window, cx);
             let view = cx.new(|cx| Workspace::new(model.clone(), window, cx));
             workspace = Some(view.clone());
@@ -109,6 +221,11 @@ fn render_scenes() {
     let workspace = workspace.unwrap();
     let ui = cx.update(|cx| workspace.read(cx).accounts.clone());
     let mut s = Stage { cx, window: window.into(), model, ui, out };
+
+    if let Some(z) = zoom {
+        s.cx.update(|cx| crate::zoom::choose(z, cx));
+    }
+    s.pages(&workspace);
 
     for (mode, theme) in [("dark", Theme::dark()), ("light", Theme::light())] {
         s.theme(theme);

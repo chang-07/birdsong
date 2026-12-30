@@ -241,7 +241,10 @@ fn paint_moonlight(window: &mut Window, bounds: Bounds<Pixels>, theme: &Theme, s
         }
     }
     let r = (h * 0.085).clamp(20., 58.);
-    let moon = at(bounds, MOON.0, MOON.1);
+    // On a narrow page the moon moves right, so it stays clear of the greeting.
+    let w = bounds.size.width.to_f64() as f32;
+    let x = (MOON.0 * w).max(w / 2. + 175. * crate::zoom::factor() + r).min(w - r - 12.);
+    let moon = at(bounds, x / w.max(1.), MOON.1);
     let lively = sky.energy as f32;
     glow(window, moon, r * 4.5 * (1. + lively * 0.08), p.glow);
     disc(window, moon, r, linear_gradient(135., linear_color_stop(p.moon_light, 0.2), linear_color_stop(p.moon_dark, 1.)));

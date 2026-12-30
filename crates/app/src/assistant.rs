@@ -535,6 +535,22 @@ pub fn about_prompt(title: &str, external_id: &str, question: &str) -> String {
     format!("About my conversation {title} (chat id {external_id}): {question}")
 }
 
+/// What the sidebar calls a session. Prompts the app writes itself hold a chat id, so
+/// those show the chat's name instead of the prompt.
+pub fn session_title(s: &Session) -> String {
+    let prompt = s.turns.iter().find(|t| t.role == Role::User).map_or(s.title.as_str(), |t| t.text.as_str());
+    let named = if let Some(rest) = prompt.strip_prefix("Read the chat with id ") {
+        rest.split_once(" (")
+            .and_then(|(_, r)| r.split_once(") and draft"))
+            .map(|(title, _)| format!("Reply to {}", title.rsplit(" · ").next().unwrap_or(title)))
+    } else if let Some(rest) = prompt.strip_prefix("About my conversation ") {
+        rest.split_once(" (chat id ").and_then(|(title, r)| r.split_once("): ").map(|(_, question)| format!("{title}: {question}")))
+    } else {
+        None
+    };
+    named.unwrap_or_else(|| s.title.clone()).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn decode_history(data: &[u8]) -> Vec<Session> {
     serde_json::from_slice(data).unwrap_or_default()
 }
@@ -895,6 +911,27 @@ impl Assistant {
             self.scopes.insert(scope);
         }
         cx.notify();
+    }
+
+    #[cfg(all(test, feature = "snapshot"))]
+    pub fn seed_history(&mut self) {
+        let prompts = [
+            "wtf is jacobs address again, the one he sent last week".to_string(),
+            "Read the chat with id !wfNabc:example.org (Instagram · Hannah) and draft one short reply in my voice with draft_message.".into(),
+            about_prompt("Weekend plan", "!Zabc:example.org", "who is in?"),
+        ];
+        self.history = (0..24)
+            .map(|i| {
+                let prompt = prompts.get(i % 3).cloned().unwrap_or_default();
+                Session {
+                    id: format!("seed-{i}"),
+                    title: prompt.chars().take(80).collect(),
+                    updated_at: Utc::now() - chrono::Duration::days(i as i64 * 2),
+                    session_id: None,
+                    turns: vec![Turn::new(Role::User, &prompt)],
+                }
+            })
+            .collect();
     }
 
     #[cfg(feature = "snapshot")]
@@ -1478,7 +1515,7 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
             g.1.push(s);
         }
     }
-    let mut col = div().id("assistant-history").flex().flex_col().max_h(px(280.)).overflow_y_scroll();
+    let mut col = div().id("assistant-history").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
     for (label, sessions) in groups.into_iter().filter(|g| !g.1.is_empty()) {
         col = col.child(
             div().h(px(26.)).mt(px(14.)).flex_none().px(px(8.)).flex().items_center().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text4).child(label),
@@ -1491,6 +1528,7 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
                 div()
                     .id(group.clone())
                     .group(group.clone())
+                    .relative()
                     .h(px(28.))
                     .flex_none()
                     .px(px(8.))
@@ -1502,10 +1540,20 @@ pub fn sidebar_history(model: &Entity<Model>, t: &Theme, cx: &App) -> AnyElement
                     .when(!on, |d| d.hover(|s| s.bg(t.nav_hover)))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| open_session(&open_m, &open_id, cx))
-                    .child(div().flex_1().min_w_0().truncate().text_color(if on { t.text } else { t.text2 }).child(s.title.clone()))
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text4).child(short_time(s.updated_at)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(if on { t.text } else { t.text2 }).child(session_title(s)))
+                    // Delete takes the time's place while the row is hovered.
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.5))
+                            .text_color(t.text4)
+                            .group_hover(group.clone(), |s| s.invisible())
+                            .child(short_time(s.updated_at)),
+                    )
                     .child(
                         crate::components::with_a11y(div().id(SharedString::from(format!("del-{}", s.id))), t, "Delete conversation")
+                            .absolute()
+                            .right(px(8.))
                             .text_size(px(10.))
                             .text_color(t.text2)
                             .opacity(0.)
@@ -2604,6 +2652,23 @@ not json
         assert!(!encoded.contains(r#""finishedAt":null"#));
         assert_eq!(decode_history(encoded.as_bytes()), history);
         assert!(decode_history(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn sidebar_titles_hide_the_apps_own_prompts() {
+        let session = |prompt: &str| Session {
+            id: "s".into(),
+            title: prompt.chars().take(80).collect(),
+            updated_at: Utc::now(),
+            session_id: None,
+            turns: vec![Turn::new(Role::User, prompt)],
+        };
+        let reply = "Read the chat with id !room:example.org (WhatsApp · Priya Raman) and draft one short reply in my voice with draft_message. Don't explain, just queue the draft.";
+        assert_eq!(session_title(&session(reply)), "Reply to Priya Raman");
+        assert_eq!(session_title(&session(&about_prompt("Trip (2026)", "!abc:example.org", "who is in?"))), "Trip (2026): who is in?");
+        assert_eq!(session_title(&session("What did\nI miss?")), "What did I miss?");
+        // A prompt in another shape stays as it is.
+        assert_eq!(session_title(&session("Read the chat with id 4")), "Read the chat with id 4");
     }
 
     #[test]

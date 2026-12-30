@@ -61,11 +61,38 @@ pub fn display_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A list row's second line: who wrote it, then the text. The sender is left out when
+/// the row's title already names them, or when the network gave an id and no name.
+pub fn preview_line(sender: &str, outbound: bool, title: &str, text: &str) -> String {
+    if outbound {
+        return format!("You: {text}");
+    }
+    let name = display_name(sender);
+    let name = name.trim();
+    // A Matrix id, as in "@sam:example.org": the part before the server is the readable one.
+    let name = name.strip_prefix('@').and_then(|n| n.split_once(':')).map_or(name, |(local, _)| local);
+    if name.is_empty() || name.starts_with("urn:") || name == display_name(title).trim() {
+        return text.to_string();
+    }
+    format!("{name}: {text}")
+}
+
 #[cfg(test)]
 mod tests {
     use ::core::prelude::v1::test;
 
-    use super::display_name;
+    use super::{display_name, preview_line};
+
+    #[test]
+    fn preview_names_the_sender_only_when_it_helps() {
+        assert_eq!(preview_line("me", true, "Han Han", "hurry up"), "You: hurry up");
+        assert_eq!(preview_line("@sam:beeper.com", true, "ella", "ok"), "You: ok");
+        assert_eq!(preview_line("Han Han", false, "Han Han", "Ok"), "Ok");
+        assert_eq!(preview_line("aarnav", false, "Trip", "lets see"), "aarnav: lets see");
+        assert_eq!(preview_line("@sam:beeper.com", false, "Trip", "ok"), "sam: ok");
+        assert_eq!(preview_line("urn:biz:6e67a89b", false, "Poke", "Hi"), "Hi");
+        assert_eq!(preview_line("", false, "News", "Hi"), "Hi");
+    }
 
     #[test]
     fn display_name_removes_bidi_controls() {
