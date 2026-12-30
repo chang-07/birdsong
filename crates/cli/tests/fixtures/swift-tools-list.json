@@ -38,7 +38,7 @@
    "name": "search"
   },
   {
-   "description": "Recent chats, newest first: iMessage/SMS, Telegram, Slack, Teams and Google Chat accounts set up in Birdsong, plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
+   "description": "Recent chats, newest first: iMessage/SMS, Telegram, Slack, Teams, Google Chat and Matrix accounts set up in Birdsong, plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
    "inputSchema": {
     "properties": {
      "limit": {

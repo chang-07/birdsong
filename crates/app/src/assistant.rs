@@ -30,13 +30,6 @@ use crate::avatar::avatar;
 
 actions!(assistant, [NewAsk, Summarize, SuggestReply]);
 
-pub fn on_actions<E: InteractiveElement>(el: E, model: Entity<Model>) -> E {
-    let (a, b, c) = (model.clone(), model.clone(), model);
-    el.on_action(move |_: &NewAsk, _, cx| new_ask(&a, cx))
-        .on_action(move |_: &Summarize, _, cx| toggle_summary(&b, cx))
-        .on_action(move |_: &SuggestReply, _, cx| suggest_reply(&c, cx))
-}
-
 pub const SYSTEM_PROMPT: &str = concat!(
     "You are the assistant inside Birdsong, the user's unified inbox: iMessage/SMS, WhatsApp, Instagram, Messenger, ",
     "Discord, LinkedIn and more via Beeper, plus mail and calendar. The app is Birdsong; never call it Omnibox.\n",
@@ -393,6 +386,20 @@ fn remove_transcript(sid: &str) {
     }
 }
 
+/// Why a Claude run failed. Claude prints the reason (a usage limit, an unpaid plan, a
+/// missing sign-in) on stdout, as text or as the `result` of its JSON, and often leaves
+/// stderr empty.
+fn failure(stdout: &str, stderr: &str, code: i32) -> String {
+    let out = stdout.trim();
+    let result = serde_json::from_str::<serde_json::Value>(out).ok().and_then(|v| v.get("result").and_then(|r| r.as_str()).map(str::to_string));
+    let plain = if out.starts_with(['{', '[']) { "" } else { out };
+    [result.as_deref().unwrap_or(""), stderr, plain]
+        .into_iter()
+        .map(str::trim)
+        .find(|m| !m.is_empty())
+        .map_or_else(|| format!("Claude stopped (exit {code})."), |m| m.chars().take(400).collect())
+}
+
 fn exit_code(status: ExitStatus) -> i32 {
     status.code().or_else(|| status.signal()).unwrap_or(-1)
 }
@@ -632,8 +639,7 @@ pub fn run_plain(prompt: &str) -> Result<String, String> {
     let out = output_within(command(&claude, &args), PLAIN_LIMIT)?;
     let text = out.stdout.trim().to_string();
     if !out.status.success() || text.is_empty() {
-        let msg = out.stderr.trim().to_string();
-        return Err(if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg });
+        return Err(failure(&out.stdout, &out.stderr, exit_code(out.status)));
     }
     Ok(text)
 }
@@ -646,8 +652,7 @@ pub fn run_oneshot(prompt: &str) -> Result<String, String> {
     let text = out.stdout.trim().to_string();
     let code = exit_code(out.status);
     if code != 0 || text.is_empty() {
-        let msg = out.stderr.trim().to_string();
-        return Err(if msg.is_empty() { format!("Claude stopped (exit {code}).") } else { msg });
+        return Err(failure(&out.stdout, &out.stderr, code));
     }
     Ok(text)
 }
@@ -688,10 +693,7 @@ pub fn run_turn(prompt: &str, resume: Option<&str>, system: &str, persist: bool)
         return Err("Claude Code or the Birdsong command-line tool isn't installed.".into());
     };
     let out = output_within(command(&claude, &turn_args(prompt, &cli.to_string_lossy(), resume, system, persist)), TOOLS_LIMIT)?;
-    parse_turn(&out.stdout).ok_or_else(|| {
-        let msg = out.stderr.trim().to_string();
-        if msg.is_empty() { format!("Claude stopped (exit {}).", exit_code(out.status)) } else { msg }
-    })
+    parse_turn(&out.stdout).ok_or_else(|| failure(&out.stdout, &out.stderr, exit_code(out.status)))
 }
 
 enum RunMsg {
@@ -1110,7 +1112,7 @@ pub fn summarize(model: &Entity<Model>, cx: &mut App) {
 }
 
 pub fn toggle_summary(model: &Entity<Model>, cx: &mut App) {
-    let Some(c) = selected(model, cx) else { return };
+    let Some(c) = selected(model, cx).filter(|c| !crate::companion::is_companion(&c.account_id)) else { return };
     let a = model.read(cx).assistant.clone();
     a.update(cx, |a, cx| {
         if a.summaries.remove(&c.id).is_some() {
@@ -1122,7 +1124,7 @@ pub fn toggle_summary(model: &Entity<Model>, cx: &mut App) {
 }
 
 pub fn suggest_reply(model: &Entity<Model>, cx: &mut App) {
-    let Some(c) = selected(model, cx).filter(|c| c.kind != AccountKind::Email) else { return };
+    let Some(c) = selected(model, cx).filter(|c| c.kind != AccountKind::Email && !crate::companion::is_companion(&c.account_id)) else { return };
     let a = model.read(cx).assistant.clone();
     a.update(cx, |a, cx| {
         if a.running {
@@ -2669,6 +2671,15 @@ not json
         assert_eq!(session_title(&session("What did\nI miss?")), "What did I miss?");
         // A prompt in another shape stays as it is.
         assert_eq!(session_title(&session("Read the chat with id 4")), "Read the chat with id 4");
+    }
+
+    #[test]
+    fn a_failed_run_says_why() {
+        let unpaid = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":403,"result":"a payment is past due"}"#;
+        assert_eq!(super::failure(unpaid, "", 1), "a payment is past due");
+        assert_eq!(super::failure("You've hit your limit", "", 1), "You've hit your limit");
+        assert_eq!(super::failure("", "spawn failed\n", 1), "spawn failed");
+        assert_eq!(super::failure("{\"type\":\"x\"}", "", 2), "Claude stopped (exit 2).");
     }
 
     #[test]

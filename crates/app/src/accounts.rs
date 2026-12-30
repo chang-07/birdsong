@@ -265,6 +265,11 @@ impl AccountsUi {
         self.onboarding.is_some() || self.accounts_open || self.setup.is_some() || self.keys.is_some()
     }
 
+    /// Puts focus back on the sheet, so typing does not reach the page behind it.
+    pub fn refocus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
     pub fn open_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.accounts_open = true;
         window.focus(&self.focus, cx);
@@ -362,6 +367,8 @@ impl AccountsUi {
     }
 
     pub fn open_setup(&mut self, choice: Option<Choice>, window: &mut Window, cx: &mut Context<Self>) {
+        // Some forms start without a text field. Without this, typing went to the chat behind.
+        window.focus(&self.focus, cx);
         let rt = self.model.read(cx).engine.runtime().clone();
         let count = self.book.accounts().len();
         let setup = cx.new(|cx| Setup::new(rt, choice, count, window, cx));
@@ -374,6 +381,7 @@ impl AccountsUi {
     }
 
     pub fn open_keys(&mut self, account: AccountConfig, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
         let engine = self.model.read(cx).engine.clone();
         let keys = cx.new(|cx| KeyImport::new(engine, account, window, cx));
         self._subs.push(cx.subscribe_in(&keys, window, |this, _, ev: &KeyEvent, window, cx| match ev {

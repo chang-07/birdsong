@@ -91,7 +91,7 @@ fn default_tools() -> Vec<Value> {
         ),
         tool(
             "list_chats",
-            "Recent chats, newest first: iMessage/SMS, Telegram, Slack, Teams and Google Chat accounts set up in Birdsong, plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
+            "Recent chats, newest first: iMessage/SMS, Telegram, Slack, Teams, Google Chat and Matrix accounts set up in Birdsong, plus WhatsApp, Instagram, Messenger, Discord, LinkedIn, Signal… via Beeper. Each row: unread count, network, title, last activity, id, and the last message. Use query to find a chat by name.",
             json!({
                 "query": prop("string", "Chat or person name, fuzzy and case-insensitive.", json!({})),
                 "unread_only": prop("boolean", "Only chats with unread messages.", json!({"default": false})),

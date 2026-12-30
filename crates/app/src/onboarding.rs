@@ -255,8 +255,8 @@ impl Onboarding {
     fn finish(&self, t: &Theme, cx: &mut Context<AccountsUi>) -> impl IntoElement + use<> {
         let claude = if self.claude_ready {
             (
-                "Assistant ready",
-                "Birdsong runs Claude Code with your sign-in to summarize and draft replies. When you use it, the text of the messages it reads is sent to Anthropic. Automatic drafting is off until you turn it on; Birdsong's check-in texts also use it.",
+                "Claude Code is installed",
+                "Birdsong uses it, with your sign-in, to summarize and draft replies. When you use it, the text of the messages it reads is sent to Anthropic. Automatic drafting is off until you turn it on; Birdsong's check-in texts also use it.",
             )
         } else {
             (

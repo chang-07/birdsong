@@ -91,8 +91,12 @@ fn actions(m: &Model, cx: &App) -> Vec<Entry> {
         && let Some(c) = m.selected_conversation()
     {
         let name = m.items.iter().find(|i| i.conversation.id == c.id).map_or(c.title.clone(), |i| SourceInfo::of_item(i).title);
-        out.push(e(format!("Summarize {name}"), hint(cx, S::Summarize), Command::Summarize));
-        if c.kind != AccountKind::Email {
+        // The Birdsong chat is with the assistant itself: nothing to summarize or answer.
+        let own = crate::companion::is_companion(&c.account_id);
+        if !own {
+            out.push(e(format!("Summarize {name}"), hint(cx, S::Summarize), Command::Summarize));
+        }
+        if !own && c.kind != AccountKind::Email {
             out.push(e("Suggest a reply".into(), hint(cx, S::SuggestReply), Command::SuggestReply));
         }
         out.push(e(if c.unread_count > 0 { "Mark as read" } else { "Mark as unread" }.into(), hint(cx, S::ToggleRead), Command::ToggleRead));

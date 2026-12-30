@@ -110,6 +110,43 @@ impl Stage {
         self.settle();
     }
 
+    /// The same as `click`, `key` and `write`, without waiting for the app to catch up.
+    pub fn tap(&mut self, x: f32, y: f32) {
+        let position = point(gpui_kit::px(x), gpui_kit::px(y));
+        self.input(PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }));
+        self.input(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }));
+        self.input(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() }));
+        self.cx.run_until_parked();
+    }
+
+    pub fn quick(&mut self, key: &'static str) {
+        let k = Keystroke::parse(key).unwrap();
+        self.cx
+            .update_window(self.window, |_, w, cx| {
+                w.dispatch_keystroke(k, cx);
+                w.refresh();
+                w.draw(cx).clear(cx);
+            })
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    pub fn type_fast(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = if c == ' ' { "space".to_string() } else { c.to_lowercase().to_string() };
+            let k = Keystroke { key, key_char: Some(c.to_string()), ..Default::default() };
+            self.cx.update_window(self.window, |_, w, cx| w.dispatch_keystroke(k, cx)).unwrap();
+        }
+        self.cx.run_until_parked();
+    }
+
+    pub fn scroll(&mut self, x: f32, y: f32, dy: f32) {
+        let position = point(gpui_kit::px(x), gpui_kit::px(y));
+        let delta = ScrollDelta::Pixels(point(gpui_kit::px(0.), gpui_kit::px(dy)));
+        self.input(PlatformInput::Scroll(ScrollEvent { position, delta, ..Default::default() }));
+        self.cx.run_until_parked();
+    }
+
     pub fn write(&mut self, text: &str) {
         for c in text.chars() {
             let key = if c == ' ' { "space".to_string() } else { c.to_lowercase().to_string() };
@@ -122,6 +159,15 @@ impl Stage {
     pub fn settle(&mut self) {
         for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(25));
+            self.cx.advance_clock(Duration::from_millis(100));
+            self.cx.run_until_parked();
+        }
+    }
+
+    /// A shorter `settle`, for tests that press thousands of keys.
+    pub fn step(&mut self) {
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(10));
             self.cx.advance_clock(Duration::from_millis(100));
             self.cx.run_until_parked();
         }

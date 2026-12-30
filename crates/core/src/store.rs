@@ -467,7 +467,7 @@ impl Store {
         let sql = format!(
             "SELECT c.*, a.label AS account_label, a.color AS account_color,
                (SELECT COUNT(*) FROM messages u WHERE u.conversation_id = c.id AND u.read = 0) AS unread_count,
-               substr(l.body, 1, 600) AS preview, l.sender_name AS preview_sender,
+               substr(l.body, 1, CASE WHEN c.kind = 'email' THEN 4000 ELSE 600 END) AS preview, l.sender_name AS preview_sender,
                COALESCE(l.outbound, 0) AS last_outbound,
                (SELECT json_group_array(json_array(f.sender_handle, f.sender_name)) FROM (
                   SELECT sender_handle, sender_name, MAX(sent_at) AS at FROM (
@@ -487,12 +487,19 @@ impl Store {
         self.read(|c| {
             let mut s = c.prepare_cached(&sql)?;
             let rows = s.query_map(params_from_iter(values), |r| {
+                let conversation = conversation_row(r)?;
+                let body = r.get::<_, Option<String>>("preview")?.unwrap_or_default();
+                // The quoted message goes before the lines are joined: the line break marks its end.
+                let preview = if conversation.kind == AccountKind::Email {
+                    one_line(&crate::text::tidy_mail(&body))
+                } else {
+                    one_line(crate::text::split_reply(&body).1)
+                };
                 Ok(FeedItem {
-                    conversation: conversation_row(r)?,
+                    conversation,
                     account_label: r.get("account_label")?,
                     account_color_hex: r.get("account_color")?,
-                    // The quoted message goes before the lines are joined: the line break marks its end.
-                    preview: one_line(crate::text::split_reply(&r.get::<_, Option<String>>("preview")?.unwrap_or_default()).1),
+                    preview,
                     preview_sender: r.get::<_, Option<String>>("preview_sender")?.unwrap_or_default(),
                     last_outbound: r.get::<_, i64>("last_outbound")? != 0,
                     faces: r

@@ -28,7 +28,7 @@ impl SourceInfo {
     /// Names come from other people, so bidi control characters are removed before
     /// they are shown (see `format::display_name`).
     pub fn of(title: &str, kind: AccountKind, account_label: &str, account_color: &str) -> Self {
-        let title = &*crate::format::display_name(title);
+        let title = &*crate::format::chat_title(title);
         let account_label = &*crate::format::display_name(account_label);
         if kind == AccountKind::Email {
             return Self { name: account_label.into(), color: account_color.into(), glyph: "@", title: title.into() };
@@ -36,7 +36,7 @@ impl SourceInfo {
         if let Some((prefix, rest)) = title.split_once(" · ") {
             let p = prefix.to_lowercase();
             if let Some(n) = NETWORKS.iter().find(|n| p.starts_with(n.0)) {
-                return Self { name: n.1.into(), color: n.2.into(), glyph: n.3, title: rest.into() };
+                return Self { name: n.1.into(), color: n.2.into(), glyph: n.3, title: crate::format::chat_title(rest).into() };
             }
         }
         Self { name: account_label.into(), color: account_color.into(), glyph: "•", title: title.into() }

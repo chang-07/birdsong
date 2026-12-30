@@ -249,13 +249,7 @@ impl Workspace {
         }));
         let list_focus = cx.focus_handle();
         window.focus(&list_focus, cx);
-        let thread_list = ListState::new(0, ListAlignment::Bottom, px(800.));
-        let weak = model.downgrade();
-        thread_list.set_scroll_handler(move |ev, _, cx| {
-            if ev.visible_range.start < OLDER_MARGIN {
-                let _ = weak.update(cx, |m, cx| m.load_older(cx));
-            }
-        });
+        let thread_list = thread_list(ListAlignment::Bottom, &model);
         let auto_select = {
             let m = model.read(cx);
             !m.is_loaded() && m.selected.is_none()
@@ -302,8 +296,59 @@ impl Workspace {
     }
 
     fn restore_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accounts.read(cx).is_open() {
+            self.accounts.update(cx, |a, cx| a.refocus(window, cx));
+            return;
+        }
         let target = if self.palette.is_none() && self.model.read(cx).mode == Mode::Inbox { &self.list_focus } else { &self.focus };
         window.focus(target, cx);
+    }
+
+    /// Whether the chat page shows with nothing over it. Shortcuts that act on the selected
+    /// chat do nothing otherwise: they would change a chat the user cannot see.
+    fn reading(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        m.mode == Mode::Inbox
+            && !m.outbox_open
+            && self.palette.is_none()
+            && !self.accounts.read(cx).is_open()
+            && !crate::settings::is_open(cx)
+            && !crate::shortcuts::is_open(cx)
+            && !crate::media::viewer_open(cx)
+    }
+
+    /// Closes what covers the page before a shortcut goes to another page. False when an
+    /// account form is open: it can hold half-typed text, so the shortcut does nothing.
+    fn uncover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.accounts.read(cx).is_open() {
+            return false;
+        }
+        if crate::settings::is_open(cx) {
+            crate::settings::close(cx);
+        }
+        if crate::shortcuts::is_open(cx) {
+            crate::shortcuts::close(cx);
+        }
+        if crate::media::viewer_open(cx) {
+            crate::media::close_viewer(cx);
+        }
+        if self.palette.is_some() {
+            self.close_palette(window, cx);
+        }
+        self.model.update(cx, |m, cx| {
+            if m.outbox_open {
+                m.outbox_open = false;
+                cx.notify();
+            }
+        });
+        true
+    }
+
+    /// Runs a shortcut that goes to another page.
+    fn go(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.uncover(window, cx) {
+            self.run(cmd, window, cx);
+        }
     }
 
     fn sheet_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -574,6 +619,10 @@ impl Workspace {
         }
         let same_conv = matches!((&key, &self.thread_key), (Some(a), Some(b)) if a.0 == b.0);
         let count = key.as_ref().map_or(0, |k| k.2 + k.3);
+        // A mail thread opens at the top of its first unread mail, or of the newest.
+        let mail = m.thread.as_ref().filter(|(c, _)| c.kind == AccountKind::Email);
+        let is_mail = mail.is_some();
+        let start = mail.map(|(_, msgs)| msgs.iter().position(|x| !x.read && !x.outbound).unwrap_or(msgs.len().saturating_sub(1)));
         // How many older messages now sit in front of the ones laid out before:
         // zero when the first message is unchanged, None when the old first
         // message is gone and nothing lines up any more.
@@ -607,6 +656,18 @@ impl Workspace {
         } else {
             self.thread_list.reset(count);
             self.thread_cache.borrow_mut().clear();
+        }
+        let sent = |k: &Option<ThreadKey>| k.as_ref().map_or(0, |k| k.2 + k.3);
+        if !same_conv {
+            let alignment = if is_mail { ListAlignment::Top } else { ListAlignment::Bottom };
+            self.thread_list = thread_list(alignment, &self.model);
+            self.thread_list.reset(count);
+            if let Some(item_ix) = start.filter(|ix| *ix > 0) {
+                self.thread_list.scroll_to(ListOffset { item_ix, offset_in_item: px(0.) });
+            }
+        } else if is_mail && prepended == Some(0) && sent(&key) > sent(&self.thread_key) && key.as_ref().map(|k| k.3) > self.thread_key.as_ref().map(|k| k.3) {
+            // A reply that you send shows at the end.
+            self.thread_list.scroll_to_end();
         }
         self.thread_key = key;
         if !same_conv {
@@ -661,19 +722,9 @@ impl Workspace {
     }
 
     fn open_palette(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = &self.palette {
-            let same = open.read(cx).scope() == scope;
-            self.close_palette(window, cx);
-            if same {
-                return;
-            }
-        }
-        // Settings and the shortcuts sheet draw over the palette and keep focus; close them first.
-        if crate::settings::is_open(cx) {
-            crate::settings::close(cx);
-        }
-        if crate::shortcuts::is_open(cx) {
-            crate::shortcuts::close(cx);
+        let same = self.palette.as_ref().is_some_and(|open| open.read(cx).scope() == scope);
+        if !self.uncover(window, cx) || same {
+            return;
         }
         let model = self.model.clone();
         let palette = cx.new(|cx| Palette::new(model, scope, window, cx));
@@ -777,7 +828,9 @@ impl Workspace {
         if next == current {
             return;
         }
-        self.model.update(cx, |m, _| m.outbox_open = false);
+        if !self.uncover(window, cx) {
+            return;
+        }
         match next {
             "new" => self.run(Command::NewAsk, window, cx),
             "chats" => self.run(Command::View(View::Chats), window, cx),
@@ -806,17 +859,41 @@ impl Workspace {
             } else if m.error.is_some() {
                 m.error = None;
             } else {
-                return !m.is_searching();
+                return false;
             }
             cx.notify();
             true
         });
-        if !handled {
+        if !handled && (self.search_open || self.model.read(cx).is_searching()) {
             self.search_open = false;
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.model.update(cx, |m, cx| m.set_search(String::new(), cx));
         }
         self.restore_focus(window, cx);
+    }
+}
+
+/// What the window shows, for the windowless tests.
+#[cfg(all(test, feature = "snapshot"))]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub palette: Option<Scope>,
+    pub search_open: bool,
+    pub search: String,
+    pub composer: String,
+    pub focus: Vec<String>,
+}
+
+#[cfg(all(test, feature = "snapshot"))]
+impl Workspace {
+    pub fn shown(&self, window: &Window, cx: &App) -> Shown {
+        Shown {
+            palette: self.palette.as_ref().map(|p| p.read(cx).scope()),
+            search_open: self.search_open,
+            search: self.search.read(cx).value().to_string(),
+            composer: self.composer.read(cx).value().to_string(),
+            focus: window.context_stack().iter().filter_map(|c| c.primary().map(|e| e.key.to_string())).collect(),
+        }
     }
 }
 
@@ -831,6 +908,18 @@ impl Workspace {
         self.thread_list.scroll_by(dy);
         cx.notify();
     }
+}
+
+/// Chats sit at the bottom, like in every chat app. Mail reads from its top.
+fn thread_list(alignment: ListAlignment, model: &Entity<Model>) -> ListState {
+    let list = ListState::new(0, alignment, px(800.));
+    let weak = model.downgrade();
+    list.set_scroll_handler(move |ev, _, cx| {
+        if ev.visible_range.start < OLDER_MARGIN {
+            let _ = weak.update(cx, |m, cx| m.load_older(cx));
+        }
+    });
+    list
 }
 
 /// A free file name for a pasted image. Two images pasted in the same second
@@ -875,34 +964,53 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenPalette, w, cx| this.open_palette(Scope::All, w, cx)))
             .on_action(cx.listener(|this, _: &ChatSwitcher, w, cx| this.open_palette(Scope::Chats, w, cx)))
             .on_action(cx.listener(|this, _: &AgentSwitcher, w, cx| this.open_palette(Scope::Agent, w, cx)))
-            .on_action(cx.listener(|this, _: &FocusSearch, w, cx| this.run(Command::Search, w, cx)))
-            .on_action(cx.listener(|this, _: &NextChat, _, cx| this.step_chat(1, true, cx)))
-            .on_action(cx.listener(|this, _: &OpenNextChat, _, cx| this.step_chat(1, false, cx)))
-            .on_action(cx.listener(|this, _: &OpenPrevChat, _, cx| this.step_chat(-1, false, cx)))
-            .on_action(cx.listener(|this, _: &PrevChat, _, cx| this.step_chat(-1, true, cx)))
-            .on_action(cx.listener(|this, _: &Archive, _, cx| this.archive(cx)))
-            .on_action(cx.listener(|this, _: &ToggleRead, _, cx| this.model.update(cx, |m, cx| m.toggle_read(cx))))
-            .on_action(cx.listener(|this, _: &Mute, _, cx| this.model.update(cx, |m, cx| m.toggle_muted(cx))))
-            .on_action(cx.listener(|this, _: &Reply, w, cx| this.composer.update(cx, |s, cx| s.focus(w, cx))))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.run(Command::ToggleSidebar, w, cx)))
-            .on_action(cx.listener(|this, _: &OpenApprovals, w, cx| this.run(Command::Approvals, w, cx)))
-            .on_action(cx.listener(|this, _: &GoInbox, w, cx| this.run(Command::View(View::Inbox), w, cx)))
-            .on_action(cx.listener(|this, _: &GoChats, w, cx| this.run(Command::View(View::Chats), w, cx)))
-            .on_action(cx.listener(|this, _: &GoMail, w, cx| this.run(Command::View(View::Mail), w, cx)))
-            .on_action(cx.listener(|this, _: &ShowArchived, w, cx| this.run(Command::Filter(FeedFilter::Archived), w, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, w, cx| this.go(Command::Search, w, cx)))
+            .on_action(cx.listener(|this, _: &NextChat, _, cx| if this.reading(cx) { this.step_chat(1, true, cx) }))
+            .on_action(cx.listener(|this, _: &OpenNextChat, _, cx| if this.reading(cx) { this.step_chat(1, false, cx) }))
+            .on_action(cx.listener(|this, _: &OpenPrevChat, _, cx| if this.reading(cx) { this.step_chat(-1, false, cx) }))
+            .on_action(cx.listener(|this, _: &PrevChat, _, cx| if this.reading(cx) { this.step_chat(-1, true, cx) }))
+            .on_action(cx.listener(|this, _: &Archive, _, cx| if this.reading(cx) { this.archive(cx) }))
+            .on_action(cx.listener(|this, _: &ToggleRead, _, cx| if this.reading(cx) { this.model.update(cx, |m, cx| m.toggle_read(cx)) }))
+            .on_action(cx.listener(|this, _: &Mute, _, cx| if this.reading(cx) { this.model.update(cx, |m, cx| m.toggle_muted(cx)) }))
+            .on_action(cx.listener(|this, _: &Reply, w, cx| if this.reading(cx) { this.composer.update(cx, |s, cx| s.focus(w, cx)) }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.go(Command::ToggleSidebar, w, cx)))
+            .on_action(cx.listener(|this, _: &OpenApprovals, w, cx| this.go(Command::Approvals, w, cx)))
+            .on_action(cx.listener(|this, _: &GoInbox, w, cx| this.go(Command::View(View::Inbox), w, cx)))
+            .on_action(cx.listener(|this, _: &GoChats, w, cx| this.go(Command::View(View::Chats), w, cx)))
+            .on_action(cx.listener(|this, _: &GoMail, w, cx| this.go(Command::View(View::Mail), w, cx)))
+            .on_action(cx.listener(|this, _: &ShowArchived, w, cx| this.go(Command::Filter(FeedFilter::Archived), w, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
-            .on_action(cx.listener(|this, _: &GoCalendar, _, cx| this.open_calendar(cx)))
+            .on_action(cx.listener(|this, _: &GoCalendar, w, cx| this.go(Command::Calendar, w, cx)))
             .on_action(cx.listener(|this, _: &crate::keymap::NextSection, w, cx| this.cycle_section(1, w, cx)))
             .on_action(cx.listener(|this, _: &crate::keymap::PrevSection, w, cx| this.cycle_section(-1, w, cx)))
-            .map(|d| crate::assistant::on_actions(d, self.model.clone()))
-            .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.accounts.update(cx, |a, cx| a.open_accounts(w, cx))))
-            .on_action(cx.listener(|this, _: &crate::settings::OpenSettings, w, cx| {
-                if this.palette.is_some() {
-                    this.close_palette(w, cx);
+            .on_action(cx.listener(|this, _: &crate::assistant::NewAsk, w, cx| this.go(Command::NewAsk, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::assistant::Summarize, w, cx| if this.reading(cx) { this.run(Command::Summarize, w, cx) }))
+            .on_action(cx.listener(|this, _: &crate::assistant::SuggestReply, w, cx| if this.reading(cx) { this.run(Command::SuggestReply, w, cx) }))
+            .on_action(cx.listener(|this, _: &crate::keymap::GoAssistant, w, cx| {
+                if this.uncover(w, cx) {
+                    this.model.update(cx, |m, cx| {
+                        m.mode = Mode::Assistant;
+                        cx.notify();
+                    });
                 }
-                crate::settings::open(this.model.clone(), crate::settings::Section::General, cx);
             }))
-            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| this.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::WELCOME, w, cx))))
+            .on_action(cx.listener(|this, _: &OpenAccounts, w, cx| this.go(Command::Accounts, w, cx)))
+            .on_action(cx.listener(|this, _: &crate::settings::OpenSettings, w, cx| {
+                if this.uncover(w, cx) {
+                    crate::settings::open(this.model.clone(), crate::settings::Section::General, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::keymap::ShowShortcuts, w, cx| {
+                let open = crate::shortcuts::is_open(cx);
+                if this.uncover(w, cx) && !open {
+                    crate::shortcuts::open(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowOnboarding, w, cx| {
+                if this.uncover(w, cx) {
+                    this.accounts.update(cx, |a, cx| a.show_onboarding(crate::onboarding::WELCOME, w, cx));
+                }
+            }))
             .when(!sidebar_hidden, |d| d.child(self.render_sidebar(&t, cx)))
             // The content sits on one inset panel; the window around it is the sidebar color.
             .child(
@@ -927,6 +1035,7 @@ impl Render for Workspace {
                         .id("scrim")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(t.scrim)
                         .on_click(cx.listener(|this, _, w, cx| this.close_palette(w, cx)))
                         .flex()
@@ -1951,7 +2060,7 @@ impl Workspace {
     fn reply_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let m = self.model.read(cx);
         let r = m.reply_to.as_ref()?;
-        let who = if r.outbound { "yourself".to_string() } else { crate::format::display_name(&r.sender_name).into_owned() };
+        let who = if r.outbound { "yourself".to_string() } else { crate::format::sender_name(&r.sender_name) };
         let (_, rest) = text::split_reply(&r.body);
         let snippet = text::plain(rest).replace('\n', " ");
         let snippet = if snippet.is_empty() && !r.attachments.is_empty() { "Attachment".to_string() } else { snippet };
@@ -2425,6 +2534,7 @@ impl Workspace {
             .id("outbox-scrim")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(t.scrim)
             .flex()
             .justify_center()
@@ -2973,7 +3083,7 @@ fn chat_bubble(
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(sender_tint(&msg.sender_handle, t.dark).1)
-                    .child(crate::format::display_name(&msg.sender_name).into_owned()),
+                    .child(crate::format::sender_name(&msg.sender_name)),
             )
         })
         .child({
@@ -3134,7 +3244,7 @@ fn email_card(t: &Theme, msg: &Message, body: SharedString, first: bool, last: b
                                         .flex()
                                         .gap(px(5.))
                                         .min_w_0()
-                                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(crate::format::display_name(&msg.sender_name).into_owned()))
+                                        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(crate::format::sender_name(&msg.sender_name)))
                                         .child(div().min_w_0().truncate().text_color(t.text3).child(crate::format::display_name(&msg.sender_handle).into_owned())),
                                 )
                                 .child(div().text_size(px(11.5)).text_color(t.text3).truncate().child(format::full(msg.sent_at))),

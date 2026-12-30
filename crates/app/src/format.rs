@@ -61,17 +61,51 @@ pub fn display_name(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A sender's name as shown. For a Matrix id, as in "@sam:example.org", that is the part
+/// before the server.
+pub fn sender_name(name: &str) -> String {
+    let name = display_name(name);
+    let name = name.trim();
+    let name = name.strip_prefix('@').and_then(|n| n.split_once(':')).map_or(name, |(local, _)| local);
+    named_id(name).unwrap_or_else(|| name.to_string())
+}
+
+/// Readable words for a network's internal id: "discordgo_8225…" is "Discord user".
+fn named_id(id: &str) -> Option<String> {
+    if id.starts_with("urn:biz:") {
+        return Some("LinkedIn page".into());
+    }
+    let (bridge, user) = id.split_once('_')?;
+    let digits = user.strip_prefix("lid-").unwrap_or(user);
+    if digits.len() < 6 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let network = match bridge.trim_end_matches("go") {
+        "discord" => "Discord",
+        "instagram" => "Instagram",
+        "facebook" | "messenger" | "meta" => "Messenger",
+        // The id is the phone number, except for a "lid".
+        "whatsapp" if digits == user => return Some(format!("+{digits}")),
+        "whatsapp" => "WhatsApp",
+        _ => return None,
+    };
+    Some(format!("{network} user"))
+}
+
+/// A conversation's title as shown. Some have no name, or only a Matrix room id.
+pub fn chat_title(title: &str) -> std::borrow::Cow<'_, str> {
+    let room_id = title.starts_with('!') && title.contains(':') && !title.contains(' ');
+    if room_id || title.trim().is_empty() { "Unnamed chat".into() } else { display_name(title) }
+}
+
 /// A list row's second line: who wrote it, then the text. The sender is left out when
 /// the row's title already names them, or when the network gave an id and no name.
 pub fn preview_line(sender: &str, outbound: bool, title: &str, text: &str) -> String {
     if outbound {
         return format!("You: {text}");
     }
-    let name = display_name(sender);
-    let name = name.trim();
-    // A Matrix id, as in "@sam:example.org": the part before the server is the readable one.
-    let name = name.strip_prefix('@').and_then(|n| n.split_once(':')).map_or(name, |(local, _)| local);
-    if name.is_empty() || name.starts_with("urn:") || name == display_name(title).trim() {
+    let name = sender_name(sender);
+    if name.is_empty() || sender.starts_with("urn:") || name == display_name(title).trim() {
         return text.to_string();
     }
     format!("{name}: {text}")
@@ -81,7 +115,7 @@ pub fn preview_line(sender: &str, outbound: bool, title: &str, text: &str) -> St
 mod tests {
     use ::core::prelude::v1::test;
 
-    use super::{display_name, preview_line};
+    use super::*;
 
     #[test]
     fn preview_names_the_sender_only_when_it_helps() {
@@ -92,6 +126,24 @@ mod tests {
         assert_eq!(preview_line("@sam:beeper.com", false, "Trip", "ok"), "sam: ok");
         assert_eq!(preview_line("urn:biz:6e67a89b", false, "Poke", "Hi"), "Hi");
         assert_eq!(preview_line("", false, "News", "Hi"), "Hi");
+    }
+
+    #[test]
+    fn network_ids_read_as_words() {
+        for (id, want) in [
+            ("@discordgo_822522010209878137:beeper.local", "Discord user"),
+            ("@whatsapp_15195550100:beeper.local", "+15195550100"),
+            ("@whatsapp_lid-15195550100:beeper.local", "WhatsApp user"),
+            ("urn:biz:6123", "LinkedIn page"),
+            ("@sam:example.org", "sam"),
+            ("han_dynasty._", "han_dynasty._"),
+            ("Zoë", "Zoë"),
+        ] {
+            assert_eq!(sender_name(id), want);
+        }
+        assert_eq!(chat_title("!1m6IDb:beeper.local"), "Unnamed chat");
+        assert_eq!(chat_title(" "), "Unnamed chat");
+        assert_eq!(chat_title("!important: read"), "!important: read");
     }
 
     #[test]

@@ -232,3 +232,20 @@ fn store_stays_writable_for_the_app_while_the_cli_reads() {
     app.ingest_batch("acme", AccountKind::Matrix, &[msg("s3", "C01", "#launch", ("Dana Wu", "U01"), NOW, "done", false, false)]).unwrap();
     assert!(ok(&env, "read_chat", json!({"chat": "#launch"})).ends_with("today 15:00  Dana Wu: done"));
 }
+
+/// The app names a chat by its network's own id, and Matrix rooms come from the store too.
+#[test]
+fn chats_resolve_by_network_id_and_matrix_rooms_are_included() {
+    let env = with_builtin_chats(&[json!({"id": "mx", "kind": "matrix", "label": "Matrix", "address": "@me:example.org"})]);
+    let store = env.store();
+    store
+        .upsert_account(&Account { id: "mx".into(), kind: AccountKind::Matrix, label: "Matrix".into(), self_handle: "@me:example.org".into(), color_hex: "#4DAB6D".into() })
+        .unwrap();
+    let room = "!book:example.org";
+    store.ingest_batch("mx", AccountKind::Matrix, &[msg("m1", room, "Book club", ("Ines", "@ines:example.org"), NOW - 2 * MIN, "chapter four tonight", false, false)]).unwrap();
+    let id = format!("matrix:{}", conv("mx", room));
+    assert!(ok(&env, "list_chats", json!({})).contains(&format!("[Matrix] Book club · today 14:58 · id={id}")));
+    assert!(ok(&env, "read_chat", json!({"chat": room})).contains("Ines: chapter four tonight"));
+    assert!(ok(&env, "read_chat", json!({"chat": "1001"})).contains("Lena Park: great, thanks!"));
+    assert!(ok(&env, "draft_message", json!({"chat": room, "body": "see you there"})).contains("[pending] to Matrix · Book club"));
+}
